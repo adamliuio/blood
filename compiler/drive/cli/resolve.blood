@@ -422,6 +422,20 @@ priv fn cli_invocation_checkout_root(
     query_v2_cwd_root_from(mut disk, launch_dir)
 }
 
+/// Resolves a `call_cwd()` result to a starting directory for upward checkout discovery.
+/// On POSIX, `getcwd` already returns an absolute, symlink-free path, so when
+/// `std.os.physical_path` fails (for example `EACCES` on a search-only `0111` directory on macOS,
+/// where `F_GETPATH` opens with `O_RDONLY`), fall back to `cwd` itself. Returns `.None` when `cwd`
+/// is absent, empty, or cannot be trusted as symlink-free (such as a failed `physical_path` on
+/// Windows, where `GetCurrentDirectoryW` may retain a junction component).
+priv fn cli_physical_cwd_start(cwd: Option<str>) -> Option<str> needs { std.os.Libc } {
+    let .Some(dir) = cwd else { return .None }
+    if dir == "" { return .None }
+    if (try std.os.physical_path(dir)) is .Ok(phys) { return .Some(phys) }
+    let flavor = std.path.host_flavor()
+    if !(flavor is .Windows) && std.path.is_abs_in(flavor, dir) { .Some(dir.clone()) } else { .None }
+}
+
 priv fn cli_invocation_boundary_root(
     mut disk: blood.drive_core.Disk,
     project_root: Option<str>,
@@ -437,8 +451,8 @@ priv fn cli_invocation_boundary_root(
             .Err(_) => .Some(root.clone())
         }
     }
-    if (try std.os.physical_path(launch_dir)) is .Ok(phys_cwd) {
-        return blood.drive_core.pkg_nearest_git_root(mut disk, phys_cwd)
+    if cli_physical_cwd_start(.Some(launch_dir.clone())) is .Some(cwd_start) {
+        return blood.drive_core.pkg_nearest_git_root(mut disk, cwd_start)
     }
     .None
 }
@@ -495,6 +509,19 @@ priv fn obj_cache_outside_boundary(
     }
 }
 
+/// Enclosing project root for `dir`, falling back to the nearest git work tree only under
+/// `.GitWorktree` so a git-tracked home directory keeps its default user cache.
+priv fn cli_checkout_boundary_for(
+    mut disk: blood.drive_core.Disk,
+    dir: str,
+    scope: blood.drive_core.CheckoutScope,
+) -> Option<str> needs { std.os.Libc } {
+    match blood.drive_core.pkg_root_above(mut disk, dir) {
+        .Some(root) => .Some(root)
+        .None => if scope is .GitWorktree { blood.drive_core.pkg_nearest_git_root(mut disk, dir) } else { .None }
+    }
+}
+
 /// Resolves `blood.emit.emit_host_obj_cache_dir()`, returning `None` when the selected directory
 /// lies inside `checkout_root` or the current working directory's enclosing checkout (or enclosing
 /// git work tree for explicit `BLOOD_OBJ_CACHE` and `BLOOD_CACHE_DIR` overrides).
@@ -508,10 +535,7 @@ priv fn guarded_host_obj_cache_dir(checkout_root: Option<str>) -> Option<str> {
         if checkout_root is .Some(root) && !obj_cache_outside_boundary(dir, root, scope, label) { return .None }
         if blood.drive_core.call_cwd() is .Some(cwd) && cwd != "" {
             let disk = blood.drive_core.system_disk()
-            let boundary: Option<str> = match blood.drive_core.pkg_root_above(mut disk, cwd) {
-                .Some(root) => .Some(root)
-                .None => if scope is .GitWorktree { blood.drive_core.pkg_nearest_git_root(mut disk, cwd) } else { .None }
-            }
+            let boundary = cli_checkout_boundary_for(mut disk, cwd, scope)
             if boundary is .Some(root) && !(checkout_root is .Some(cr) && cr == root) && !obj_cache_outside_boundary(dir, root, scope, label) { return .None }
         }
         .Some(dir)
@@ -522,25 +546,34 @@ priv fn cli_check_cache_dir_override(
     root: Option<str>,
     fmt: blood.diag.RenderFormat,
 ) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    cli_check_cache_dir_override_in(root, root, fmt)
+}
+
+priv fn cli_check_cache_dir_override_in(
+    override_root: Option<str>,
+    default_root: Option<str>,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
     let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
     if env.cache_dir != "" {
-        if cli_check_one_cache_override(env.flavor, env.cache_dir, root, fmt) is .Some(refusal) {
+        if cli_check_one_cache_override(env.flavor, env.cache_dir, override_root, fmt) is .Some(refusal) {
             return .Some(refusal)
         }
     }
     let pkg_raw = blood.drive_core.env_text("BLOOD_PKG_CACHE")
     if pkg_raw != "" {
-        if cli_check_one_cache_override(env.flavor, pkg_raw, root, fmt) is .Some(refusal) {
+        if cli_check_one_cache_override(env.flavor, pkg_raw, override_root, fmt) is .Some(refusal) {
             return .Some(refusal)
         }
     }
     let obj_raw = blood.drive_core.env_text("BLOOD_OBJ_CACHE")
     match blood.emit.emit_host_obj_cache_select(obj_raw, env) {
         .Invalid => .Some(cli_invalid_cache_path_refusal(obj_raw, fmt))
-        .Override(dir) => cli_check_cache_path_outside(dir, root, .GitWorktree, fmt)
-        .Default { dir, .. } => {
-            let scope: blood.drive_core.CheckoutScope = if env.cache_dir != "" { .GitWorktree } else { .Project }
-            cli_check_cache_path_outside(dir, root, scope, fmt)
+        .Override(dir) => cli_check_cache_path_outside(dir, override_root, .GitWorktree, fmt)
+        .Default { dir, .. } => if env.cache_dir != "" {
+            cli_check_cache_path_outside(dir, override_root, .GitWorktree, fmt)
+        } else {
+            cli_check_cache_path_outside(dir, default_root, .Project, fmt)
         }
         .Disabled => .None
     }
@@ -632,9 +665,10 @@ priv fn cli_resolve_invocation_db_with(
     if inv.slot is .Some && (inv.db_explicit || inv.db != "") {
         return .Err(cli_slot_db_conflict_refusal(inv.format))
     }
-    let launch_dir = blood.drive_core.call_cwd() ?? "."
+    let raw_cwd = blood.drive_core.call_cwd()
+    let launch_dir = if raw_cwd is .Some(c) && c != "" { c.clone() } else { "." }
     let project_root = cli_invocation_checkout_root(mut disk, inv, root_override, launch_dir)
-    let (boundary_root, extra_project_root): (Option<str>, Option<str>) = if disk.is_system() {
+    let (boundary_root, extra_project_root, cwd_boundary_root): (Option<str>, Option<str>, Option<str>) = if disk.is_system() {
         let br = cli_invocation_boundary_root(mut disk, project_root, launch_dir)
         if cli_check_cache_dir_override(br, inv.format) is .Some(refusal) {
             return .Err(refusal)
@@ -649,9 +683,38 @@ priv fn cli_resolve_invocation_db_with(
         if extra is .Some && cli_check_cache_dir_override(extra, inv.format) is .Some(refusal) {
             return .Err(refusal)
         }
-        (br, extra)
+        // When targeting another checkout (`load DIR` or `root_override`), also guard the launch
+        // checkout; restrict default `.Project` checks to a real Blood project so a git-tracked
+        // home directory keeps its default user cache.
+        let cwd_br: Option<str> = if root_override is .Some(_) || inv.cmd is .Load {
+            let .Some(cwd_start) = cli_physical_cwd_start(raw_cwd) else {
+                return .Err(render_workspace_store_error(
+                    .Unusable { path: launch_dir.clone(), reason: "cannot determine current working directory" },
+                    inv.format,
+                ))
+            }
+            let cwd_project = query_v2_cwd_root_from(mut disk, cwd_start)
+            let cb_opt: Option<str> = match cwd_project {
+                .Some(_) => cli_invocation_boundary_root(mut disk, cwd_project, cwd_start)
+                .None => blood.drive_core.pkg_nearest_git_root(mut disk, cwd_start)
+            }
+            if cb_opt is .Some(cb)
+                && br != .Some(cb.clone())
+                && extra != .Some(cb.clone()) {
+                let default_root: Option<str> = if cwd_project is .Some(_) { .Some(cb.clone()) } else { .None }
+                if cli_check_cache_dir_override_in(.Some(cb.clone()), default_root, inv.format) is .Some(refusal) {
+                    return .Err(refusal)
+                }
+                .Some(cb)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        (br, extra, cwd_br)
     } else {
-        (.None, .None)
+        (.None, .None, .None)
     }
     if inv.db_explicit {
         if disk.is_system() {
@@ -664,14 +727,9 @@ priv fn cli_resolve_invocation_db_with(
                 && cli_check_env_db_boundary(inv.db, db_from_env, pr, inv.format) is .Some(refusal) {
                 return .Err(refusal)
             }
-            if root_override is .Some {
-                let cwd_project = cli_invocation_checkout_root(mut disk, inv, .None, launch_dir)
-                if cli_invocation_boundary_root(mut disk, cwd_project, launch_dir) is .Some(cb)
-                    && boundary_root != .Some(cb.clone()) {
-                    if cli_check_explicit_db_boundary(inv.db, db_from_env, cb, inv.format) is .Some(refusal) {
-                        return .Err(refusal)
-                    }
-                }
+            if cwd_boundary_root is .Some(cb)
+                && cli_check_env_db_boundary(inv.db, db_from_env, cb, inv.format) is .Some(refusal) {
+                return .Err(refusal)
             }
             if cli_symlinked_store_refusal(disk, inv.db, inv.format) is .Some(refusal) {
                 return .Err(refusal)

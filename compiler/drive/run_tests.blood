@@ -19,6 +19,24 @@ priv fn rt_bytes(s: str) -> Vec<u8> {
     std.bytes.of_str(s)
 }
 
+priv fn run_workspace_with(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    target_entry: str,
+    mode: RunBuildMode,
+    target: str,
+    args: Vec<str>,
+    mut tel: blood.diag.CallTelemetry,
+    root_override: Option<str>,
+    std_source: RunStdSource,
+    explicit_env: Option<Vec<str>>,
+    opts: std.sys.SpawnOptions,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let image = identity.image
+    run_workspace_resolve(mut disk, inv, .Some(identity.clone()), mut image, target_entry, mode, target, args, mut tel, root_override, std_source, explicit_env, opts)
+}
+
 priv fn rt_is_lower_hex(s: str) -> bool {
     for i in 0u64..s.len() {
         let b = s.byte(i)

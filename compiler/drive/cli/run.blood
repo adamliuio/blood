@@ -288,19 +288,21 @@ priv fn run_script_cache_base_in(
             if disk.is_system() {
                 let raw_parent = (try std.path.parent_in(env.flavor, script_path)).ok() ?? "."
                 let script_parent = if raw_parent == "" { "." } else { raw_parent }
-                let phys_parent_opt: Option<str> = match (try std.os.physical_path(script_path)) {
+                let phys_parent: str = match (try std.os.physical_path(script_path)) {
                     .Ok(phys_script) => {
                         let p = (try std.path.parent_in(env.flavor, phys_script)).ok() ?? "."
-                        .Some(if p == "" { "." } else { p })
+                        if p == "" { "." } else { p }
                     }
                     .Err(std.os.Errno { code }) => if code == std.os.ENOENT {
                         match (try std.os.physical_path(script_parent)) {
-                            .Ok(p) => .Some(p)
+                            .Ok(p) => p
                             .Err(std.os.Errno { code: pcode }) => {
                                 if is_override && pcode != std.os.ENOENT {
                                     return .Err(render_workspace_store_error(.Io { path: script_parent, code: pcode }, fmt))
                                 }
-                                .None
+                                // Cannot establish the script's checkout boundary; decline caching
+                                // so callers never treat an unchecked cache root as writable.
+                                return .Ok(.None)
                             }
                         }
                     } else {
@@ -310,16 +312,17 @@ priv fn run_script_cache_base_in(
                         return .Ok(.None)
                     }
                 }
-                if phys_parent_opt is .Some(phys_parent) {
-                    let boundary: Option<(str, blood.drive_core.CheckoutScope)> = match blood.drive_core.pkg_root_above(mut disk, phys_parent) {
-                        .Some(root) => .Some((root, if is_override { .GitWorktree } else { .Project }))
-                        .None => if is_override && blood.drive_core.pkg_nearest_git_root(mut disk, phys_parent) is .Some(git_root) {
-                            .Some((git_root, .GitWorktree))
-                        } else {
-                            .None
-                        }
-                    }
-                    if boundary is .Some((root, scope)) {
+                let scope: blood.drive_core.CheckoutScope = if is_override { .GitWorktree } else { .Project }
+                let script_boundary = cli_checkout_boundary_for(mut disk, phys_parent, scope)
+                let cwd_start = cli_physical_cwd_start(blood.drive_core.call_cwd())
+                let cwd_boundary: Option<str> = if cwd_start is .Some(cs) {
+                    let cb = cli_checkout_boundary_for(mut disk, cs, scope)
+                    if cb != script_boundary { cb } else { .None }
+                } else {
+                    .None
+                }
+                for boundary in [script_boundary, cwd_boundary] {
+                    if boundary is .Some(root) {
                         for cand in [path.clone(), run_dir.clone()] {
                             if (try blood.drive_core.check_cache_outside_checkout(cand, root, scope)) is .Err(err) {
                                 return .Err(render_workspace_store_error(err, fmt))
@@ -327,6 +330,9 @@ priv fn run_script_cache_base_in(
                         }
                     }
                 }
+                // Cannot establish the launch directory's checkout boundary; decline caching so
+                // callers never treat an unchecked cache root as writable.
+                if cwd_start is .None { return .Ok(.None) }
                 if !blood.drive_core.is_cache_dir_usable(path, RUN_CACHE_SUBDIRS, access) {
                     if is_override {
                         return .Err(render_workspace_store_error(
@@ -1475,10 +1481,11 @@ priv fn run_build_private_bin(
     }
 }
 
-priv fn run_workspace_with(
+priv fn run_workspace_resolve(
     mut disk: blood.drive_core.Disk,
     inv: CliInvocation,
-    identity: blood.emit.BinaryIdentity,
+    identity_opt: Option<blood.emit.BinaryIdentity>,
+    mut image: blood.Hash,
     target_entry: str,
     mode: RunBuildMode,
     target: str,
@@ -1499,6 +1506,11 @@ priv fn run_workspace_with(
         .Err(refusal) => return refusal
     }
     defer release_cli_store_lease(move store_lease)
+    let identity = match resolve_cli_identity(inv, identity_route(inv, false), identity_opt, access) {
+        .Ok(v) => v
+        .Err(refusal) => return refusal
+    }
+    image = identity.image
     let db = resolved.db
     let resolved_inv = CliInvocation { db: db.clone(), ..inv.clone() }
     // Resolve the checkout root and build entry before touching `<db>/run` so invalid targets never
@@ -1750,7 +1762,8 @@ priv fn run_script_with(
 priv fn exec_run(
     mut disk: blood.drive_core.Disk,
     inv: CliInvocation,
-    identity: blood.emit.BinaryIdentity,
+    identity: Option<blood.emit.BinaryIdentity>,
+    mut image: blood.Hash,
     target_entry: str,
     dev: bool,
     symbols: bool,
@@ -1763,12 +1776,21 @@ priv fn exec_run(
         symbols,
     }
     if target_entry.ends_with(".blood") {
+        if !disk.is_system() {
+            return cli_usage_refusal("`blood run` requires a real filesystem checkout; the in-memory legacy driver is removed", inv.format)
+        }
         let access: blood.host.CacheAccess = if inv.read_only_store || run_script_cache_bypassed() { .ReadOnly } else { .ReadWrite }
         let cache_base = match run_script_cache_base(mut disk, target_entry, access, inv.format) {
             .Ok(base) => base
             .Err(refusal) => return refusal
         }
-        return run_script_with(disk, inv, identity, target_entry, mode, target, args, mut tel, cache_base, RunStdSource.Default, Option<Vec<str>>.None, run_default_spawn_opts())
+        let id_access: blood.host.CacheAccess = if inv.read_only_store || cache_base is .None { .ReadOnly } else { .ReadWrite }
+        let id = match resolve_cli_identity(inv, identity_route(inv, false), identity, id_access) {
+            .Ok(v) => v
+            .Err(refusal) => return refusal
+        }
+        image = id.image
+        return run_script_with(disk, inv, id, target_entry, mode, target, args, mut tel, cache_base, .Default, .None, run_default_spawn_opts())
     }
-    run_workspace_with(mut disk, inv, identity, target_entry, mode, target, args, mut tel, Option<str>.None, RunStdSource.Default, Option<Vec<str>>.None, run_default_spawn_opts())
+    run_workspace_resolve(mut disk, inv, identity, mut image, target_entry, mode, target, args, mut tel, .None, .Default, .None, run_default_spawn_opts())
 }
