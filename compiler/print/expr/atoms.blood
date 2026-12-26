@@ -880,8 +880,8 @@ priv fn assign_place_wraps(d: blood.Def, p: blood.Presentation, e: std.meta.Expr
 priv enum FieldCallSite { Expr, Sequence }
 
 /// When `e` should print as `(field)(args...)`, return its `(field, call)` nodes.
-/// User-named `let h = s.run; h(...)` bindings stay unfolded so their label survives; in `.Expr`
-/// position an unlabeled slot still folds so covered call operands keep a bare `Let` on reparse.
+/// User-named `let h = s.run; h(...)` and explicitly type-annotated draft bindings stay unfolded;
+/// in `.Expr` position an unlabeled slot still folds so covered call operands keep a bare `Let`.
 priv fn field_call_parts(
     d: blood.Def,
     p: blood.Presentation,

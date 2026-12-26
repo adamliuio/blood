@@ -148,8 +148,13 @@ priv fn field_chain_from_def(
 }
 
 /// Collect `Let` ids matching `blood.immediate_field_call` whose binder slot is referenced only
-/// at the `Let` and its `CallClosure` body, and whose field chain is not `Def`-rooted.
-priv fn collect_foldable_field_calls(d: blood.Def, names: LocalNames) -> Set<u64> {
+/// at the `Let` and its `CallClosure` body, whose field chain is not `Def`-rooted, and whose type
+/// is either open (`Open.LetType`) on a draft or `fn` on a sealed `Def`.
+priv fn collect_foldable_field_calls(
+    d: blood.Def,
+    names: LocalNames,
+    open: Vec<blood.Open>,
+) -> Set<u64> {
     let out: Set<u64> = Set.new()
     if !names.active { return out }
     let cands: Vec<(u64, u64, u64)> = []
@@ -159,6 +164,13 @@ priv fn collect_foldable_field_calls(d: blood.Def, names: LocalNames) -> Set<u64
         }
     }
     if cands.len() == 0 { return out }
+    let open_lets: Set<u64> = Set.new()
+    if !names.sealed {
+        for site in open {
+            if site is .LetType { expr } { let _ = open_lets.insert(expr.to_u64()) }
+        }
+        if open_lets.is_empty() { return out }
+    }
     let memo: Vec<FieldRootState> = Vec.filled(d.exprs.len(), .Unvisited)
     let uses: Map<u64, u64> = Map.new()
     for slot_opt in names.slots.expr_pres {
@@ -169,7 +181,13 @@ priv fn collect_foldable_field_calls(d: blood.Def, names: LocalNames) -> Set<u64
         }
     }
     for (let_id, val_id, call_id) in cands {
-        if field_chain_from_def(d, std.meta.Expr { id: val_id }, mut memo) { continue }
+        let .Let { ty, .. } = d.exprs[let_id] else { continue }
+        let ty_ok = if names.sealed {
+            ty.id < d.types.len() && d.types[ty.id] is .Fn
+        } else {
+            open_lets.contains(let_id)
+        }
+        if !ty_ok || field_chain_from_def(d, std.meta.Expr { id: val_id }, mut memo) { continue }
         let .Some(slot) = names.slots.expr_at(let_id) else { continue }
         let .Some(cs) = names.slots.expr_at(call_id) else { continue }
         if cs == slot && (uses.get_cloned(slot.to_u64()) ?? 0) == 2 {
@@ -187,8 +205,10 @@ priv fn prepare_print_locals(
     p_in: blood.Presentation,
     mut o: Out,
 ) -> blood.Presentation fails { blood.Unsupported } {
+    let sealed = o.names.sealed
     o.names = build_local_names(d)?
-    o.names.field_call_fold = collect_foldable_field_calls(d, o.names)
+    o.names.sealed = sealed
+    o.names.field_call_fold = collect_foldable_field_calls(d, o.names, o.open)
     let p = pad_quote_builder_locals(d, p_in)
     freshen_synth_locals(d, o.names, p)
 }

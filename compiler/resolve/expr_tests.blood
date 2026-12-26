@@ -1452,9 +1452,11 @@ test "resolve field call enforces depth, type args, zero-span, and range isolati
         "namespace t; fn f() { id({ g() }) }",
         "namespace t; fn f(s: u64) { id({ let h = s.run; h(1) }) }",
         "namespace t; fn f() { id({ let h = m.C.run; h(1) }) }",
+        "namespace t; fn f() { id({ let h = m.MyHooks.run; h(1) }) }",
+        "namespace t; fn f() { id({ let h = MyHooks.run; h(1) }) }",
         "namespace t; fn f(s: u64) { id({ { (s.run)(1) } }) }",
     ] {
-        let kf = expr_fixture(kept_src, ["t.id", "t.g", "m.C"])?
+        let kf = expr_fixture(kept_src, ["t.id", "t.g", "m.C", "m.MyHooks", "t.MyHooks"])?
         let .Call { args: ka, .. } = kf.c.d.exprs[0] else { assert false; return }
         let .Block { stmts, has_tail, .. } = kf.c.d.exprs[ka[0].value.id] else {
             assert false

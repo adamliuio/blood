@@ -2312,115 +2312,49 @@ test "printer folds bare field calls, keeps referenced binders, and freshens __c
         assert_reprint_matches(rc, rr, "g")
     }
 
-    // A bare field-call Let whose binder is referenced in args must not fold to (s.run)(...).
-    let d_ref = blood.codec.empty_def()
-    d_ref.types = [.Unit]
-    d_ref.exprs = [
-        .Let {
-            ty: std.meta.Ty { id: 0 },
-            value: std.meta.Expr { id: 1 },
-            name: "v1",
-            body: std.meta.Expr { id: 3 },
-        },
-        .Field { base: std.meta.Expr { id: 2 }, field: "run" },
-        .Param { index: 0 },
-        .CallClosure {
-            closure: "v1",
-            args: [std.meta.CallArg { convention: .Read, value: std.meta.Expr { id: 4 } }],
-        },
-        .Local { name: "v1" },
+    // Referenced binders, Def-rooted chains, and explicitly typed __callN bindings stay unfolded.
+    let keep_cases: Vec<(str, str)> = [
+        ("fn f(s: S) { let __call0 = s.run; __call0(__call0) }", "let __call0 = s.run"),
+        ("fn f() { let __call0 = m.C.run; __call0() }", "let __call0 = m.C.run"),
+        ("fn f(s: S) -> u64 { let __call0: () = s.run; __call0(1) }", "let __call0: () = s.run"),
+        (
+            "fn f(s: S) -> u8 { let y: u8 = { let __call0: fn() -> bool = s.run; __call0() }; y }",
+            "let __call0: fn() -> bool = s.run",
+        ),
     ]
-    let p_ref = blood.Presentation {
-        name: "t.f",
-        docs: "",
-        locals: ["s", "__call0"],
-        slots: [],
+    let keep_known: Vec<str> = ["t.S", "m.C"]
+    for (k_body, k_want) in keep_cases {
+        let (k1, k2, kc, kr) = reprint_qualified_pair("namespace t; $k_body", "t.f", keep_known)?
+        assert k2 == k1
+        assert k1.contains(k_want)
+        assert !k1.contains(".run)(")
+        assert kr.draft.open == kc.draft.open
     }
-    let param0 = blood.Param {
-        binder: .View { ty: std.meta.Ty { id: 0 } },
-        attrs: [],
-        default: .None,
-    }
-    d_ref.kind = .Fn {
-        func: blood.DefFn {
-            type_params: [],
-            budget: .None,
-            todo: .None,
-            params: [param0],
-            ret: std.meta.Ty { id: 0 },
-            from_clause: std.meta.FromClause { rows: [] },
-            errors: [],
-            services: [],
-            pre: [],
-            post: [],
-            body: std.meta.Expr { id: 0 },
-            overflow: .Default,
-            always_inline: false,
-        },
-    }
-    let txt_ref = print(d_ref, p_ref)?.text
-    assert txt_ref.contains("let __call0")
-    assert !txt_ref.contains("(s.run)(")
 
-    // A Def-rooted field chain must not fold, because (Mod.CONST.run)(...) reparses as lookup.
-    let d_def = blood.codec.empty_def()
-    d_def.types = [.Unit]
-    d_def.refs = [.SelfRef]
-    d_def.exprs = [
-        .Let {
-            ty: std.meta.Ty { id: 0 },
-            value: std.meta.Expr { id: 1 },
-            name: "v0",
-            body: std.meta.Expr { id: 3 },
-        },
-        .Field { base: std.meta.Expr { id: 2 }, field: "run" },
-        .Def { target: std.meta.Def { id: 0 }, type_args: [] },
-        .CallClosure { closure: "v0", args: [] },
-    ]
-    let p_def = blood.Presentation { name: "t.f", docs: "", locals: ["__call0"], slots: [] }
-    d_def.kind = .Fn {
-        func: blood.DefFn {
-            type_params: [],
-            budget: .None,
-            todo: .None,
-            params: [],
-            ret: std.meta.Ty { id: 0 },
-            from_clause: std.meta.FromClause { rows: [] },
-            errors: [],
-            services: [],
-            pre: [],
-            post: [],
-            body: std.meta.Expr { id: 0 },
-            overflow: .Default,
-            always_inline: false,
-        },
-    }
-    let txt_def = print(d_def, p_def)?.text
-    assert txt_def.contains("let __call0")
-    assert !txt_def.contains(".run)(")
-
-    // A bare field-call Let directly under try must not fold to braceless `try (s.run)()`.
-    let d_try = blood.codec.empty_def()
-    d_try.types = [.Unit]
-    d_try.exprs = [
-        .FailValue {
-            value: std.meta.Expr { id: 1 },
-            on_fail: .Result { result: std.meta.Ty { id: 0 } },
-        },
-        .Let {
-            ty: std.meta.Ty { id: 0 },
-            value: std.meta.Expr { id: 2 },
-            name: "v1",
-            body: std.meta.Expr { id: 4 },
-        },
-        .Field { base: std.meta.Expr { id: 3 }, field: "run" },
-        .Param { index: 0 },
-        .CallClosure { closure: "v1", args: [] },
-    ]
-    d_try.kind = d_ref.kind.clone()
-    let txt_try = print(d_try, p_ref)?.text
+    // A sealed bare field-call Let directly under try must not fold to braceless `try (s.run)()`.
+    let u0 = std.meta.Ty { id: 0 }
+    let fn0 = std.meta.FnType { params: [], ret: u0, from: std.meta.FromClause { rows: [] } }
+    let d_try = ht_fn_def_params(
+        [.Unit, .Fn { ty: fn0 }],
+        [
+            .FailValue { value: std.meta.Expr { id: 1 }, on_fail: .Result { result: u0 } },
+            .Let {
+                ty: std.meta.Ty { id: 1 },
+                value: std.meta.Expr { id: 2 },
+                name: "v1",
+                body: std.meta.Expr { id: 4 },
+            },
+            .Field { base: std.meta.Expr { id: 3 }, field: "run" },
+            .Param { index: 0 },
+            .CallClosure { closure: "v1", args: [] },
+        ],
+        [blood.Param { binder: .View { ty: u0 }, attrs: [] }],
+        0,
+    )
+    let p_try = blood.Presentation { name: "t.f", docs: "", locals: ["s", "__call0"], slots: [] }
+    let txt_try = print(d_try, p_try)?.text
     assert txt_try.contains("try ({")
-    assert txt_try.contains("let __call0")
+    assert txt_try.contains("let __call0: fn() -> () = s.run")
 
     // User-named field-call let in expression position keeps its binder label.
     let (u1, u2, _, _) = reprint_qualified_pair(

@@ -88,9 +88,10 @@ priv fn surface_immediate_field_call(
     if !(c.s.exprs[callee.index()].kind is .Path { name: got } && got == name) { return false }
     if !(classify_field_root(c, scope, base) is .NeedLookup) { return true }
     let .Some(h) = expression_head(c.s, c.s.exprs[v.index()]) else { return true }
+    let has_written = !h.written.is_empty()
     let at = c.s.exprs[v.index()].span
     match lookup_member(mut c, scope, h, at)? {
-        .Some(r) => r.rest.len() > 0
+        .Some(r) => r.rest.len() > 0 || (!has_written && open_member(r.meaning))
         .None => false
     }
 }
