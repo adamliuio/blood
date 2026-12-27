@@ -548,7 +548,7 @@ test "Windows pal_watch_win_open_dir rejects non-verbatim trailing-dot, space, a
         defer { let _ = try std.os.remove_all(root) }
         let dir = "${std.path.normalize_in(.Windows, root)}\\sub"
         std.sys.Fs.create_dir(dir)?
-        for bad in ["$dir.", "$dir ", "$dir:stream"] {
+        for bad in ["$dir.", "$dir ", "$dir:stream", "$dir.\0x", "$dir\0x"] {
             let opened = std.sys.pal_watch_win_open_dir(bad)
             match move opened {
                 .Some(h) => {

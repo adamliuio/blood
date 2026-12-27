@@ -476,15 +476,20 @@ priv fn win_has_non_verbatim_alias(path: [u8], wp: std.path.WinPrefix) -> bool {
         && (win_has_trailing_dot_or_space(path, wp) || win_has_stream_colon(path, wp))
 }
 
-/// Rejects non-verbatim Windows paths that Win32 or NTFS would silently redirect to a sibling
-/// entry or data stream with `EINVAL`, without allocating or touching disk. Unlike
+/// Rejects embedded NUL bytes (including under `\\?\`, since Win32 truncates at the first NUL) and
+/// non-verbatim Windows paths that Win32 or NTFS would silently redirect to a sibling entry or
+/// data stream with `EINVAL`, without allocating or touching disk. Unlike
 /// [[win_require_remove_path]], allows empty input (so callers keep their `ENOENT` or `false`
 /// contract), roots, exact `.` and `..`, and bare device names such as `\\.\NUL`. Strict verbatim
-/// `\\?\` paths stay allowed so callers can target literal entries or NTFS streams (including
-/// `::$DATA`) explicitly; sibling-staged writers still reject `':'` leaves even under `\\?\`.
+/// `\\?\` paths without embedded NULs stay allowed so callers can target literal entries or NTFS
+/// streams (including `::$DATA`) explicitly; sibling-staged writers still reject `':'` leaves even
+/// under `\\?\`.
 priv fn win_require_literal_path(path: [u8]) fails { std.os.Errno } {
     if path.len() == 0 {
         return
+    }
+    if std.bytes.find_byte(path, 0, path.len(), 0) < path.len() {
+        fail std.os.Errno { code: std.os.EINVAL }
     }
     let wp = std.path.parse_win_prefix(path)
     if win_has_non_verbatim_alias(path, wp) {

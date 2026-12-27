@@ -356,8 +356,8 @@ priv fn winp_open_nul(access: u32, program: str) -> u64 fails { std.sys.IoError 
     h
 }
 
-/// Encodes a `Stream.File` path after rejecting non-verbatim trailing-dot, space, and stream-colon
-/// aliases with `IoKind.Invalid`.
+/// Encodes a `Stream.File` path after rejecting embedded NULs and non-verbatim trailing-dot,
+/// space, and stream-colon aliases with `IoKind.Invalid`.
 priv fn winp_stream_wide_path(path: str) -> Vec<u16> fails { std.sys.IoError } {
     win_require_literal_path(path) catch {
         std.os.Errno { code } => fail std.sys.io_of(code, path),

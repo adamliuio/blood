@@ -6017,6 +6017,7 @@ test "win_require_literal_path rejects non-verbatim trailing dots, spaces, and s
         "1:b", ":b", "NUL:", "\\??\\C:\\dir\\x", "dir:stream\\x",
         "\\\\.\\C:\\dir\\keep.txt::$$DATA", "\\\\?/C:/dir/keep.txt::$$DATA",
         "\\\\srv\\sh\\keep.txt::$$DATA", long_dot, long_stream,
+        "\0", "sub.\0x", "sub\0x", "\\\\?\\C:\\dir\\keep.txt\0x",
     ]
     for p in bad {
         assert win_literal_path_test_code(p) == std.os.EINVAL

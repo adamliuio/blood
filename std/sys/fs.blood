@@ -1164,14 +1164,21 @@ pub linear struct std.sys.AtomicFile {
 }
 
 /// Rejects `leaf` when it is not a single path component under `flavor` (such as a Windows `:`
-/// alternate-data-stream separator past the path prefix), tagging the error with `path`.
+/// alternate-data-stream separator past the path prefix), and on Windows rejects embedded NULs and
+/// non-verbatim trailing-dot, space, or stream-colon aliases in `raw`, tagging errors with `path`.
 priv fn std.sys.require_sibling_leaf(
     flavor: std.path.PathFlavor,
     leaf: [u8],
+    raw: [u8],
     path: str,
 ) fails { std.sys.IoError } {
     std.os.validate_single_leaf_bytes_in(flavor is .Windows, leaf) catch {
         std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    if flavor is .Windows {
+        win_require_literal_path(raw) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path),
+        }
     }
 }
 
@@ -1200,12 +1207,7 @@ pub fn std.sys.AtomicFile.create_os(path: std.path.OsPath, mode: u32) -> std.sys
     let std.Option.Some { value: leaf } = path.file_name_in(flavor) else {
         fail std.sys.io(std.sys.IoKind.Invalid, shown)
     };
-    std.sys.require_sibling_leaf(flavor, leaf, shown)?
-    if flavor is .Windows {
-        win_require_literal_path(raw) catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, shown),
-        }
-    }
+    std.sys.require_sibling_leaf(flavor, leaf, raw, shown)?
     let std.Option.Some { value: dir } = path.parent_in(flavor) else {
         fail std.sys.io(std.sys.IoKind.Invalid, shown)
     };
@@ -1818,7 +1820,7 @@ priv fn fs_copy_host(from: str, to: str, opts: std.sys.CopyOptions) -> u64 needs
     let sparse_size = sparse_copy_size(src_st)
     let flavor = std.path.host_flavor()
     if std.path.file_name_view_in(flavor, to) is .Some(leaf) {
-        std.sys.require_sibling_leaf(flavor, leaf, to)?
+        std.sys.require_sibling_leaf(flavor, leaf, to, to)?
     }
     let dst_st: std.Option<std.sys.CStat> = try {
         std.Option.Some { value: std.os.lstat(to)? }
