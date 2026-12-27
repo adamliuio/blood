@@ -79,13 +79,14 @@ typedef struct {
     bool     fb;
 } Shaped;
 
-// One cached shaped run: keyed by (font_key, fb_key, byte_len, bytes[0..byte_len]).
+// One cached shaped run: keyed by (font_key, fb_key, feat, byte_len, bytes[0..byte_len]).
 // `buf` holds a single allocation: `glyph_count` `Shaped` records followed by `byte_len` UTF-8 bytes.
 typedef struct {
     uint64_t hash;
     uint64_t last_use;
     uint32_t font_key;
     uint32_t fb_key;
+    uint32_t feat;
     uint32_t byte_len;
     uint32_t glyph_count;
     float    width_px;
@@ -410,11 +411,14 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
     return e;
 }
 
-static uint64_t hash_shape_key(uint32_t font_key, uint32_t fb_key, const uint8_t *s, uint32_t len) {
+static uint64_t hash_shape_key(uint32_t font_key, uint32_t fb_key, uint32_t feat, const uint8_t *s, uint32_t len) {
     uint64_t h = 0xcbf29ce484222325uLL;
     uint64_t hdr = ((uint64_t)font_key << 32) | (uint64_t)fb_key;
     for (uint32_t b = 0; b < 8u; b++) {
         h = (h ^ ((hdr >> (b * 8u)) & 0xFFuLL)) * 0x00000100000001b3uLL;
+    }
+    for (uint32_t b = 0; b < 4u; b++) {
+        h = (h ^ (((uint64_t)feat >> (b * 8u)) & 0xFFuLL)) * 0x00000100000001b3uLL;
     }
     for (uint32_t b = 0; b < 4u; b++) {
         h = (h ^ (((uint64_t)len >> (b * 8u)) & 0xFFuLL)) * 0x00000100000001b3uLL;
@@ -445,9 +449,10 @@ static uint32_t ensure_shaped(UiText *t, uint32_t need) {
     return need;
 }
 
-// Shapes 'len' bytes; a glyph 'f' lacks comes from the fallback face. Answers the glyph count
-// and, through width_px, their whole advance, and returns the glyphs in *out_glyphs.
-static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px, const Shaped **out_glyphs) {
+// Shapes 'len' bytes; a glyph 'f' lacks comes from the fallback face. `feat` carries
+// Font.letter_spacing/tabular_digits; tracking adds one em-scaled step per shaped glyph.
+// Answers the glyph count and, through width_px, their whole advance, and returns the glyphs in *out_glyphs.
+static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, uint32_t feat, float *width_px, const Shaped **out_glyphs) {
     if (!s || len == 0u) {
         *width_px = 0.0f;
         *out_glyphs = t->shaped;
@@ -458,11 +463,11 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
     uint64_t key_hash = 0uLL;
     ShapeEntry *victim = NULL;
     if (cacheable) {
-        key_hash = hash_shape_key(f->key, fb_key, s, len);
+        key_hash = hash_shape_key(f->key, fb_key, feat, s, len);
         ShapeEntry *set = &t->shapes[(key_hash & (SHAPE_CACHE_SETS - 1u)) * SHAPE_CACHE_WAYS];
         for (uint32_t way = 0; way < SHAPE_CACHE_WAYS; way++) {
             if (set[way].used && set[way].hash == key_hash && set[way].font_key == f->key &&
-                set[way].fb_key == fb_key && set[way].byte_len == len &&
+                set[way].fb_key == fb_key && set[way].feat == feat && set[way].byte_len == len &&
                 memcmp(shape_entry_bytes(&set[way]), s, (size_t)len) == 0) {
                 set[way].last_use = ++t->clock;
                 *width_px = set[way].width_px;
@@ -481,11 +486,19 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
     int hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
     hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, 0, hb_len);
     hb_buffer_guess_segment_properties(t->buf);
-    hb_shape(f->hb, t->buf, NULL, 0);
+    hb_feature_t hbf;
+    hb_feature_t *hbfs = NULL;
+    unsigned int nhbf = 0u;
+    if ((feat & UI_FEAT_TNUM) != 0u && hb_feature_from_string("tnum=1", -1, &hbf)) {
+        hbfs = &hbf;
+        nhbf = 1u;
+    }
+    hb_shape(f->hb, t->buf, hbfs, nhbf);
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
     uint32_t n = ensure_shaped(t, (uint32_t)count);
+    float tracking_px = ui_feature_tracking_em(feat) * ((float)(f->key & 0xFFFFu) / 4.0f);
     float w = 0.0f;
     for (uint32_t i = 0; i < n; i++) {
         Shaped g = {
@@ -500,6 +513,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
                 g = (Shaped){ .gid = fg, .cluster = g.cluster, .adv = (float)fb->ft->glyph->advance.x / 64.0f, .fb = true };
             }
         }
+        g.adv += tracking_px;
         t->shaped[i] = g;
         w += g.adv;
     }
@@ -514,7 +528,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
             free(victim->buf);
             *victim = (ShapeEntry){
                 .hash = key_hash, .last_use = ++t->clock,
-                .font_key = f->key, .fb_key = fb_key,
+                .font_key = f->key, .fb_key = fb_key, .feat = feat,
                 .byte_len = len, .glyph_count = n, .width_px = w,
                 .buf = raw, .used = true,
             };
@@ -580,15 +594,17 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
     float sc = t->scale;
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
     float tw = 0.0f;
+    uint32_t feat = ui_run_feature_bits(tr);
+    float tracking_px = ui_feature_tracking_em(feat) * ((float)(f->key & 0xFFFFu) / 4.0f);
     const Shaped *shaped = NULL;
-    uint32_t n = shape(t, f, fb, s, len, &tw, &shaped);
+    uint32_t n = shape(t, f, fb, s, len, feat, &tw, &shaped);
     uint32_t keep = n;
     uint32_t ell = 0;
     if (tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
         // Too wide: as many glyphs as fit beside an ellipsis, then the ellipsis.
         float ell_adv = 0.0f;
         ell = FT_Get_Char_Index(f->ft, 0x2026u);
-        if (ell && FT_Load_Glyph(f->ft, ell, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) ell_adv = (float)f->ft->glyph->advance.x / 64.0f;
+        if (ell && FT_Load_Glyph(f->ft, ell, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) ell_adv = (float)f->ft->glyph->advance.x / 64.0f + tracking_px;
         float w = 0.0f;
         keep = 0;
         while (keep < n && w + shaped[keep].adv <= box_w - ell_adv) w += shaped[keep++].adv;
@@ -621,8 +637,9 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
         uint32_t p1 = p0;
         while (p1 < len && s[p1] != '\n') p1++;
         float pw = 0.0f;
+        uint32_t feat = ui_run_feature_bits(tr);
         const Shaped *shaped = NULL;
-        uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, &pw, &shaped) : 0u;
+        uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, feat, &pw, &shaped) : 0u;
         uint32_t start = 0;
         do {
             if (base + f->descent_px > bottom + 0.5f) return;

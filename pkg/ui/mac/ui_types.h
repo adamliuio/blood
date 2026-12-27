@@ -177,8 +177,10 @@ typedef struct TextRun {
     blood_f32x2 shift;
     float loose;
     float fade_y;
+    uint32_t glyph_style;
+    uint32_t reserved[3];
 } TextRun;
-_Static_assert(sizeof(TextRun) == 64, "TextRun: size");
+_Static_assert(sizeof(TextRun) == 80, "TextRun: size");
 _Static_assert(_Alignof(TextRun) == 16, "TextRun: align");
 _Static_assert(offsetof(TextRun, rect) == 0, "TextRun.rect: offset");
 _Static_assert(offsetof(TextRun, clip) == 16, "TextRun.clip: offset");
@@ -191,6 +193,8 @@ _Static_assert(offsetof(TextRun, rgba) == 44, "TextRun.rgba: offset");
 _Static_assert(offsetof(TextRun, shift) == 48, "TextRun.shift: offset");
 _Static_assert(offsetof(TextRun, loose) == 56, "TextRun.loose: offset");
 _Static_assert(offsetof(TextRun, fade_y) == 60, "TextRun.fade_y: offset");
+_Static_assert(offsetof(TextRun, glyph_style) == 64, "TextRun.glyph_style: offset");
+_Static_assert(offsetof(TextRun, reserved) == 68, "TextRun.reserved: offset");
 
 typedef struct IconRun {
     blood_f32x4 rect;

@@ -114,6 +114,7 @@ typedef struct ShapeCacheEntry {
     uint64_t hash;
     uint32_t face_slot;
     uint32_t slot_rev;
+    uint32_t feat;
     uint32_t em_q4;
     uint32_t text_off;
     uint32_t text_len;
@@ -158,6 +159,8 @@ struct UiText {
     uint32_t               ct_dirty_y0, ct_dirty_y1;
     uint32_t              *ct_mask;
     uint32_t               ct_mask_cap;
+    uint8_t               *style_mask;
+    uint32_t               style_mask_cap;
     bool                   cleartype;
     bool                   atlas_full;
     bool                   last_shape_complete;
@@ -1643,18 +1646,30 @@ static uint32_t shape_utf16(
 }
 
 static uint32_t shape_cache_home(
-    uint32_t face_slot, uint32_t slot_rev, uint32_t em_q4, uint32_t opsz_bucket, uint64_t utf8_hash
+    uint32_t face_slot, uint32_t slot_rev, uint32_t feat, uint32_t em_q4, uint32_t opsz_bucket, uint64_t utf8_hash
 ) {
     uint64_t k = utf8_hash;
     k ^= ((uint64_t)(opsz_bucket & 3u) << 56) ^ ((uint64_t)face_slot << 48)
        ^ ((uint64_t)slot_rev << 24) ^ (uint64_t)em_q4;
+    k ^= (uint64_t)feat * 0x9E3779B97F4A7C15uLL;
     k *= 0x9E3779B97F4A7C15uLL;
     return (uint32_t)(k >> (64u - SHAPE_CACHE_BITS));
 }
 
+// Adds per-glyph tracking (Font.letter_spacing) to freshly shaped glyphs and their total width.
+static void shape_apply_tracking(UiText *t, uint32_t n, uint32_t feat, float *io_width) {
+    if (!t || !io_width || n == 0u || (feat & UI_FEAT_TRACK_MASK) == 0u) return;
+    float em = ui_feature_tracking_em(feat);
+    for (uint32_t i = 0u; i < n; i++) {
+        float step = em * ((float)t->shaped[i].em_q4 * 0.25f);
+        t->shaped[i].adv += step;
+        *io_width += step;
+    }
+}
+
 static uint32_t shape_cached_opsz(
     UiText *t, uint32_t face_slot, const uint8_t *utf8, uint32_t utf8_len,
-    float em_px, uint32_t opsz_bucket, const ShapedGlyph **out_glyphs, float *out_width_px
+    float em_px, uint32_t opsz_bucket, uint32_t feat, const ShapedGlyph **out_glyphs, float *out_width_px
 ) {
     *out_glyphs = t ? t->shaped : NULL;
     *out_width_px = 0.0f;
@@ -1666,7 +1681,7 @@ static uint32_t shape_cached_opsz(
     uint32_t rev = t->slot_rev[face_slot];
     uint32_t em_q4 = quantize_em_q4(em_px);
     uint64_t h = hash_utf8_bytes(utf8, utf8_len);
-    uint32_t home = shape_cache_home(face_slot, rev, em_q4, bucket, h);
+    uint32_t home = shape_cache_home(face_slot, rev, feat, em_q4, bucket, h);
 
     uint32_t empty_ix = SHAPE_CACHE_SLOTS;
     for (uint32_t probe = 0u; probe < SHAPE_CACHE_PROBES; probe++) {
@@ -1676,7 +1691,7 @@ static uint32_t shape_cached_opsz(
             empty_ix = ix;
             break;
         }
-        if (e->hash == h && e->face_slot == face_slot && e->slot_rev == rev
+        if (e->hash == h && e->face_slot == face_slot && e->slot_rev == rev && e->feat == feat
             && e->em_q4 == em_q4 && e->opsz_bucket == bucket && e->text_len == utf8_len
             && t->sc_text && memcmp(t->sc_text + e->text_off, utf8, utf8_len) == 0) {
             t->shape_cache_hits++;
@@ -1701,6 +1716,7 @@ static uint32_t shape_cached_opsz(
         t, &t->slots[face_slot], primary_face, t->u16_buf, wlen, em_px, true,
         &tw, &all_interned, &complete
     );
+    shape_apply_tracking(t, n, feat, &tw);
     t->last_shape_complete = complete;
     *out_width_px = tw;
     *out_glyphs = t->shaped;
@@ -1723,6 +1739,7 @@ static uint32_t shape_cached_opsz(
                 .hash = h,
                 .face_slot = face_slot,
                 .slot_rev = rev,
+                .feat = feat,
                 .em_q4 = em_q4,
                 .text_off = t_off,
                 .text_len = utf8_len,
@@ -1742,14 +1759,14 @@ static uint32_t shape_cached_opsz(
 // rounding back to 1/64 pt recovers the exact TextRun point size at fractional scales.
 static uint32_t shape_cached(
     UiText *t, uint32_t face_slot, const uint8_t *utf8, uint32_t utf8_len,
-    float em_px, const ShapedGlyph **out_glyphs, float *out_width_px
+    float em_px, uint32_t feat, const ShapedGlyph **out_glyphs, float *out_width_px
 ) {
     uint32_t bucket = UI_OPSZ_TEXT;
     if (t && face_slot < UI_FACE_SLOTS && t->slots[face_slot].set && t->scale > 0.0f) {
         float pt = roundf((em_px / t->scale) * 64.0f) / 64.0f;
         bucket = slot_opsz_bucket(&t->slots[face_slot], pt);
     }
-    return shape_cached_opsz(t, face_slot, utf8, utf8_len, em_px, bucket, out_glyphs, out_width_px);
+    return shape_cached_opsz(t, face_slot, utf8, utf8_len, em_px, bucket, feat, out_glyphs, out_width_px);
 }
 
 typedef struct EmitCtx {
@@ -1759,6 +1776,8 @@ typedef struct EmitCtx {
     uint32_t    n;
     uint32_t    cap;
     float       shift_x, shift_y, loose, zoom, zoom_y;
+    uint32_t    feat;
+    uint32_t    glyph_style;
     bool        is_icon;
 } EmitCtx;
 
@@ -1793,9 +1812,13 @@ static void emit_glyph(
     if (t->ct_mask && out_ix < t->ct_mask_cap) {
         uint32_t word = out_ix >> 5u;
         uint32_t bit = 1u << (out_ix & 31u);
-        bool ct_ok = t->cleartype && !is_icon && e->has_ct && em->zoom == 1.0f && em->zoom_y == 1.0f;
+        bool ct_ok = t->cleartype && !is_icon && e->has_ct && em->zoom == 1.0f && em->zoom_y == 1.0f
+                  && ui_glyph_aa(em->glyph_style) != UI_GLYPH_AA_GRAY;
         if (ct_ok) t->ct_mask[word] |= bit;
         else t->ct_mask[word] &= ~bit;
+    }
+    if (t->style_mask && out_ix < t->style_mask_cap) {
+        t->style_mask[out_ix] = (uint8_t)(em->glyph_style & 0xFFu);
     }
 }
 
@@ -1827,7 +1850,7 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
     float tw = 0.0f;
     const ShapedGlyph *glyphs = NULL;
-    uint32_t n = shape_cached_opsz(t, fslot, utf8, utf8_len, em_px, bucket, &glyphs, &tw);
+    uint32_t n = shape_cached_opsz(t, fslot, utf8, utf8_len, em_px, bucket, em->feat, &glyphs, &tw);
     uint32_t keep = n;
     UINT16 ell_gid = 0u;
     float ell_adv = 0.0f;
@@ -1843,6 +1866,7 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
                 ell_adv = (float)gm.advanceWidth * em_px / du;
             }
         }
+        ell_adv += ui_feature_tracking_em(em->feat) * ((float)quantize_em_q4(em_px) * 0.25f);
         float w = 0.0f;
         keep = 0u;
         while (keep < n && w + glyphs[keep].adv <= box_w - ell_adv) w += glyphs[keep++].adv;
@@ -1884,7 +1908,7 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
         while (p1 < utf8_len && utf8[p1] != '\n') p1++;
         float pw = 0.0f;
         const ShapedGlyph *glyphs = NULL;
-        uint32_t n = p1 > p0 ? shape_cached(t, fslot, utf8 + p0, p1 - p0, em_px, &glyphs, &pw) : 0u;
+        uint32_t n = p1 > p0 ? shape_cached(t, fslot, utf8 + p0, p1 - p0, em_px, em->feat, &glyphs, &pw) : 0u;
         uint32_t start = 0u;
         do {
             if (base + desc > bottom + 0.5f) return;
@@ -2028,6 +2052,8 @@ static uint32_t text_shape_impl(
         }
         uint32_t pol = (tr->align & UI_RUN_ON_LIGHT) ? 1u : ((tr->align & UI_RUN_ON_DARK) ? 2u : 0u);
         em.clip_ix = clip_ix | (pol << 30);
+        em.feat = ui_run_feature_bits(tr);
+        em.glyph_style = tr->glyph_style;
         float a = (float)tr->rgba[3] / 255.0f;
         em.color = ui_f16x4(
             ui_win_srgb_to_lin(tr->rgba[0]) * a,
@@ -2141,6 +2167,12 @@ void ui_text_set_ct_mask(UiText *t, uint32_t *bits, uint32_t bit_cap) {
     t->ct_mask_cap = bits ? bit_cap : 0u;
 }
 
+void ui_text_set_style_mask(UiText *t, uint8_t *styles, uint32_t style_cap) {
+    if (!t) return;
+    t->style_mask = styles;
+    t->style_mask_cap = styles ? style_cap : 0u;
+}
+
 void ui_text_shape_stats(const UiText *t, uint64_t *hits, uint64_t *misses) {
     if (hits) *hits = t ? t->shape_cache_hits : 0uLL;
     if (misses) *misses = t ? t->shape_cache_misses : 0uLL;
@@ -2159,18 +2191,19 @@ float ui_text_measure(
 
     FaceSlot temp_slot;
     memset(&temp_slot, 0, sizeof(temp_slot));
-    weight = ui_win_sanitize_caller_face(weight);
-    const FaceSlot *use_slot = (weight < UI_FACE_SLOTS && t->slots[weight].set) ? &t->slots[weight] : &t->slots[0];
-    uint32_t fslot = (weight < UI_FACE_SLOTS && t->slots[weight].set) ? weight : 0u;
+    uint32_t feat = ui_font_feature_bits(weight);
+    uint32_t face = ui_win_sanitize_caller_face(weight & 255u);
+    const FaceSlot *use_slot = (face < UI_FACE_SLOTS && t->slots[face].set) ? &t->slots[face] : &t->slots[0];
+    uint32_t fslot = (face < UI_FACE_SLOTS && t->slots[face].set) ? face : 0u;
     bool release_temp = false;
 
     if (family && family_len > 0u && family_len < FAMILY_CAP && memchr(family, 0, (size_t)family_len) == NULL) {
         WCHAR wfam[FAMILY_CAP];
         uint32_t wflen = 0u;
         if (utf8_to_utf16_buf(family, family_len, wfam, FAMILY_CAP, &wflen) && wflen > 0u) {
-            DWRITE_FONT_WEIGHT fw = (weight == UI_FACE_LIGHT)
+            DWRITE_FONT_WEIGHT fw = (face == UI_FACE_LIGHT)
                 ? DWRITE_FONT_WEIGHT_LIGHT
-                : map_weight(weight <= 3u ? weight : 0u);
+                : map_weight(face <= 3u ? face : 0u);
             if (resolve_family_in_collection(t, t->sys_col, wfam, fw, false, &temp_slot)) {
                 use_slot = &temp_slot;
                 release_temp = true;
@@ -2182,12 +2215,13 @@ float ui_text_measure(
     if (!release_temp) {
         const ShapedGlyph *glyphs = NULL;
         uint32_t bucket = slot_opsz_bucket(&t->slots[fslot], pt);
-        (void)shape_cached_opsz(t, fslot, text, (uint32_t)text_len, em_px, bucket, &glyphs, &width_px);
+        (void)shape_cached_opsz(t, fslot, text, (uint32_t)text_len, em_px, bucket, feat, &glyphs, &width_px);
     } else {
         if (ensure_u16_scratch(t, (uint32_t)text_len + 1u)) {
             uint32_t wlen = 0u;
             if (utf8_to_utf16_buf(text, text_len, t->u16_buf, t->u16_cap, &wlen) && wlen > 0u) {
-                (void)shape_utf16(t, use_slot, use_slot->face, t->u16_buf, wlen, em_px, false, &width_px, NULL, NULL);
+                uint32_t tn = shape_utf16(t, use_slot, use_slot->face, t->u16_buf, wlen, em_px, false, &width_px, NULL, NULL);
+                shape_apply_tracking(t, tn, feat, &width_px);
             }
         }
         drop_slot(&temp_slot);
@@ -2280,14 +2314,15 @@ uint64_t ui_text_field_offsets(
     float sc = (isfinite(scale) && scale >= 0.5f) ? scale : t->scale;
     float pt = size_pt < 6.0f ? 6.0f : size_pt;
     float em_px = pt * sc;
-    face = ui_win_sanitize_caller_face(face);
+    uint32_t feat = ui_font_feature_bits(face);
+    face = ui_win_sanitize_caller_face(face & 255u);
     uint32_t fslot = (face < UI_FACE_SLOTS && t->slots[face].set) ? face : 0u;
     if (!t->slots[fslot].set || !t->slots[fslot].face) return 0uLL;
 
     uint32_t bucket = slot_opsz_bucket(&t->slots[fslot], pt);
     const ShapedGlyph *glyphs = NULL;
     float width_px = 0.0f;
-    uint32_t n = shape_cached_opsz(t, fslot, text, (uint32_t)text_len, em_px, bucket, &glyphs, &width_px);
+    uint32_t n = shape_cached_opsz(t, fslot, text, (uint32_t)text_len, em_px, bucket, feat, &glyphs, &width_px);
     if (n == 0u || !glyphs || !t->last_shape_complete || !isfinite(width_px) || width_px < 0.0f) {
         return 0uLL;
     }

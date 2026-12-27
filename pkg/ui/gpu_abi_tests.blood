@@ -592,18 +592,23 @@ test "a closing card's ghost keeps its own surface, not a live sibling's" {
     assert sheet_quads == 1 && root_quads == 1
 }
 
-test "TextRun derives one 64-byte 16-aligned layout, rests unshifted, and shifts by fractions of a point with 0 allocs" {
+test "TextRun derives one 80-byte 16-aligned layout, rests unshifted, and shifts by fractions of a point with 0 allocs" {
     let h: str = ui.engine.abi_c_header()
-    assert h.contains("_Static_assert(sizeof(TextRun) == 64, \"TextRun: size\");") && h.contains("_Static_assert(_Alignof(TextRun) == 16, \"TextRun: align\");")
+    assert h.contains("_Static_assert(sizeof(TextRun) == 80, \"TextRun: size\");") && h.contains("_Static_assert(_Alignof(TextRun) == 16, \"TextRun: align\");")
     assert h.contains("_Static_assert(offsetof(TextRun, rgba) == 44, \"TextRun.rgba: offset\");")
     assert h.contains("_Static_assert(offsetof(TextRun, shift) == 48, \"TextRun.shift: offset\");")
     assert h.contains("_Static_assert(offsetof(TextRun, loose) == 56, \"TextRun.loose: offset\");")
+    assert h.contains("_Static_assert(offsetof(TextRun, glyph_style) == 64, \"TextRun.glyph_style: offset\");")
     let (rest, moved, wild) = gpu_text_run_shifted_zero_alloc()
     assert std.simd.f32x2.to_array(rest.shift)[0u64] == 0.0 && std.simd.f32x2.to_array(rest.shift)[1u64] == 0.0 && rest.loose == 0.0 && rest.fade_y == 0.0
     assert std.simd.f32x2.to_array(moved.shift)[0u64] == 0.3 && std.simd.f32x2.to_array(moved.shift)[1u64] == -1.75 && moved.loose == 0.5 && moved.fade_y == 0.0
     assert std.simd.f32x4.to_array(moved.rect)[1u64] == 40.25 && moved.byte_off == 3u32 && moved.byte_len == 5u32 && moved.size_milli == rest.size_milli
     assert moved.face == ui.FACE_MONO && moved.align == 2u8 && moved.rgba[2u64] == 245u8
     assert wild.loose == 1.0 && rest.shifted(0.0, 0.0, -2.0).loose == 0.0
+    assert rest.glyph_style == 0u32 && moved.glyph_style == 0u32
+    let styled = ui.engine.TextRun { glyph_style: 3u32 | (10u32 << 2u32), ..rest }
+    let carried = styled.shifted(1.0, 2.0, 0.5)
+    assert carried.glyph_style == styled.glyph_style
 }
 
 test "clamp01 and GPU ABI clamps map NaN and negative zero to 0.0" {

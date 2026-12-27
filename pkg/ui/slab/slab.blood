@@ -828,6 +828,17 @@ pub struct GlyphMetrics { w: f32, h: f32, base: f32, cap: f32 = 0.0 }
 
 namespace ui
 
+/// Requested glyph edge coverage. `Default` preserves the host's normal policy; `Grayscale`
+/// forces 256-level grayscale; `Subpixel` / `SubpixelBgr` request RGB/BGR LCD coverage where the
+/// backend supports it and fall back to grayscale otherwise.
+@derive(Eq, Show, Hash, Copy)
+pub enum GlyphAA {
+    Default
+    Grayscale
+    Subpixel
+    SubpixelBgr
+}
+
 /// Typography for a text node: either relative `scale` against 13 pt body or an explicit
 /// `size_pt` (e.g. 44 pt display numerals), a `ui.FACE_*` weight/family slot (`FACE_REGULAR`,
 /// `FACE_MEDIUM`, `FACE_SEMIBOLD`, `FACE_BOLD`, `FACE_MONO`, `FACE_LIGHT`, `FACE_TABULAR_MONO`,
@@ -845,8 +856,12 @@ pub struct Font {
     trim_line_height: bool = true
     /// Ask Android to use the font’s equal-width digits (OpenType tnum).
     tabular_digits: bool = false
-    /// Additional spacing in points, applied by Android's text shaper.
+    /// Additional spacing in points between shaped glyphs, on every text backend.
     letter_spacing: f32 = 0.0
+    /// Requested glyph edge coverage; unsupported host modes fall back to grayscale.
+    glyph_aa: ui.GlyphAA = ui.GlyphAA.Default
+    /// Coverage contrast gamma override (0 = backend default; finite values clamp to 0.5..3.5).
+    glyph_gamma: f32 = 0.0
 }
 
 @budget(max_heap_allocs: 0)
@@ -860,6 +875,30 @@ pub fn Font.block_height(f: ui.Font, natural: f32, lines: u64) -> f32 {
 @budget(max_heap_allocs: 0)
 fn Font.pitch(f: ui.Font) -> f32 {
     std.f32.round(std.num.min<f32>(ui.nonneg_f32(f.line_height), 255.9375) * 16.0) / 16.0
+}
+
+/// Packs glyph coverage controls into the low 7 bits of `TextRun.glyph_style`:
+/// bits 0..1 `GlyphAA`, bits 2..6 gamma code (`0` = host default; `1..31` maps to
+/// `0.4 + code * 0.1`, i.e. 0.5..3.5 in 0.1 steps). Non-finite gamma means default.
+/// Finite `glyph_gamma`: 0 keeps the host default; other finite values clamp to 0.5..3.5.
+priv fn clean_glyph_gamma(gamma: f32) -> f32 {
+    if !std.f32.is_finite(gamma) || gamma == 0.0 { return 0.0 }
+    std.num.min<f32>(std.num.max<f32>(gamma, 0.5), 3.5)
+}
+
+@budget(max_heap_allocs: 0)
+fn Font.glyph_style(f: ui.Font) -> u32 {
+    let aa: u32 = match f.glyph_aa {
+        .Default => 0u32
+        .Grayscale => 1u32
+        .Subpixel => 2u32
+        .SubpixelBgr => 3u32
+    }
+    let g = clean_glyph_gamma(f.glyph_gamma)
+    if g == 0.0 { return aa }
+    let code = std.f32.round((g - 0.4) * 10.0)
+    let code_u: u32 = if code < 1.0 { 1u32 } else if code > 31.0 { 31u32 } else { code.to_u32() }
+    aa | (code_u << 2u32)
 }
 
 /// Finite `letter_spacing` with `-0.0` normalized to `0.0`, ignoring `NaN` and `+-Inf`.
@@ -898,7 +937,7 @@ fn Font.feature_bits(f: ui.Font) -> u32 {
 
 @budget(max_heap_allocs: 0)
 fn Font.measure_key(f: ui.Font) -> u32 {
-    f.face.to_u32() | (f.feature_bits() << 8u32)
+    f.face.to_u32() | (f.feature_bits() << 8u32) | (f.glyph_style() << 19u32)
 }
 
 /// Indexed TextRun lane 1: draw band (8), features (11), pitch in sixteenths (12), untrimmed (1).

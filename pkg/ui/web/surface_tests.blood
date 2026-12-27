@@ -48,14 +48,14 @@ priv fn delayed_app_on(mut s: DelayedApp, move msg: TestMsg, move cmds: ui.Cmds<
 }
 
 test "wire struct sizes, SurfaceWire C offsets, and write_header sentinel layout match the ABI" {
-    assert ui.web.ABI_VERSION == 2u32
+    assert ui.web.ABI_VERSION == 3u32
     assert ui.web.HEADER_WORDS == 32u64
     assert std.mem.size_of<ui.web.SurfaceWire>() == 64u64
     assert std.mem.align_of<ui.web.SurfaceWire>() == 4u64
     assert std.mem.size_of<ui.engine.QuadInst>() == 80u64
     assert std.mem.size_of<ui.engine.TriInst>() == 64u64
     assert std.mem.size_of<ui.engine.IconRun>() == 48u64
-    assert std.mem.size_of<ui.engine.TextRun>() == 64u64
+    assert std.mem.size_of<ui.engine.TextRun>() == 80u64
     assert std.mem.size_of<ui.engine.GlyphInst>() == 32u64
     assert std.mem.size_of<ui.engine.StrokeInst>() == 64u64
     assert std.mem.size_of<ui.engine.ImageInst>() == 64u64

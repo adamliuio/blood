@@ -155,6 +155,7 @@ void           ui_text_mark_dirty_rgba_range(UiText *t, uint32_t y0, uint32_t y1
 // Optional caller-owned bitset (1 bit per emitted GlyphInst index) written by ui_text_shape* to
 // flag glyphs eligible for ClearType (non-icon, non-PUA/symbol/emoji, unzoomed, has 3x1 bitmap).
 void           ui_text_set_ct_mask(UiText *t, uint32_t *bits, uint32_t bit_cap);
+void           ui_text_set_style_mask(UiText *t, uint8_t *styles, uint32_t style_cap);
 float          ui_text_measure(
     UiText *t, float scale,
     const uint8_t *text, uint64_t text_len,

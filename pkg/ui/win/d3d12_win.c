@@ -822,6 +822,7 @@ struct UiGpu {
     uint32_t                    prev_clip_count;
     uint32_t                    icon_run_prefix;
     uint32_t                    glyph_ct_bits[MAX_GLYPHS / 32u];
+    uint8_t                     glyph_styles[MAX_GLYPHS];
     UiCtQuad                   *ct_quads;
     uint32_t                    ct_quads_cap;
     UiLastFrame                 last_frame;
@@ -2462,6 +2463,18 @@ static void draw_simple(
     ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, count, 0u, first);
 }
 
+static uint32_t glyph_draw_pad(const UiGpu *g, uint32_t i, uint32_t ct_params) {
+    uint32_t style = g->glyph_styles[i];
+    uint32_t pad = ct_params;
+    uint32_t code = ui_glyph_gamma_code(style);
+    if (code != 0u) pad = (pad & ~0xFFFFu) | (400u + code * 100u);
+    uint32_t aa = ui_glyph_aa(style);
+    bool bgr = (ct_params & 0x10000u) != 0u;
+    if (aa == UI_GLYPH_AA_SUBPIXEL) bgr = false;
+    else if (aa == UI_GLYPH_AA_BGR) bgr = true;
+    return (pad & ~0x10000u) | (bgr ? 0x10000u : 0u);
+}
+
 static void draw_glyphs(
     const UiGpu *g, ID3D12GraphicsCommandList *cmd, const UiPsoSet *psos,
     uint32_t first, uint32_t count, uint32_t clip_cnt,
@@ -2475,15 +2488,26 @@ static void draw_glyphs(
     uint32_t i = first, end = first + count;
     while (i < end) {
         bool is_ct = glyph_ct_get(g->glyph_ct_bits, i);
+        uint32_t pad = is_ct ? glyph_draw_pad(g, i, ct_params) : 0u;
         uint32_t j = i + 1u;
-        while (j < end && glyph_ct_get(g->glyph_ct_bits, j) == is_ct) j++;
+        while (j < end && glyph_ct_get(g->glyph_ct_bits, j) == is_ct &&
+               (!is_ct || glyph_draw_pad(g, j, ct_params) == pad)) j++;
         ID3D12GraphicsCommandList_SetPipelineState(
             cmd, is_ct ? psos->pso[UI_PSO_GLYPH_CT] : psos->pso[UI_PSO_GLYPH]
         );
-        set_draw_cb(cmd, i, clip_cnt, 0u, is_ct ? ct_params : 0u);
+        set_draw_cb(cmd, i, clip_cnt, 0u, pad);
         ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, j - i, 0u, i);
         i = j;
     }
+}
+
+static bool runs_request_ct(const TextRun *runs, uint32_t count) {
+    if (!runs) return false;
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t aa = ui_glyph_aa(runs[i].glyph_style);
+        if (aa == UI_GLYPH_AA_SUBPIXEL || aa == UI_GLYPH_AA_BGR) return true;
+    }
+    return false;
 }
 
 static void draw_images(
@@ -3341,8 +3365,9 @@ uint64_t ui_gpu_render(
     bool shader_allows_ct = (g->override_psos[UI_PSO_GLYPH] == NULL)
                          || (g->override_psos[UI_PSO_GLYPH_CT] != NULL);
     ReleaseSRWLockShared(&g->pso_mu);
+    bool explicit_ct = runs_request_ct(caller_runs, caller_rn);
     bool ct_allowed = !g->surf.is_overlay && ct_env != 0 && shader_allows_ct
-                   && (ct_env == 1 || (!g->headless && ct_os_en));
+                   && (ct_env == 1 || explicit_ct || (!g->headless && ct_os_en));
     bool bg_opaque = (g->surf.kind != UI_WIN_SURFACE_DCOMP);
     bool ct_frame = false;
     if (!ct_allowed) {
@@ -3356,7 +3381,10 @@ uint64_t ui_gpu_render(
     uint32_t cn = fb_cn;
     lf->base_g_band_n = 0u;
     lf->ov_g_band_n = 0u;
-    if (ct_frame) ui_text_set_ct_mask(g->text, g->glyph_ct_bits, MAX_GLYPHS);
+    if (ct_frame) {
+        ui_text_set_ct_mask(g->text, g->glyph_ct_bits, MAX_GLYPHS);
+        ui_text_set_style_mask(g->text, g->glyph_styles, MAX_GLYPHS);
+    }
     uint32_t base_g = shape_layer_glyphs(
         g->text, caller_runs, caller_rn, text_bytes, text_len, false, base_max_band, base_r_mask,
         g->glyphs, 0u, g->clips, &cn, fb_cn, lf->base_g_bands, &lf->base_g_band_n
@@ -3365,7 +3393,10 @@ uint64_t ui_gpu_render(
         g->text, caller_runs, caller_rn, text_bytes, text_len, true, ov_max_band, ov_r_mask,
         g->glyphs, base_g, g->clips, &cn, fb_cn, lf->ov_g_bands, &lf->ov_g_band_n
     );
-    if (ct_frame) ui_text_set_ct_mask(g->text, NULL, 0u);
+    if (ct_frame) {
+        ui_text_set_ct_mask(g->text, NULL, 0u);
+        ui_text_set_style_mask(g->text, NULL, 0u);
+    }
     lf->base_ig_band_n = 0u;
     lf->ov_ig_band_n = 0u;
     uint32_t base_ig = 0u, ov_ig = 0u;

@@ -10,7 +10,7 @@
 namespace ui.web
 
 /// Wire version written to `header[0]`.
-pub const ABI_VERSION: u32 = 2u32
+pub const ABI_VERSION: u32 = 3u32
 /// Number of `u32` words in the serialized frame header (128 bytes).
 pub const HEADER_WORDS: u64 = 32u64
 /// Initial live-node reservation for `Surface.open`; grows automatically on demand.

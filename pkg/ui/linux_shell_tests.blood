@@ -9499,3 +9499,31 @@ int main(void) {
         assert ran.stderr.contains("ui wgpu: no memory to upload a frame's images")
     }
 }
+
+test "Linux glyph controls: HarfBuzz tracking/tnum and feature-aware width caches share Font feature bits" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let txt: str = std.sys.Fs.read_text("pkg/ui/linux/text_linux.c")?
+        let wg: str = std.sys.Fs.read_text("pkg/ui/linux/wgpu_linux.c")?
+        let sh: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
+        for row in [
+            "uint32_t feat;",
+            "hash_shape_key(f->key, fb_key, feat, s, len)",
+            "ui_feature_tracking_em(feat) * ((float)(f->key & 0xFFFFu) / 4.0f)",
+            "g.adv += tracking_px;",
+            "hb_feature_from_string(\"tnum=1\", -1, &hbf)",
+            "uint32_t feat = ui_run_feature_bits(tr);",
+            "shape(t, f, fb, s, len, feat, &tw, &shaped)",
+        ] { assert txt.contains(row) }
+        for row in [
+            "uint32_t feat;",
+            "uint8_t face = (uint8_t)((weight & 255u) < UI_FACE_SLOTS ? (weight & 255u) : 0u);",
+            "uint32_t feat = ui_font_feature_bits(weight);",
+            "ui_measure_width_hash(owner_id, text, (size_t)text_len, px_q4, scale_bits, size_milli, face, feat)",
+            "ui_measure_width_matches(we, owner_id, wh, px_q4, scale_bits, size_milli, face, feat, text, (size_t)text_len)",
+            "double tracking_px = (double)ui_feature_tracking_em(feat) * ((double)px_q4 / 4.0);",
+            "w_px += tracking_px;",
+            "uint32_t cw = face == UI_FACE_LIGHT ? UI_FACE_LIGHT : (face <= 3u ? face : 0u);",
+        ] { assert wg.contains(row) }
+        assert sh.contains("(uint32_t)weight, family, family_len")
+    }
+}

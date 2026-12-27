@@ -2310,3 +2310,50 @@ static int MultiByteToWideChar(uint32_t cp, uint32_t fl, const char *s, int cb, 
         assert (run_cmd([exe])?).status is .Code { code: 0 }
     }
 }
+
+test "Windows glyph controls: per-run GlyphAA/gamma shape masks, tracking feature bits, and shader gamma range" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let txt: str = std.sys.Fs.read_text("pkg/ui/win/text_win.c")?
+        let gpu: str = std.sys.Fs.read_text("pkg/ui/win/d3d12_win.c")?
+        let sh: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+        let hdr: str = std.sys.Fs.read_text("pkg/ui/win/ui_win.h")?
+        let hlsl: str = std.sys.Fs.read_text("pkg/ui/win/shaders.hlsl")?
+        for row in [
+            "shape_apply_tracking(",
+            "shape_apply_tracking(t, n, feat, &tw);",
+            "shape_cache_home(face_slot, rev, feat, em_q4, bucket, h)",
+            "uint32_t feat = ui_font_feature_bits(weight);",
+            "uint32_t face = ui_win_sanitize_caller_face(weight & 255u);",
+            "em.feat = ui_run_feature_bits(tr);",
+            "em.glyph_style = tr->glyph_style;",
+            "ui_glyph_aa(em->glyph_style) != UI_GLYPH_AA_GRAY",
+            "t->style_mask[out_ix] = (uint8_t)(em->glyph_style & 0xFFu);",
+            "void ui_text_set_style_mask(UiText *t, uint8_t *styles, uint32_t style_cap)",
+            "uint32_t feat = ui_font_feature_bits(face);",
+        ] { assert txt.contains(row) }
+        for row in [
+            "uint8_t                     glyph_styles[MAX_GLYPHS];",
+            "static uint32_t glyph_draw_pad(const UiGpu *g, uint32_t i, uint32_t ct_params)",
+            "uint32_t code = ui_glyph_gamma_code(style);",
+            "if (code != 0u) pad = (pad & ~0xFFFFu) | (400u + code * 100u);",
+            "if (aa == UI_GLYPH_AA_SUBPIXEL) bgr = false;",
+            "else if (aa == UI_GLYPH_AA_BGR) bgr = true;",
+            "static bool runs_request_ct(const TextRun *runs, uint32_t count)",
+            "bool explicit_ct = runs_request_ct(caller_runs, caller_rn);",
+            "ct_env == 1 || explicit_ct || (!g->headless && ct_os_en)",
+            "ui_text_set_style_mask(g->text, g->glyph_styles, MAX_GLYPHS);",
+            "ui_text_set_style_mask(g->text, NULL, 0u);",
+        ] { assert gpu.contains(row) }
+        assert hdr.contains("void           ui_text_set_style_mask(UiText *t, uint8_t *styles, uint32_t style_cap);")
+        // Shell forwards the full measure_key/feature key instead of masking to the face slot.
+        assert sh.contains("(uint32_t)weight, family, family_len")
+        assert sh.contains("return ui_text_field_offsets(\n        ui_gpu_text(s->gpu), effective_scale(s), text, len, size,\n        (uint32_t)face, bytes, count, out, cap\n    );")
+        // Shader supports explicit gamma 0.5..3.5 (code 1..31 -> 500..3500 milligamma); light tuning stays.
+        assert hlsl.contains("float g = clamp(gamma, 0.5, 3.5);")
+        assert hlsl.contains("if (pol == 2u) { return a; }")
+        assert hlsl.contains("txb_strengthen(a, ink_srgb), ink_lin, ink_srgb, 0.11")
+        // GPU-free reference of the packing contract mirrors pkg/ui/ui_clips.h.
+        assert ((3u32 | (10u32 << 2u32)) & 3u32) == 3u32
+        assert (((3u32 | (10u32 << 2u32)) >> 2u32) & 31u32) == 10u32
+    }
+}

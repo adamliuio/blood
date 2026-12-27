@@ -391,6 +391,17 @@ impl ui.Stamp for ui.tokens.Theme {
     }
 }
 
+impl ui.Stamp for ui.GlyphAA {
+    fn stamp(v: Self) -> u64 {
+        match v {
+            .Default => 0u64,
+            .Grayscale => 1u64,
+            .Subpixel => 2u64,
+            .SubpixelBgr => 3u64,
+        }
+    }
+}
+
 impl ui.Stamp for ui.Font {
     fn stamp(v: Self) -> u64 {
         // Mix every raw field rather than quantized run_style() bits so distinct Fonts do not
@@ -403,7 +414,9 @@ impl ui.Stamp for ui.Font {
         let h = ui.stamp_mix(h, ui.Stamp.stamp(v.line_height))
         let h = ui.stamp_mix(h, ui.Stamp.stamp(v.trim_line_height))
         let h = ui.stamp_mix(h, ui.Stamp.stamp(v.tabular_digits))
-        ui.stamp_mix(h, ui.Stamp.stamp(v.letter_spacing))
+        let h = ui.stamp_mix(h, ui.Stamp.stamp(v.letter_spacing))
+        let h = ui.stamp_mix(h, ui.Stamp.stamp(v.glyph_aa))
+        ui.stamp_mix(h, ui.Stamp.stamp(v.glyph_gamma))
     }
 }
 

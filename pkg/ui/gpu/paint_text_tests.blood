@@ -611,6 +611,7 @@ test "emit_paint_texts_at performs zero heap allocations" {
         face: ui.FACE_MONO
         align: ui.paint_text_probe_align_code(.Center)
         flags: PT_FLAG_TRIM_CAP
+        glyph_style: 0
     }
     // Seven per-mark skip guards: empty len, off > len, len > rem, zero alpha_u8,
     // overflowing run_tr, overflowing shifted_tr, and outside run_clip + pad.

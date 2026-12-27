@@ -124,6 +124,7 @@ typedef struct {
     uint64_t hash;
     float    width_pt;
     uint16_t size_milli;
+    uint16_t feat;
     uint8_t  face;
     uint8_t  len;
     bool     used;
@@ -139,6 +140,7 @@ typedef struct {
     uint64_t last_use;
     uint32_t len;
     uint16_t size_milli;
+    uint16_t feat;
     uint8_t  face;
     bool     used;
     uint8_t *text;
@@ -163,6 +165,7 @@ typedef struct {
     uint32_t len, cap;
     float trunc_w;
     uint16_t size;
+    uint16_t feat;
     uint8_t face;
 } Label;
 
@@ -1344,11 +1347,12 @@ static inline uint64_t fnv1a_bytes(const uint8_t *bytes, uint32_t len) {
 }
 
 static uint64_t txb_frame_hash(const uint8_t *text, uint32_t len, uint16_t size_milli,
-                               uint8_t face, uint64_t width_milli, uint64_t height_milli) {
+                               uint8_t face, uint32_t feat, uint64_t width_milli, uint64_t height_milli) {
     uint64_t h = fnv1a_bytes(text, len);
     h = (h ^ (uint64_t)len) * 1099511628211uLL;
     h = (h ^ size_milli) * 1099511628211uLL;
     h = (h ^ face) * 1099511628211uLL;
+    h = (h ^ feat) * 1099511628211uLL;
     h = (h ^ width_milli) * 1099511628211uLL;
     h = (h ^ height_milli) * 1099511628211uLL;
     return h;
@@ -1357,10 +1361,10 @@ static uint64_t txb_frame_hash(const uint8_t *text, uint32_t len, uint16_t size_
 // Returns a retained cached frame for the exact key, or NULL. Four-slot linear probing keeps
 // lookups bounded while avoiding direct-map thrash between two nearby labels.
 static CTFrameRef txb_frame_cache_lookup(UiMetal *m, const uint8_t *text, uint32_t len,
-                                         uint16_t size_milli, uint8_t face,
+                                         uint16_t size_milli, uint8_t face, uint32_t feat,
                                          uint64_t width_milli, uint64_t height_milli) {
     if (!m || !text || len == 0) return NULL;
-    uint64_t h = txb_frame_hash(text, len, size_milli, face, width_milli, height_milli);
+    uint64_t h = txb_frame_hash(text, len, size_milli, face, feat, width_milli, height_milli);
     uint32_t base = (uint32_t)(h & (CTFRAME_CACHE_SIZE - 1));
     CTFrameRef found = NULL;
     os_unfair_lock_lock(&m->txb_frame_mu);
@@ -1368,7 +1372,7 @@ static CTFrameRef txb_frame_cache_lookup(UiMetal *m, const uint8_t *text, uint32
         CTFrameCacheEntry *e = &m->txb_frames[(base + i) & (CTFRAME_CACHE_SIZE - 1)];
         if (!e->used) break;
         if (e->hash == h && e->len == len && e->size_milli == size_milli && e->face == face &&
-            e->width_milli == width_milli && e->height_milli == height_milli &&
+            e->feat == feat && e->width_milli == width_milli && e->height_milli == height_milli &&
             e->frame && e->text && memcmp(e->text, text, len) == 0) {
             e->last_use = ++m->txb_frame_clock;
             found = (CTFrameRef)CFRetain(e->frame);
@@ -1382,14 +1386,14 @@ static CTFrameRef txb_frame_cache_lookup(UiMetal *m, const uint8_t *text, uint32
 // Stores a retained frame and a full copy of its text, evicting the coldest probed entry when
 // the four-slot window is full. Copy failure simply skips caching; rendering still proceeds.
 static void txb_frame_cache_store(UiMetal *m, const uint8_t *text, uint32_t len,
-                                  uint16_t size_milli, uint8_t face,
+                                  uint16_t size_milli, uint8_t face, uint32_t feat,
                                   uint64_t width_milli, uint64_t height_milli,
                                   CTFrameRef frame) {
     if (!m || !text || len == 0 || !frame) return;
     uint8_t *copy = malloc(len);
     if (!copy) return;
     memcpy(copy, text, len);
-    uint64_t h = txb_frame_hash(text, len, size_milli, face, width_milli, height_milli);
+    uint64_t h = txb_frame_hash(text, len, size_milli, face, feat, width_milli, height_milli);
     uint32_t base = (uint32_t)(h & (CTFRAME_CACHE_SIZE - 1));
     os_unfair_lock_lock(&m->txb_frame_mu);
     uint32_t slot = base;
@@ -1407,7 +1411,7 @@ static void txb_frame_cache_store(UiMetal *m, const uint8_t *text, uint32_t len,
     *dst = (CTFrameCacheEntry){
         .hash = h, .width_milli = width_milli, .height_milli = height_milli,
         .last_use = ++m->txb_frame_clock, .len = len, .size_milli = size_milli,
-        .face = face, .used = true, .text = copy, .frame = frame,
+        .feat = (uint16_t)feat, .face = face, .used = true, .text = copy, .frame = frame,
     };
     os_unfair_lock_unlock(&m->txb_frame_mu);
 }
@@ -1537,11 +1541,44 @@ static void ui_ct_fill_caret_table(CTLineRef line, CFIndex utf16_len,
     }
 }
 
-// Font.measure_key() packs 11 feature bits (0x7ff00: letter_spacing, tabular_digits) above the
-// 8-bit face slot. Mask to the slot until CoreText measurement applies those bits.
+// Font.measure_key() packs feature bits (0x7ff00: letter_spacing, tabular_digits) and glyph
+// style above the 8-bit face slot. CoreText applies tracking via kCTKernAttributeName and
+// tabular digits via a CTFont feature copy; glyph_style affects rasterization only.
 static inline uint8_t measure_key_face(uint32_t key) {
     _Static_assert(FACE_SLOTS == 256, "8-bit face slot mask requires 256 slots");
     return (uint8_t)(key & 255u);
+}
+
+static CFDictionaryRef font_attrs_for_ctfont(UiMetal *m, CTFontRef font);
+
+static inline CGFloat txb_tracking_pt(uint32_t feat, uint16_t size_milli) {
+    if ((feat & UI_FEAT_TRACK_MASK) == 0u) return 0.0;
+    return (CGFloat)ui_feature_tracking_em(feat) * ((CGFloat)size_milli / 64.0);
+}
+
+// +1 retained font for `feat`: applies tabular/case feature substitutions when requested.
+static CTFontRef copy_font_feat(UiMetal *m, uint16_t size_milli, uint8_t face, uint32_t feat) {
+    CTFontRef font = copy_font_with_meta(m, size_milli, face, NULL, NULL);
+    if (font && (feat & UI_FEAT_TNUM) != 0u && face != FACE_TABULAR_MONO) {
+        CGFloat pt = (CGFloat)size_milli / 64.0;
+        if (pt < 6.0) pt = 6.0;
+        font = with_tabular_digits(font, pt);
+    }
+    return font;
+}
+
+// +1 retained attributed-string attributes for `font` with optional tracking. When tracking is
+// zero this returns the cached font-only dictionary (retained for the caller).
+static CFDictionaryRef copy_text_attrs(UiMetal *m, CTFontRef font, uint32_t feat, uint16_t size_milli) {
+    CGFloat kern = txb_tracking_pt(feat, size_milli);
+    if (kern == 0.0) {
+        CFDictionaryRef base = font_attrs_for_ctfont(m, font);
+        return base ? (CFDictionaryRef)CFRetain(base) : NULL;
+    }
+    NSNumber *kern_num = [NSNumber numberWithDouble:(double)kern];
+    const void *keys[2] = { kCTFontAttributeName, kCTKernAttributeName };
+    const void *vals[2] = { font, (__bridge const void *)kern_num };
+    return CFDictionaryCreate(NULL, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 }
 
 /// One shaped line for hit testing, caret placement, selection and reveal. Each
@@ -1556,12 +1593,16 @@ uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, f
         !isfinite(size) || size <= 0 || face > UINT32_MAX) return 0;
     uint16_t sm = txb_size_milli(size);
     if (sm == 0u) return 0;
-    CTFontRef font = copy_font(m, sm, measure_key_face((uint32_t)face));
+    uint32_t fkey = (uint32_t)face;
+    uint32_t feat = ui_font_feature_bits(fkey);
+    CTFontRef font = copy_font_feat(m, sm, measure_key_face(fkey), feat);
     if (!font) return 0;
     NSString *string = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
     if (!string) { CFRelease(font); return 0; }
-    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:string
-        attributes:@{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)font }];
+    CFDictionaryRef fattr = copy_text_attrs(m, font, feat, sm);
+    NSAttributedString *attr = fattr ? [[NSAttributedString alloc] initWithString:string
+        attributes:(__bridge NSDictionary *)fattr] : nil;
+    if (fattr) CFRelease(fattr);
     CTLineRef line = attr ? CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr) : NULL;
     if (!line) { CFRelease(font); return 0; }
 
@@ -1758,10 +1799,11 @@ cleanup:
     return done;
 }
 
-static uint64_t text_hash(const uint8_t *text, uint32_t len, uint16_t size_milli, uint8_t face) {
+static uint64_t text_hash(const uint8_t *text, uint32_t len, uint16_t size_milli, uint8_t face, uint32_t feat) {
     uint64_t h = fnv1a_bytes(text, len);
     h = (h ^ size_milli) * 1099511628211uLL;
     h = (h ^ face) * 1099511628211uLL;
+    h = (h ^ feat) * 1099511628211uLL;
     return h;
 }
 
@@ -1775,13 +1817,13 @@ typedef struct {
 } WidthLookup;
 
 static WidthLookup width_lookup(UiMetal *m, const uint8_t *text, uint32_t len,
-                                uint16_t size_milli, uint8_t face) {
-    uint64_t h = text_hash(text, len, size_milli, face);
+                                uint16_t size_milli, uint8_t face, uint32_t feat) {
+    uint64_t h = text_hash(text, len, size_milli, face, feat);
     uint32_t start = (uint32_t)(h ^ (h >> 32));
     for (uint32_t i = 0; i < 4; ++i) {
         WidthCacheEntry *we = &m->width_cache[(start + i) & (WIDTH_CACHE_SIZE - 1u)];
         if (!we->used) return (WidthLookup){ we, h, false };
-        if (we->hash == h && we->size_milli == size_milli && we->face == face &&
+        if (we->hash == h && we->size_milli == size_milli && we->face == face && we->feat == feat &&
             we->len == len && memcmp(we->bytes, text, len) == 0) {
             return (WidthLookup){ we, h, true };
         }
@@ -1795,9 +1837,10 @@ bool ui_metal_measure_text_cached(UiMetal *m, const uint8_t *text, uint64_t text
     if (!m || !text || !text_len || text_len > WIDTH_MAX_BYTES || !width ||
         !(size_pt > 0.0f) || !isfinite(size_pt)) return false;
     uint8_t face = measure_key_face(weight);
+    uint32_t feat = ui_font_feature_bits(weight);
     uint16_t size_milli = txb_size_milli(size_pt);
     os_unfair_lock_lock(&m->width_mu);
-    WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face);
+    WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face, feat);
     if (found.hit) *width = found.entry->width_pt;
     os_unfair_lock_unlock(&m->width_mu);
     // Count only hits here: misses and length bypasses fall through to ui_metal_measure_text.
@@ -1816,12 +1859,13 @@ float ui_metal_measure_text(
     uint16_t size_milli = txb_size_milli(size_pt);
     bool custom_family = family != NULL && family_len > 0 && family_len <= 4096u;
     uint8_t face = measure_key_face(weight);
+    uint32_t feat = ui_font_feature_bits(weight);
 
     bool cacheable = !custom_family && text_len <= WIDTH_MAX_BYTES;
     uint64_t gen = 0;
     if (cacheable) {
         os_unfair_lock_lock(&m->width_mu);
-        WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face);
+        WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face, feat);
         float hit_pt = found.hit ? found.entry->width_pt : 0.0f;
         gen = m->width_gen;
         os_unfair_lock_unlock(&m->width_mu);
@@ -1856,9 +1900,10 @@ float ui_metal_measure_text(
                 font = with_weight(font, pt, (uint8_t)(face > 3u ? 3u : face));
             }
         }
-        if (!font) font = copy_font(m, size_milli, (uint8_t)(face <= FACE_MONO ? face : 0u));
+        if (!font) font = copy_font_feat(m, size_milli, (uint8_t)(face <= FACE_MONO ? face : 0u), feat);
+        else if (feat != 0u) { CFRelease(font); font = copy_font_feat(m, size_milli, face, feat); }
     } else {
-        font = copy_font(m, size_milli, face);
+        font = copy_font_feat(m, size_milli, face, feat);
     }
     if (!font) return 0.0f;
 
@@ -1867,9 +1912,7 @@ float ui_metal_measure_text(
         CFRelease(font);
         return 0.0f;
     }
-    const void *keys[1] = { kCTFontAttributeName };
-    const void *vals[1] = { font };
-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef attrs = copy_text_attrs(m, font, feat, size_milli);
     CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
     CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : NULL;
     double tw = line ? CTLineGetTypographicBounds(line, NULL, NULL, NULL) : 0.0;
@@ -1885,11 +1928,12 @@ float ui_metal_measure_text(
         // means this width came from the old binding and must not be cached.
         os_unfair_lock_lock(&m->width_mu);
         if (m->width_gen == gen) {
-            WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face);
+            WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face, feat);
             WidthCacheEntry *we = found.entry;
             we->hash = found.hash;
             we->width_pt = out_pt;
             we->size_milli = size_milli;
+            we->feat = (uint16_t)feat;
             we->face = face;
             we->len = (uint8_t)text_len;
             memcpy(we->bytes, text, (size_t)text_len);
@@ -3747,7 +3791,7 @@ static bool try_emit_fast_single_line(
 #ifdef UI_METAL_TEST
     if (m->disable_cp_fast_path) return false;
 #endif
-    if (tr->face == FACE_TABULAR_MONO) return false; // Preserve tnum/case feature substitutions via CTLine.
+    if (tr->face == FACE_TABULAR_MONO || ui_run_feature_bits(tr) != 0u) return false; // Preserve tnum/tracking via CTLine.
     uint8_t al = tr->align & 0x03u;
     if (trim_cap && al == 1u) return false; // Optical glyph-path centering stays on CTLine.
     if (font_id == 0u) return false;
@@ -3867,19 +3911,19 @@ static bool emit_ct_line_glyphs(
 
 // Return an owned, full-width line and, when it is cacheable, the slot that keeps it. Layout and
 // truncation stay separate: two views with different widths share this line, never its ellipsis.
-static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
+static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run, uint32_t feat,
                             const uint8_t *text, double *width, Label **out_slot) {
     uint32_t len = run->byte_len;
     Label *slot = NULL;
     *out_slot = NULL;
     if (len <= LABEL_MAX_BYTES) {
-        uint64_t h = text_hash(text, len, run->size_milli, run->face);
+        uint64_t h = text_hash(text, len, run->size_milli, run->face, feat);
         Label *set = m->labels[(h ^ (h >> 32)) & (LABEL_SETS - 1)];
         slot = set;
         for (uint32_t i = 0; i < LABEL_WAYS; i++) {
             Label *item = &set[i];
             if (!item->line) { slot = item; break; }
-            if (item->face == run->face && item->size == run->size_milli &&
+            if (item->face == run->face && item->feat == feat && item->size == run->size_milli &&
                 item->len == len && memcmp(item->bytes, text, len) == 0) {
                 item->used = ++m->label_clock;
                 *width = item->width;
@@ -3902,9 +3946,10 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
         ? CFStringCreateWithBytes(NULL, text, len, kCFStringEncodingUTF8, false)
         : CFStringCreateWithBytesNoCopy(NULL, text, len, kCFStringEncodingUTF8, false, kCFAllocatorNull);
     if (!str) return NULL;
-    CFDictionaryRef attrs = font_attrs_for_ctfont(m, font);
+    CFDictionaryRef attrs = copy_text_attrs(m, font, feat, run->size_milli);
     CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
     CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : NULL;
+    if (attrs) CFRelease(attrs);
     if (line && __builtin_expect(m->trace.enabled, 0)) m->trace.cur.line_builds++;
 #ifdef UI_METAL_TEST
     if (line) m->label_builds++;
@@ -3923,6 +3968,7 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
         slot->width = *width;
         slot->used = ++m->label_clock;
         slot->size = run->size_milli;
+        slot->feat = (uint16_t)feat;
         slot->face = run->face;
         slot->len = len;
         memcpy(slot->bytes, text, len);
@@ -3934,18 +3980,19 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
 // `line` cut with a trailing "…" to `max_w` points: an owned line, or NULL to draw it whole. A
 // cached slot keeps the cut for its last width, so a static label never re-truncates.
 static CTLineRef copy_truncated(UiMetal *m, Label *slot, CTLineRef line, CTFontRef font,
-                                float max_w, double *width) {
+                                uint32_t feat, uint16_t size_milli, float max_w, double *width) {
     if (slot && slot->trunc && slot->trunc_w == max_w) {
         *width = slot->trunc_width;
         return (CTLineRef)CFRetain(slot->trunc);
     }
     CFStringRef ell_s = CFStringCreateWithCString(NULL, "\xE2\x80\xA6", kCFStringEncodingUTF8);
-    CFDictionaryRef ea = ell_s ? font_attrs_for_ctfont(m, font) : NULL;
+    CFDictionaryRef ea = ell_s ? copy_text_attrs(m, font, feat, size_milli) : NULL;
     CFAttributedStringRef eas = ea ? CFAttributedStringCreate(NULL, ell_s, ea) : NULL;
     CTLineRef tok = eas ? CTLineCreateWithAttributedString(eas) : NULL;
     CTLineRef trunc = tok ? CTLineCreateTruncatedLine(line, max_w, kCTLineTruncationEnd, tok) : NULL;
     if (tok) CFRelease(tok);
     if (eas) CFRelease(eas);
+    if (ea) CFRelease(ea);
     if (ell_s) CFRelease(ell_s);
     if (!trunc) return NULL;
     if (__builtin_expect(m->trace.enabled, 0)) m->trace.cur.line_builds++;
@@ -4099,6 +4146,7 @@ static bool shape_runs_to_glyphs(
 ) {
     uint16_t cur_size = 0u;
     uint8_t cur_face = 0u;
+    uint32_t cur_feat = 0u;
     CTFontRef cur_font = NULL;
     uint32_t cur_font_id = 0u;
     bool cur_system_mono = false;
@@ -4199,12 +4247,18 @@ static bool shape_runs_to_glyphs(
             (_Float16)a,
         };
 
-        if (!cur_font || tr->size_milli != cur_size || tr->face != cur_face) {
+        uint32_t run_feat = ui_run_feature_bits(tr);
+        if (!cur_font || tr->size_milli != cur_size || tr->face != cur_face || run_feat != cur_feat) {
             if (cur_font) CFRelease(cur_font);
-            cur_font = copy_font_with_meta(m, tr->size_milli, tr->face, &cur_system_mono, &cur_has_features);
-            if (!cur_font) { cur_size = 0u; cur_font_id = 0u; cur_has_features = false; continue; }
+            cur_font = copy_font_feat(m, tr->size_milli, tr->face, run_feat);
+            if (!cur_font) { cur_size = 0u; cur_feat = 0u; cur_font_id = 0u; cur_has_features = false; continue; }
+            os_unfair_lock_lock(&m->font_mu);
+            cur_system_mono = (tr->face == FACE_MONO && m->faces[FACE_MONO].desc == NULL);
+            cur_has_features = (m->faces[tr->face].features != NULL) || (run_feat & UI_FEAT_TNUM) != 0u;
+            os_unfair_lock_unlock(&m->font_mu);
             cur_size = tr->size_milli;
             cur_face = tr->face;
+            cur_feat = run_feat;
             cur_font_id = font_id_for_ctfont(m, cur_font);
             CTFontSymbolicTraits traits = CTFontGetSymbolicTraits(cur_font);
             cur_is_mono = (traits & kCTFontMonoSpaceTrait) != 0u;
@@ -4240,7 +4294,7 @@ static bool shape_runs_to_glyphs(
             double h_milli_d = round((double)tr->rect[3] * 1000.0);
             uint64_t width_milli = w_milli_d > 1e13 ? 10000000000000ull : (uint64_t)w_milli_d;
             uint64_t height_milli = h_milli_d > 1e13 ? 10000000000000ull : (uint64_t)h_milli_d;
-            CTFrameRef frame = txb_frame_cache_lookup(m, run_text, run_len, tr->size_milli, tr->face, width_milli, height_milli);
+            CTFrameRef frame = txb_frame_cache_lookup(m, run_text, run_len, tr->size_milli, tr->face, run_feat, width_milli, height_milli);
             if (!frame) {
                 // The caller lends its text only until present returns. A cached CTFrame
                 // keeps its attributed string, so it needs an owning copy even on ASCII input.
@@ -4261,9 +4315,16 @@ static bool shape_runs_to_glyphs(
                     { kCTParagraphStyleSpecifierMaximumLineHeight, sizeof(CGFloat), &line_h },
                 };
                 CTParagraphStyleRef pstyle = CTParagraphStyleCreate(psettings, 4);
-                const void *mkeys[2] = { kCTFontAttributeName, kCTParagraphStyleAttributeName };
-                const void *mvals[2] = { font, pstyle };
-                CFDictionaryRef attrs = pstyle ? CFDictionaryCreate(NULL, mkeys, mvals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+                CGFloat kern = txb_tracking_pt(run_feat, tr->size_milli);
+                NSNumber *kern_num = kern != 0.0 ? [NSNumber numberWithDouble:(double)kern] : nil;
+                CFMutableDictionaryRef attrs = (pstyle && font)
+                    ? CFDictionaryCreateMutable(NULL, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+                    : NULL;
+                if (attrs) {
+                    CFDictionarySetValue(attrs, kCTFontAttributeName, font);
+                    if (kern_num) CFDictionarySetValue(attrs, kCTKernAttributeName, (__bridge const void *)kern_num);
+                    CFDictionarySetValue(attrs, kCTParagraphStyleAttributeName, pstyle);
+                }
                 CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
                 if (attrs) CFRelease(attrs);
                 if (pstyle) CFRelease(pstyle);
@@ -4280,7 +4341,7 @@ static bool shape_runs_to_glyphs(
                     m->trace.cur.line_builds++;
                     m->trace.cur.frame_builds++;
                 }
-                if (frame) txb_frame_cache_store(m, run_text, run_len, tr->size_milli, tr->face, width_milli, height_milli, frame);
+                if (frame) txb_frame_cache_store(m, run_text, run_len, tr->size_milli, tr->face, run_feat, width_milli, height_milli, frame);
                 if (path) CGPathRelease(path);
                 if (fs) CFRelease(fs);
                 CFRelease(astr);
@@ -4308,19 +4369,19 @@ static bool shape_runs_to_glyphs(
                 }
                 CFRelease(frame);
             }
-        } else if (cur_has_features || !try_emit_fast_single_line(m, tr, text_bytes + tr->byte_off, tr->byte_len,
+        } else if (run_feat != 0u || cur_has_features || !try_emit_fast_single_line(m, tr, text_bytes + tr->byte_off, tr->byte_len,
                                               trim_cap, self_clipped_scroll, font, cur_font_id,
                                               cur_system_mono, cur_is_mono, cur_has_color,
                                               cur_asc, cur_desc, cur_cap, shift_px, loose, col,
                                               out_glyphs, out_glyph_count, &ok)) {
             double tw = 0;
             Label *slot = NULL;
-            CTLineRef line = copy_label(m, font, tr, text_bytes + tr->byte_off, &tw, &slot);
+            CTLineRef line = copy_label(m, font, tr, run_feat, text_bytes + tr->byte_off, &tw, &slot);
             if (line) {
                 CTLineRef draw_line = line;
                 if (!self_clipped_scroll && tw > tr->rect[2] + 1.0 && tr->rect[2] > 20.0) {
                     double cut_w = tw;
-                    CTLineRef trunc = copy_truncated(m, slot, line, font, tr->rect[2], &cut_w);
+                    CTLineRef trunc = copy_truncated(m, slot, line, font, run_feat, tr->size_milli, tr->rect[2], &cut_w);
                     if (trunc) { draw_line = trunc; tw = cut_w; }
                 }
                 uint8_t al = tr->align & 0x03u;

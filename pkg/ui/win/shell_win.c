@@ -5540,11 +5540,11 @@ float blood_ui_measure_text(
 ) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || weight > (uint64_t)UINT32_MAX) return 0.0f;
-    // Font.measure_key() packs feature bits (0x7ff00) above the 8-bit face slot.
+    // Font.measure_key() packs feature bits (0x7ff00) and glyph style above the 8-bit face slot.
     _Static_assert(UI_FACE_SLOTS == 256u, "8-bit face slot mask requires 256 slots");
     return ui_text_measure(
         ui_gpu_text(s->gpu), effective_scale(s), text, text_len, size_pt,
-        (uint32_t)(weight & 255u), family, family_len
+        (uint32_t)weight, family, family_len
     );
 }
 
@@ -6098,11 +6098,11 @@ uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len
                                 float *out, uint64_t cap) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || face > (uint64_t)UINT32_MAX) return 0uLL;
-    // Font.measure_key() packs feature bits (0x7ff00) above the 8-bit face slot.
+    // Font.measure_key() packs feature bits (0x7ff00) and glyph style above the 8-bit face slot.
     _Static_assert(UI_FACE_SLOTS == 256u, "8-bit face slot mask requires 256 slots");
     return ui_text_field_offsets(
         ui_gpu_text(s->gpu), effective_scale(s), text, len, size,
-        (uint32_t)(face & 255u), bytes, count, out, cap
+        (uint32_t)face, bytes, count, out, cap
     );
 }
 

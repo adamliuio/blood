@@ -124,6 +124,50 @@ static inline uint32_t ui_run_band(const TextRun *tr) {
     return lane1 & UI_MAX_DRAW_BAND;
 }
 
+// Font.measure_key()/Font.run_style feature bits: low 8 bits tracking magnitude (1/4096 em,
+// three units per step above 256 -> quarter-em range), bit 8 tabular_digits, bit 9 negative sign.
+// Packed above the face byte in measure keys, and in clip lane 1 (>> 8) for banded runs.
+#define UI_FEAT_TRACK_MASK 511u
+#define UI_FEAT_TNUM       512u
+#define UI_FEAT_NEG        1024u
+#define UI_FEAT_MASK       2047u
+// TextRun.glyph_style: bits 0..1 GlyphAA, bits 2..6 gamma code (0 default, 1..31 -> 0.4+0.1*code).
+#define UI_GLYPH_AA_MASK     3u
+#define UI_GLYPH_AA_GRAY     1u
+#define UI_GLYPH_AA_SUBPIXEL 2u
+#define UI_GLYPH_AA_BGR      3u
+#define UI_GLYPH_GAMMA_SHIFT 2u
+#define UI_GLYPH_GAMMA_MASK  31u
+
+// Feature bits from a Font.measure_key()/host measure weight.
+static inline uint32_t ui_font_feature_bits(uint32_t key) {
+    return (key >> 8u) & UI_FEAT_MASK;
+}
+
+// Tracking in em units (signed), decoded from Font feature bits.
+static inline float ui_feature_tracking_em(uint32_t feat) {
+    uint32_t mag = feat & UI_FEAT_TRACK_MASK;
+    if (mag > 256u) mag = 256u + (mag - 256u) * 3u;
+    float em = (float)mag / 4096.0f;
+    return (feat & UI_FEAT_NEG) != 0u ? -em : em;
+}
+
+// Feature bits carried by a banded TextRun's clip lane 1 (upper 24 bits hold Font.run_style).
+static inline uint32_t ui_run_feature_bits(const TextRun *tr) {
+    if (!tr || (tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) != (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) {
+        return 0u;
+    }
+    uint32_t lane1 = 0u;
+    memcpy(&lane1, (const uint8_t *)&tr->clip + sizeof(uint32_t), sizeof(lane1));
+    return (lane1 >> 8u) & UI_FEAT_MASK;
+}
+
+// GlyphAA policy (0 default, 1 grayscale, 2 RGB subpixel, 3 BGR subpixel) and gamma code.
+static inline uint32_t ui_glyph_aa(uint32_t glyph_style) { return glyph_style & UI_GLYPH_AA_MASK; }
+static inline uint32_t ui_glyph_gamma_code(uint32_t glyph_style) {
+    return (glyph_style >> UI_GLYPH_GAMMA_SHIFT) & UI_GLYPH_GAMMA_MASK;
+}
+
 // Indexed, banded text uses lane 2 for presentation scale. A zero lane is identity.
 static inline float ui_run_scale(const TextRun *tr) {
     if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) != (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) return 1.0f;

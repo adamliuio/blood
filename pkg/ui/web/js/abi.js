@@ -2,7 +2,7 @@
 // Verified directly against `pkg/ui/mac/ui_types.h`, `pkg/ui/*.blood`,
 // `pkg/ui/linux/shaders.wgsl.inc`, and `pkg/ui/web/surface.blood` by `abi_check.js`.
 
-export const ABI_VERSION = 2
+export const ABI_VERSION = 3
 export const HEADER_WORDS = 32
 export const HEADER_BYTES = HEADER_WORDS * 4
 export const MAX_EDIT_BYTES = 1048576
@@ -91,7 +91,7 @@ export const STRIDE = Object.freeze({
   quad: 80,
   tri: 64,
   icon: 48,
-  run: 64,
+  run: 80,
   glyph: 32,
   stroke: 64,
   image: 64,
@@ -125,6 +125,7 @@ export const RUN = Object.freeze({
   shift: 48,
   loose: 56,
   fadeY: 60,
+  glyphStyle: 64,
 })
 
 export const STROKE = Object.freeze({

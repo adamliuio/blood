@@ -98,7 +98,7 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   for (const [k, f] of [
     ['rect', 'rect'], ['clip', 'clip'], ['byteOff', 'byte_off'], ['byteLen', 'byte_len'],
     ['sizeMilli', 'size_milli'], ['face', 'face'], ['align', 'align'], ['rgba', 'rgba'],
-    ['shift', 'shift'], ['loose', 'loose'], ['fadeY', 'fade_y'],
+    ['shift', 'shift'], ['loose', 'loose'], ['fadeY', 'fade_y'], ['glyphStyle', 'glyph_style'],
   ]) checkOff('TextRun', f, abi.RUN[k])
 
   for (const [k, f] of [
@@ -128,7 +128,7 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   ]) assert.equal(abi.SURFACE[k], surfLayout.offsets.get(f), `offsetof(SurfaceWire, ${f}) drift`)
 
   const surfConsts = parseBloodConsts(surface)
-  assert.equal(abi.ABI_VERSION, 2)
+  assert.equal(abi.ABI_VERSION, 3)
   assert.equal(abi.ABI_VERSION, surfConsts.get('ABI_VERSION'))
   assert.equal(abi.HEADER_WORDS, surfConsts.get('HEADER_WORDS'))
   assert.equal(abi.HEADER_BYTES, surfConsts.get('HEADER_WORDS') * 4)

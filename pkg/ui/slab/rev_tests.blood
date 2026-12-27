@@ -815,6 +815,12 @@ test "Stamp for Font hashes raw typography fields and invalidates View.memo past
         ui.Stamp.stamp(ui.Font { letter_spacing: -5.0, ..base }),
         ui.Stamp.stamp(ui.Font { letter_spacing: std.f32.INFINITY, ..base }),
         ui.Stamp.stamp(ui.Font { letter_spacing: std.f32.NAN, ..base }),
+        ui.Stamp.stamp(ui.Font { glyph_aa: .Grayscale, ..base }),
+        ui.Stamp.stamp(ui.Font { glyph_aa: .Subpixel, ..base }),
+        ui.Stamp.stamp(ui.Font { glyph_aa: .SubpixelBgr, ..base }),
+        ui.Stamp.stamp(ui.Font { glyph_gamma: 0.0001, ..base }),
+        ui.Stamp.stamp(ui.Font { glyph_gamma: 1.4, ..base }),
+        ui.Stamp.stamp(ui.Font { glyph_gamma: 2.2, ..base }),
     ]
     assert_all_distinct(stamps)
 
@@ -838,4 +844,40 @@ test "Stamp for Font hashes raw typography fields and invalidates View.memo past
     v.memo("font", wide_b, memo_font_body)
     assert v.decl.text_len[0] == 5
     v.finish_build()
+}
+
+test "Font.glyph_style packs GlyphAA and quantized gamma, and measure_key carries it above the face slot" {
+    let base = ui.Font.sized(16.0, 3u8)
+    assert base.glyph_style() == 0u32
+    assert base.measure_key() == 3u32
+    let gray = ui.Font { glyph_aa: .Grayscale, ..base }
+    assert gray.glyph_style() == 1u32
+    let sub = ui.Font { glyph_aa: .Subpixel, ..base }
+    assert sub.glyph_style() == 2u32
+    let bgr = ui.Font { glyph_aa: .SubpixelBgr, ..base }
+    assert bgr.glyph_style() == 3u32
+    // Gamma 0 preserves host default; non-finite means default; finite values clamp 0.5..3.5,
+    // then quantize to code = round((g - 0.4) * 10), bits 2..6.
+    assert ui.Font { glyph_gamma: std.f32.NAN, ..base }.glyph_style() == 0u32
+    assert ui.Font { glyph_gamma: std.f32.INFINITY, ..base }.glyph_style() == 0u32
+    assert ui.Font { glyph_gamma: 1.4, ..base }.glyph_style() == (10u32 << 2u32)
+    assert ui.Font { glyph_gamma: 2.2, ..base }.glyph_style() == (18u32 << 2u32)
+    assert ui.Font { glyph_gamma: 0.1, ..base }.glyph_style() == (1u32 << 2u32)
+    assert ui.Font { glyph_gamma: 99.0, ..base }.glyph_style() == (31u32 << 2u32)
+    assert ui.Font { glyph_aa: .SubpixelBgr, glyph_gamma: 1.4, ..base }.glyph_style() == (3u32 | (10u32 << 2u32))
+    // measure_key: face in bits 0..7, feature bits in 8..18, glyph_style in 19..25.
+    let styled = ui.Font { size_pt: 16.0, face: 3u8, glyph_aa: .SubpixelBgr, glyph_gamma: 1.4, letter_spacing: 2.5 }
+    let style_bits = (3u32 | (10u32 << 2u32)) << 19u32
+    assert styled.measure_key() == (3u32 | (160u32 << 8u32) | style_bits)
+    // run_style keeps the existing pitch/feature layout; glyph_style travels in TextRun.glyph_style.
+    assert styled.run_style() == (160u32 << 8u32)
+    assert styled.tabular_digits
+}
+
+test "FieldFont forwards glyph_aa/glyph_gamma and invalidates FieldLine.shape on change" {
+    let f = ui.FieldFont { size: 12.0, face: 2u8, glyph_aa: .Subpixel, glyph_gamma: 1.4 }
+    assert f.text_font().glyph_style() == (2u32 | (10u32 << 2u32))
+    let plain = ui.FieldFont { size: 12.0, face: 2u8 }
+    assert plain.text_font().glyph_style() == 0u32
+    assert f.text_font().glyph_gamma == 1.4 && f.text_font().glyph_aa == .Subpixel
 }

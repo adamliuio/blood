@@ -930,7 +930,7 @@ float3 txb_ct_gamma_cov(float3 a, float ink_lin, float ink_srgb, float bg_srgb, 
 
 float3 txb_ct_coverage(float3 cov, float luminance, uint pol, float gamma) {
     float3 a = saturate(cov);
-    float g = clamp(gamma, 1.0, 2.2);
+    float g = clamp(gamma, 0.5, 3.5);
     float inv_g = 1.0 / g;
     float ink_lin = saturate(luminance);
     float ink_srgb = txb_srgb_encode(ink_lin);
@@ -944,7 +944,7 @@ float3 txb_ct_coverage(float3 cov, float luminance, uint pol, float gamma) {
     );
 }
 
-// draw_pad packs ClearType contrast in bits 0..15 (1000..2200, 0 -> 1400) and BGR order in bit 16.
+// draw_pad packs ClearType contrast/gamma in bits 0..15 (500..3500, 0 -> 1400) and BGR order in bit 16.
 // Paired with SrcBlend=ONE, DestBlend=INV_SRC1_COLOR, SrcBlendAlpha=ZERO, DestBlendAlpha=ONE so
 // opaque dst.a == 1.0 stays strictly 1.0 for bit-exact DirectComposition pass-through.
 GlyphCtFOut glyph_ct_fs(GlyphVOut inp) {

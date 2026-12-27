@@ -885,7 +885,7 @@ function assertRestoredPaint(ctx) {
 }
 
 // 12. Mixed ABI v1 header is rejected without poisoning dead = true.
-assert.equal(ABI_VERSION, 2)
+assert.equal(ABI_VERSION, 3)
 {
   const fake = makeFakeWasm()
   fake.headerState.abi = 1

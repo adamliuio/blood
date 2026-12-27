@@ -2146,6 +2146,7 @@ typedef struct {
     uint32_t px_q4;
     uint32_t scale_bits;
     uint16_t size_milli;
+    uint32_t feat;
     uint8_t  face;
     uint8_t  len;
     bool     used;
@@ -2160,7 +2161,7 @@ static uint32_t ui_measure_scale_bits(float sc) {
 
 static uint64_t ui_measure_width_hash(
     uint64_t owner_id, const uint8_t *text, size_t text_len,
-    uint32_t px_q4, uint32_t scale_bits, uint16_t size_milli, uint8_t face
+    uint32_t px_q4, uint32_t scale_bits, uint16_t size_milli, uint8_t face, uint32_t feat
 ) {
     uint64_t wh = ui_measure_fnv1a(text, text_len);
     wh = (wh ^ (uint64_t)text_len) * 1099511628211uLL;
@@ -2176,6 +2177,9 @@ static uint64_t ui_measure_width_hash(
     wh = (wh ^ (uint64_t)(size_milli & 0xFFu)) * 1099511628211uLL;
     wh = (wh ^ (uint64_t)(size_milli >> 8u)) * 1099511628211uLL;
     wh = (wh ^ (uint64_t)face) * 1099511628211uLL;
+    for (uint32_t b = 0u; b < 4u; b++) {
+        wh = (wh ^ ((feat >> (b * 8u)) & 0xFFu)) * 1099511628211uLL;
+    }
     wh = (wh ^ (wh >> 30)) * 0xbf58476d1ce4e5b9uLL;
     wh = (wh ^ (wh >> 27)) * 0x94d049bb133111ebuLL;
     wh ^= wh >> 31;
@@ -2188,20 +2192,20 @@ static uint32_t ui_measure_width_slot(uint64_t wh) {
 
 static bool ui_measure_width_matches(
     const MeasureWidthEntry *we, uint64_t owner_id, uint64_t wh,
-    uint32_t px_q4, uint32_t scale_bits, uint16_t size_milli, uint8_t face,
+    uint32_t px_q4, uint32_t scale_bits, uint16_t size_milli, uint8_t face, uint32_t feat,
     const uint8_t *text, size_t text_len
 ) {
     if (text_len > MEASURE_WIDTH_MAX_BYTES || (!text && text_len > 0u)) return false;
     return we->used && we->owner_id == owner_id && we->hash == wh &&
            we->px_q4 == px_q4 && we->scale_bits == scale_bits &&
-           we->size_milli == size_milli && we->face == face &&
+           we->size_milli == size_milli && we->face == face && we->feat == feat &&
            we->len == (uint8_t)text_len &&
            (text_len == 0u || memcmp(we->bytes, text, text_len) == 0);
 }
 
 static void ui_measure_width_store(
     MeasureWidthEntry *we, uint64_t owner_id, uint64_t wh, float width_pt,
-    uint32_t px_q4, uint32_t scale_bits, uint16_t size_milli, uint8_t face,
+    uint32_t px_q4, uint32_t scale_bits, uint16_t size_milli, uint8_t face, uint32_t feat,
     const uint8_t *text, size_t text_len
 ) {
     if (text_len > MEASURE_WIDTH_MAX_BYTES || (!text && text_len > 0u)) return;
@@ -2212,6 +2216,7 @@ static void ui_measure_width_store(
     we->scale_bits = scale_bits;
     we->size_milli = size_milli;
     we->face = face;
+    we->feat = feat;
     we->len = (uint8_t)text_len;
     if (text_len > 0u) memcpy(we->bytes, text, text_len);
     we->used = true;
@@ -2520,7 +2525,8 @@ float ui_text_measure(
     uint16_t size_milli = ui_linux_size_milli(size_pt);
     if (size_milli == 0u) return 0.0f;
     uint32_t px_q4 = ui_linux_px_q4(size_milli, sc);
-    uint8_t face = (uint8_t)(weight < UI_FACE_SLOTS ? weight : 0u);
+    uint8_t face = (uint8_t)((weight & 255u) < UI_FACE_SLOTS ? (weight & 255u) : 0u);
+    uint32_t feat = ui_font_feature_bits(weight);
     bool custom_family = family != NULL && family_len > 0 && family_len < MEASURE_PATH_CAP &&
                          memchr(family, 0, (size_t)family_len) == NULL;
 
@@ -2537,10 +2543,10 @@ float ui_text_measure(
         // System faces and unregistered user faces resolve to shared sys_faces entries (id 0);
         // registered user faces carry a monotonic id on MeasureRegFace that changes on rebind.
         owner_id = reg ? reg->id : 0uLL;
-        wh = ui_measure_width_hash(owner_id, text, (size_t)text_len, px_q4, scale_bits, size_milli, face);
+        wh = ui_measure_width_hash(owner_id, text, (size_t)text_len, px_q4, scale_bits, size_milli, face, feat);
         wslot = ui_measure_width_slot(wh);
         const MeasureWidthEntry *we = &g_measure.widths[wslot];
-        if (ui_measure_width_matches(we, owner_id, wh, px_q4, scale_bits, size_milli, face, text, (size_t)text_len)) {
+        if (ui_measure_width_matches(we, owner_id, wh, px_q4, scale_bits, size_milli, face, feat, text, (size_t)text_len)) {
             float cached = we->width_pt;
             pthread_mutex_unlock(&g_measure_mu);
             return cached;
@@ -2557,7 +2563,7 @@ float ui_text_measure(
         char fname[MEASURE_PATH_CAP];
         memcpy(fname, family, (size_t)family_len);
         fname[family_len] = '\0';
-        uint32_t cw = weight == UI_FACE_LIGHT ? UI_FACE_LIGHT : (weight <= 3u ? weight : 0u);
+        uint32_t cw = face == UI_FACE_LIGHT ? UI_FACE_LIGHT : (face <= 3u ? face : 0u);
         bool is_generic = strcasecmp(fname, "monospace") == 0 || strcasecmp(fname, "sans-serif") == 0 ||
                           strcasecmp(fname, "serif") == 0 || strcasecmp(fname, "system-ui") == 0;
         if (ui_measure_resolve_spec(g_measure.ft, fname, (size_t)family_len, cw, is_generic, &custom_ff)) {
@@ -2589,12 +2595,21 @@ float ui_text_measure(
     hb_buffer_clear_contents(g_measure.buf);
     hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)text_len, 0, (int)text_len);
     hb_buffer_guess_segment_properties(g_measure.buf);
-    hb_shape(f->hb, g_measure.buf, NULL, 0);
+    hb_feature_t hbf;
+    hb_feature_t *hbfs = NULL;
+    unsigned int nhbf = 0u;
+    if ((feat & UI_FEAT_TNUM) != 0u && hb_feature_from_string("tnum=1", -1, &hbf)) {
+        hbfs = &hbf;
+        nhbf = 1u;
+    }
+    hb_shape(f->hb, g_measure.buf, hbfs, nhbf);
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
+    double tracking_px = (double)ui_feature_tracking_em(feat) * ((double)px_q4 / 4.0);
     double w_px = 0.0;
     for (unsigned int i = 0; i < count; i++) {
+        w_px += tracking_px;
         if (info[i].codepoint == 0u && fb && fb->used) {
             FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster));
             if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
@@ -2608,7 +2623,7 @@ float ui_text_measure(
     if (cacheable) {
         ui_measure_width_store(
             &g_measure.widths[wslot], owner_id, wh, out_pt,
-            px_q4, scale_bits, size_milli, face, text, (size_t)text_len
+            px_q4, scale_bits, size_milli, face, feat, text, (size_t)text_len
         );
     }
     pthread_mutex_unlock(&g_measure_mu);
@@ -2718,7 +2733,8 @@ float ui_text_measure(
     uint16_t size_milli = ui_linux_size_milli(size_pt);
     if (size_milli == 0u) return 0.0f;
     if (size_milli < 384u) size_milli = 384u;
-    uint8_t face = (uint8_t)(weight < UI_FACE_SLOTS ? weight : 0u);
+    uint8_t face = (uint8_t)((weight & 255u) < UI_FACE_SLOTS ? (weight & 255u) : 0u);
+    uint32_t feat = ui_font_feature_bits(weight);
     if (family && family_len == 9u && memcmp(family, "monospace", 9u) == 0) {
         face = UI_FACE_MONO;
     }
@@ -2732,10 +2748,10 @@ float ui_text_measure(
         // 0uLL across windows) because mock ui_text_shape callbacks may customize system-face
         // widths per UiText instance.
         owner_id = ui_measure_mock_owner_id(&g_mock_owners, t);
-        wh = ui_measure_width_hash(owner_id, text, (size_t)text_len, px_q4, scale_bits, size_milli, face);
+        wh = ui_measure_width_hash(owner_id, text, (size_t)text_len, px_q4, scale_bits, size_milli, face, feat);
         wslot = ui_measure_width_slot(wh);
         const MeasureWidthEntry *we = &g_mock_widths[wslot];
-        if (ui_measure_width_matches(we, owner_id, wh, px_q4, scale_bits, size_milli, face, text, (size_t)text_len)) {
+        if (ui_measure_width_matches(we, owner_id, wh, px_q4, scale_bits, size_milli, face, feat, text, (size_t)text_len)) {
             return we->width_pt;
         }
     }
@@ -2759,10 +2775,14 @@ float ui_text_measure(
             out_pt = (w_isi - w_ii) * (float)ui_linux_utf8_scalars(text, text_len);
         }
     }
+    if ((feat & UI_FEAT_TRACK_MASK) != 0u) {
+        out_pt += ui_feature_tracking_em(feat) * ((float)px_q4 / 4.0f) / sc *
+                  (float)ui_linux_utf8_scalars(text, text_len);
+    }
     if (text_len <= MEASURE_WIDTH_MAX_BYTES) {
         ui_measure_width_store(
             &g_mock_widths[wslot], owner_id, wh, out_pt,
-            px_q4, scale_bits, size_milli, face, text, (size_t)text_len
+            px_q4, scale_bits, size_milli, face, feat, text, (size_t)text_len
         );
     }
     return out_pt;
