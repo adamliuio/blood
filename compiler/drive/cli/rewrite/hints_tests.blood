@@ -263,6 +263,8 @@ test "migration hints wire through warm and cold prepare, admit_checkout, and LS
         let exe = blood.drive_core.self_image_path() ?? fail NotFound {}
         let from_share = std.path.join_in(std.path.host_flavor(), cli_dir_of(exe), "share")
         let to_share = "${tmp.path}/share"
+        std.sys.Fs.create_dir_mode(to_share, 0o755)?
+        std.sys.Fs.create_dir_mode("$to_share/migrations", 0o755)?
         b2b_put(to_share, "migrations/to-0.0.24.blood", "Migration { to: \"0.0.24\", rules: [.Rename { from: \"oldpkg.Gone\", to: \"newpkg.Here\" }] }\n")
         let root = "${tmp.path}/ws"
         let warm_db = "${tmp.path}/warm"
