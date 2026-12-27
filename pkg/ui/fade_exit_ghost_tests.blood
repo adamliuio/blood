@@ -843,7 +843,8 @@ priv fn assert_ml_ghost_run(fb: ui.engine.FrameBuffers, zy: f32) {
 }
 
 test "exiting multiline field ghost keeps scaled top_inset and scroll_y height across rebuilds" {
-    assert std.mem.size_of<ui.engine.FadeText>() <= 64u64
+    // Fork glyph controls add GlyphAA/glyph_gamma to ui.Font, growing FadeText by 4 bytes.
+    assert std.mem.size_of<ui.engine.FadeText>() <= 68u64
     for zy in [1.0f32, 2.0f32] {
         let app = CardApp {}
         let w = ui.Scene.open<CardMsg>(16u64, 400.0, 400.0)
