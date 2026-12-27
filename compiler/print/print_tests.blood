@@ -2021,6 +2021,20 @@ fn f() -> u64 {
     assert blood.codec.encode(sr2.draft.def)? == blood.codec.encode(sr1.draft.def)?
 }
 
+test "printer keeps empty braces on non-nominal unit-variant defaults" {
+    let head = "namespace t\nenum E { empty, Ready }\nenum e { Empty }\nenum Boxed { empty }\n"
+    let body = "struct Cfg { value: E = E.empty {}, b: e = e.Empty {}, c: Boxed = Boxed.empty {},"
+    let (d1, d2, s1, s2) = rule_p_check_roundtrip("${head}${body} d: E = E.Ready {} }")?
+    assert d1 == d2
+    assert s1 == s2
+    assert s1 == d1
+    for want in ["value: E = E.empty {}", "b: e = e.Empty {}", "c: Boxed = Boxed.empty {}"] {
+        assert d1.contains(want)
+    }
+    assert d1.contains("d: E = E.Ready")
+    assert !d1.contains("E.Ready {}")
+}
+
 test "printer preserves parens on moved for-range bounds and return/break conditions" {
     let (r1, r2) = reprint_range_pair("namespace t; fn f(move a: u64) { for x: u64 in (move a)..4u64 {} }")?
     assert r1 == r2 && r1.contains("in (move a)..4u64")
