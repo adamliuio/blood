@@ -1145,3 +1145,46 @@ test "scan, shard-fold, buf-graph, dev-verified, and shared-rt keys stay injecti
     runtime_probe.record(runtime_only_a)
     assert runtime_probe.len() == 15
 }
+
+test "OBJ_RECEIPT_GLUE_DOMAIN separates BucketSpec, SetKey, and SetFrame and frames prefixes" {
+    let emitter_a = test_emitter("glueset-alpha", "")?
+    let emitter_b = test_emitter("glueset-beta", "")?
+    let spec_a = ed_hash(770_110)
+    let spec_b = ed_hash(770_111)
+    let prefix_a = obj_receipt_glue_prefix("x86_64", emitter_a, .Off)
+    let prefix_b = obj_receipt_glue_prefix("x86_64", emitter_a, .Lines)
+    let prefix_c = obj_receipt_glue_prefix("x86_64", emitter_b, .Off)
+    let prefix_d = obj_receipt_glue_prefix("aarch64", emitter_a, .Off)
+
+    let set_ab = obj_receipt_glue_set_key(prefix_a.view_of(), [spec_a, spec_b])
+    assert obj_receipt_glue_set_key(prefix_a.view_of(), [spec_b, spec_a]).eq(set_ab)
+    assert obj_receipt_glue_set_key(prefix_a.view_of(), [spec_a, spec_b, spec_a]).eq(set_ab)
+
+    let probe = KeyProbe {}
+    probe.record(obj_receipt_glue_spec(prefix_a.view_of(), spec_a, 0, []))
+    probe.record(set_ab)
+    probe.record(obj_receipt_glue_set_key(prefix_a.view_of(), [spec_a]))
+    probe.record(obj_receipt_glue_set_key(prefix_b.view_of(), [spec_a, spec_b]))
+    probe.record(obj_receipt_glue_set_key(prefix_c.view_of(), [spec_a, spec_b]))
+    probe.record(obj_receipt_glue_set_key(prefix_d.view_of(), [spec_a, spec_b]))
+    let (frame_digest, frame_raw) = obj_receipt_glue_set_frame(set_ab, [ObjGlueSetEntry { bucket: 0, spec: spec_a }])
+    probe.record(frame_digest)
+    assert probe.len() == 7
+
+    let set_frame_tag = blood.codec.pack(GlueDigestKind.SetFrame)
+    assert frame_raw.items.slice_u8(OBJ_RECEIPT_HEAD_BYTES, OBJ_RECEIPT_HEAD_BYTES + set_frame_tag.len()) == set_frame_tag.view_of()
+
+    let tag_probe = KeyProbe {}
+    for kind in [GlueDigestKind.BucketSpec, .SetKey, .SetFrame] {
+        let buf: Vec<u8> = []
+        bind.Pack.pack(kind, mut buf.items)
+        buf.push_bytes(prefix_a.view_of())
+        tag_probe.record(blood.digest(OBJ_RECEIPT_GLUE_DOMAIN, buf.view_of()))
+    }
+    assert tag_probe.len() == 3
+
+    let short_prefix: [u8; 1] = [1]
+    let long_prefix: [u8; 2] = [1, 0]
+    assert !obj_receipt_glue_spec(short_prefix, spec_a, 0, []).eq(obj_receipt_glue_spec(long_prefix, spec_a, 0, []))
+    assert !obj_receipt_glue_set_key(short_prefix, [spec_a]).eq(obj_receipt_glue_set_key(long_prefix, [spec_a]))
+}
