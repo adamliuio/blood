@@ -126,12 +126,17 @@ priv fn fs_error_reason(kind: blood.host.FsError.Kind) -> str {
         .Symlink => "symbolic links are not accepted"
         .NotDirectory => "path is not a directory"
         .NotRegular => "path is not a regular file"
-        .InsecurePermissions => "untrusted owner or group/other-writable permissions"
+        .InsecurePermissions => "untrusted owner or group/other-writable permissions; verify owner or remove write permission with chmod go-w"
         .TooLarge => "file exceeds size limit"
         .IdentityChanged => "file changed while being read"
         .NotFound => "not found"
         _ => "cannot access path"
     }
+}
+
+priv fn probe_open_failed(display: str, err: blood.host.FsError) -> DirProbe {
+    let at = if err.path != "" && err.path != display { " (at `${err.path}`)" } else { "" }
+    .Failed("cannot open bundled migrations directory `$display`$at: ${fs_error_reason(err.kind)}")
 }
 
 priv fn probe_migrations_candidate(
@@ -143,7 +148,7 @@ priv fn probe_migrations_candidate(
         .Ok(d) => d
         .Err(err) => {
             if err.kind is .NotFound { return .Absent }
-            return .Failed("cannot open bundled migrations directory `${cand.display}`: ${fs_error_reason(err.kind)}")
+            return probe_open_failed(cand.display, err)
         }
     }
     for step in cand.steps {
@@ -152,7 +157,7 @@ priv fn probe_migrations_candidate(
             .Err(err) => {
                 blood.host.StageDir.close(move cur)
                 if err.kind is .NotFound { return .Absent }
-                return .Failed("cannot open bundled migrations directory `${cand.display}`: ${fs_error_reason(err.kind)}")
+                return probe_open_failed(cand.display, err)
             }
         }
         blood.host.StageDir.close(move cur)

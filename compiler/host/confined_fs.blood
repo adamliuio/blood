@@ -276,8 +276,8 @@ priv fn split_parent_leaf(flavor: std.path.PathFlavor, path: str) -> Option<(str
 /// Returns `.TrustedInstall { extra_uid }` for an executable-relative install rooted at `path`.
 ///
 /// On POSIX over a native `std.sys.Fs` allowing native child mutations, opens `path`'s parent
-/// directory without following symlinks and inspects the leaf via no-follow `fstatat`, setting
-/// `extra_uid` to the owner UID when both the parent directory and regular file clear `0o022`.
+/// directory without following a trailing symlink and inspects the leaf via no-follow `fstatat`,
+/// setting `extra_uid` to the owner UID when both parent directory and regular file clear `0o022`.
 /// Falls back to `extra_uid: .None` (trusting only `{0, euid}`) on Windows/Wasm, virtual or
 /// narrowing `Fs` layers, symlinks, missing or non-regular entries, or `0o022` modes.
 pub fn StageDir.Ownership.for_executable(path: str) -> StageDir.Ownership needs { std.sys.Fs } {
@@ -742,7 +742,7 @@ priv fn lock_once_pinned(dfd: std.os.DirFd, leaf: str, label: str, options: Lock
 }
 
 priv fn lock_once_virtual(base: str, leaf: str, label: str, options: Lock.Options, blocking: bool) -> LockStep needs { std.sys.Fs } fails { FsError } {
-    if options.ownership is .Private | .TrustedInstall { fail fs_err(.Unsupported, label) }
+    if options.ownership is .Private { fail fs_err(.Unsupported, label) }
     let path = std.path.join_in(std.path.host_flavor(), base, leaf)
     let os_path = std.path.OsPath.from_str(path)
     let open_how = if options.create is .CreateMissing { std.sys.OpenHow.ReadWriteCreateNoFollow } else { std.sys.OpenHow.ReadWriteNoFollow }
