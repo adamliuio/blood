@@ -136,3 +136,12 @@ grep -oH '"physical_path":"[^"]*"' ~/.cache/blood/v1/ws/*/origin
 
 In CI, cache `BLOOD_CACHE_DIR` to restore `objs/` and `v1/pkgs/`; a fresh clone starts with an empty
 store. For now, set `BLOOD_DB` outside the checkout (and restore it) to keep a store across clones.
+
+## Watch mode
+
+`blood run --watch ENTRY [-- ARGS...]` watches `.blood` sources and manifests under the current
+directory (ignoring hidden directories, build outputs, and test-only files), debounces multi-file
+saves, and rebuilds into a scratch binary. A successful build sends the running child `SIGTERM`,
+waits up to two seconds, starts the replacement with the same arguments, and reports each
+generation on stderr. A failed build prints the compiler diagnostics and leaves the previous child
+running. `--watch` currently supports package entries; `.blood` script targets are refused.

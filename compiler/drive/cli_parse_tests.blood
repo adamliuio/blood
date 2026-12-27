@@ -2058,6 +2058,19 @@ test "cli_parse: build accepts optional ENTRY and -o, keeps --std-store, and rej
     }
 }
 
+test "cli_parse: run --watch parses the switch and leaves post-separator --watch to the child" {
+    let help = verb_help("run")
+    assert help.contains("--watch")
+    assert pa(["run", "app.main"])?.cmd is .Run { watch: false, .. }
+    match pa(["run", "--watch", "app.main", "--", "--watch", "--port", "3000"])?.cmd {
+        Command.Run { target_entry, dev, watch, args, .. } => {
+            assert target_entry == "app.main" && dev && watch
+            assert args == ["--watch", "--port", "3000"]
+        }
+        _ => assert false
+    }
+}
+
 test "cli_parse: build, run, and profile refuse a blank --target instead of reading it as the host" {
     for verb in ["build", "run", "profile"] {
         for blank in ["", "  ", "\t"] {

@@ -1,0 +1,292 @@
+/// `blood run --watch`: rebuild a package entry on source edits and restart its process.
+///
+/// The watcher polls the working tree (skipping hidden directories, build outputs and test-only
+/// files), debounces a burst of saves, builds into a private scratch binary, and only replaces the
+/// running child after a successful build. A failed build prints the compiler diagnostics and
+/// leaves the previous child running. SIGTERM is sent to the old child before it is replaced, with
+/// a bounded grace period before a kill, matching upstream #2531.
+namespace blood.drive
+
+@derive(std.Eq)
+pub struct WatchFile {
+    pub path: str
+    pub size: u64
+    pub mtime_ns: i64
+}
+
+priv const WATCH_IGNORE_DIRS: [str; 6] = ["target", "build", "node_modules", "dist", "out", "coverage"]
+
+/// Whether a path component should be skipped during a watch scan (hidden dirs and build outputs).
+pub fn watch_dir_ignored(name: str) -> bool {
+    if name.len == 0u64 || name.byte(0u64) == 46u8 { return true }
+    for ignored in WATCH_IGNORE_DIRS {
+        if name == ignored { return true }
+    }
+    false
+}
+
+/// Whether a source file name can affect the watched package entry: `.blood` non-test files,
+/// manifests, and workspace files; test-only `.blood` files are skipped so test edits alone do
+/// not restart the program.
+pub fn watch_file_wanted(name: str) -> bool {
+    if !name.ends_with(".blood") { return false }
+    if name == "tests.blood" || name.ends_with("_tests.blood") || name.ends_with("_test.blood") || name.ends_with("_spec.blood") { return false }
+    true
+}
+
+priv fn watch_walk(root: str, rel: str, depth: u32, mut out: Vec<WatchFile>) needs { std.sys.Fs } {
+    if depth > 12u32 || out.len() >= 4000u64 { return }
+    let dirpath = if rel == "" { root.clone() } else { blood.drive_core.path_join_sep(root, rel) }
+    let entries = match (try std.sys.Fs.list(dirpath)) {
+        .Ok(value) => value
+        .Err(_) => return
+    }
+    for e in entries {
+        if watch_dir_ignored(e.name) { continue }
+        let child_rel = if rel == "" { e.name.clone() } else { blood.drive_core.path_join_sep(rel, e.name) }
+        match e.kind {
+            std.sys.FileKind.Dir => watch_walk(root, child_rel, depth + 1u32, mut out),
+            std.sys.FileKind.File => if watch_file_wanted(e.name) {
+                let full = blood.drive_core.path_join_sep(root, child_rel)
+                match (try std.sys.Fs.stat(full)) {
+                    .Ok(st) => if out.len() < 4000u64 {
+                        out.push(WatchFile { path: child_rel, size: st.len, mtime_ns: st.modified.ns })
+                    }
+                    .Err(_) => ()
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Scans `root` for watched source files, sorted by relative path so signatures are stable.
+pub fn watch_scan(root: str) -> Vec<WatchFile> needs { std.sys.Fs } {
+    let out = Vec.with_capacity<WatchFile>(64)
+    watch_walk(root, "", 0u32, mut out)
+    out.sort_by(|a: WatchFile, b: WatchFile| -> std.Ordering { std.text.cmp(a.path, b.path) })
+    out
+}
+
+/// True when two scans differ in file set, sizes, or modification times.
+pub fn watch_files_changed(a: [WatchFile], b: [WatchFile]) -> bool {
+    if a.len() != b.len() { return true }
+    for i in 0..a.len() {
+        if a[i].path != b[i].path || a[i].size != b[i].size || a[i].mtime_ns != b[i].mtime_ns { return true }
+    }
+    false
+}
+
+priv fn watch_sleep_ms(ms: i64) {
+    provide { std.sys.Clock.Live } { std.time.sleep(std.time.millis(ms)) }
+}
+
+priv fn watch_eprint(text: str) {
+    provide { std.os.Libc } { std.os.eprint(text) ?? () }
+}
+
+/// Builds `target_entry` into `out_bin`. Returns true on a zero exit; diagnostics are printed to
+/// stderr on failure so the caller can keep the old child running.
+priv fn watch_build(self_exe: str, inv: CliInvocation, target_entry: str, dev: bool, symbols: bool, target: str, out_bin: str) -> bool needs { std.os.Libc } {
+    let cmd = std.sys.command(self_exe)
+    if inv.db != "" {
+        std.sys.arg(mut cmd, "--db")
+        std.sys.arg(mut cmd, inv.db)
+    }
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, target_entry)
+    std.sys.arg(mut cmd, if dev { "--dev" } else { "--release" })
+    if symbols { std.sys.arg(mut cmd, "--symbols") }
+    if target != "" {
+        std.sys.arg(mut cmd, "--target")
+        std.sys.arg(mut cmd, target)
+    }
+    if inv.offline { std.sys.arg(mut cmd, "--offline") }
+    if inv.frozen { std.sys.arg(mut cmd, "--frozen") }
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out_bin)
+    let result = provide { std.sys.SystemProcess } { (try std.sys.Process.run_status(cmd)) }
+    match result {
+        std.Result.Ok { value } => {
+            if !(value.status is std.sys.Exit.Code { code: 0 }) {
+                if value.stdout.len > 0u64 { watch_eprint(value.stdout) }
+                if value.stderr.len > 0u64 { watch_eprint(value.stderr) }
+                false
+            } else {
+                true
+            }
+        }
+        std.Result.Err { error } => {
+            watch_eprint("watch: build failed to start: ${error.kind.message()}\n")
+            false
+        }
+    }
+}
+
+@derive(Copy)
+struct WatchChild { pid: i32 = 0i32, live: bool = false }
+
+/// Spawns the rebuilt program with inherited stdio. POSIX uses `posix_spawnp` directly (the child
+/// shares this process's foreground group, so terminal Ctrl-C reaches both), returning only a pid
+/// so the watch loop holds no linear child handle across build iterations. On Windows a detached
+/// streaming child is started and released to its pid.
+priv fn watch_spawn(bin_path: str, args: Vec<str>) -> WatchChild needs { std.sys.Process, std.sys.ProcSys } {
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command(bin_path)
+        for a in args { std.sys.arg(mut cmd, a) }
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Inherit,
+            stdout: std.sys.Stream.Inherit,
+            stderr: std.sys.Stream.Inherit,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: true,
+        }
+        match (try std.sys.spawn_io(cmd, opts)) {
+            .Ok(child) => match std.sys.IoChild.detach(move child) {
+                .Ok(pid) => WatchChild { pid: pid.to_i32(), live: pid != 0u32 }
+                .Err(failure) => {
+                    let std.sys.IoDetachError { child: orphan, error: _ } = move failure
+                    std.sys.IoChild.abort(move orphan)
+                    WatchChild {}
+                }
+            }
+            .Err(err) => {
+                watch_eprint("watch: cannot start '$bin_path': ${err.kind.message()}\n")
+                WatchChild {}
+            }
+        }
+    } else {
+        let argv: Vec<str> = Vec.with_capacity(args.len() + 1u64)
+        argv.push(bin_path.clone())
+        for a in args { argv.push(a.clone()) }
+        let envp = std.sys.inherited_env()
+        let pid = std.sys.SpawnPid { value: 0i32 }
+        let rc: i32 = provide { std.sys.ProcSys } {
+            try { std.sys.ProcSys.spawn_attrs(mut pid, bin_path, Option.None, Option.None, argv, envp)? } catch { std.os.Errno { code } => code }
+        }
+        if rc != 0i32 || pid.value <= 0i32 {
+            watch_eprint("watch: cannot start '$bin_path' (spawn error $rc)\n")
+            WatchChild {}
+        } else {
+            WatchChild { pid: pid.value, live: true }
+        }
+    }
+}
+
+/// Non-blocking reap probe: true once `pid` is no longer a live child (reaped now or earlier).
+priv fn watch_reap_nohang(pid: i32) -> bool needs { std.sys.ProcSys } {
+    let st = std.sys.SpawnStatus { value: 0i32 }
+    loop {
+        match (try std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)) {
+            .Ok(done) => if done == pid { return true } else if done == 0i32 { return false } else { return false }
+            .Err(e) => if e.code == std.os.EINTR { continue } else if e.code == std.os.ECHILD { return true } else { return false }
+        }
+    }
+}
+
+/// Sends SIGTERM, waits up to two seconds for the child to exit, then kills and reaps it.
+priv fn watch_stop_child(child: WatchChild) needs { std.sys.Process, std.sys.ProcSys } {
+    if !child.live || child.pid <= 0i32 { return }
+    let _ = (try std.sys.Process.kill(child.pid.to_u64(), 15)).ok()
+    if std.os.target() is .Windows {
+        watch_sleep_ms(200i64)
+        return
+    }
+    let tries: u64 = 0u64
+    while tries < 100u64 {
+        if watch_reap_nohang(child.pid) { return }
+        watch_sleep_ms(20i64)
+        tries = tries + 1
+    }
+    let _ = (try std.sys.Process.kill(child.pid.to_u64(), 9)).ok()
+    let kill_tries: u64 = 0u64
+    while kill_tries < 50u64 {
+        if watch_reap_nohang(child.pid) { return }
+        watch_sleep_ms(10i64)
+        kill_tries = kill_tries + 1
+    }
+}
+
+/// Runs the watch build/restart loop for `blood run --watch` until the process is interrupted.
+pub fn exec_run_watch(
+    disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    target_entry: str,
+    dev: bool,
+    symbols: bool,
+    target: str,
+    args: Vec<str>,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    if !disk.is_system() {
+        return cli_usage_refusal("`blood run` requires a real filesystem checkout; the in-memory legacy driver is removed", inv.format)
+    }
+    if blood.host.has_blood_source_ext(target_entry) {
+        return blood.diag.Rendered { text: "error: `blood run --watch` currently watches package entries; `.blood` script targets are not supported yet\n", code: 2u8 }
+    }
+    let self_exe = try { std.os.self_path()? } catch { _ => "" }
+    if self_exe == "" {
+        return blood.diag.Rendered { text: "error: `blood run --watch` cannot resolve the compiler executable for rebuilds\n", code: 2u8 }
+    }
+    let scratch = try { std.os.temp_dir("/tmp", "blood-watch")? } catch {
+        std.os.Errno { code } => return blood.diag.Rendered { text: "error: cannot create watch scratch directory (errno $code)\n", code: 2u8 }
+    }
+    defer { std.os.remove_all(scratch) ?? () }
+    let bin_path = blood.drive_core.path_join_sep(scratch, if std.os.target() is .Windows { "watch.exe" } else { "watch" })
+    let root = "."
+    let child = WatchChild {}
+    let files = provide { std.sys.SystemFs } { watch_scan(root) }
+    let generation: u64 = 0u64
+    let built_once = false
+    let saved_sigterm = provide { std.sys.ProcSys } { std.rt.run_sigterm_install() }
+    defer { provide { std.sys.ProcSys } { std.rt.run_sigterm_restore(saved_sigterm) } }
+    let stop_watch = false
+    loop {
+        if std.rt.run_sigterm_take() { break }
+        if !built_once {
+            if watch_build(self_exe, inv.clone(), target_entry, dev, symbols, target, bin_path) {
+                let started = provide { std.sys.SystemProcess, std.sys.ProcSys } { watch_spawn(bin_path, args.clone()) }
+                if started.live {
+                    child = started
+                    built_once = true
+                    generation = generation + 1u64
+                    watch_eprint("watch: ready (generation $generation)\n")
+                } else {
+                    watch_eprint("watch: start failed; waiting for changes\n")
+                }
+            } else {
+                watch_eprint("watch: build failed; waiting for changes\n")
+            }
+        }
+        loop {
+            if std.rt.run_sigterm_take() { stop_watch = true; break }
+            watch_sleep_ms(100i64)
+            let next = provide { std.sys.SystemFs } { watch_scan(root) }
+            if watch_files_changed(files.view_of(), next.view_of()) {
+                files = next
+                break
+            }
+        }
+        if stop_watch { break }
+        watch_sleep_ms(120i64)
+        files = provide { std.sys.SystemFs } { watch_scan(root) }
+        watch_eprint("watch: change detected, rebuilding\n")
+        if watch_build(self_exe, inv.clone(), target_entry, dev, symbols, target, bin_path) {
+            provide { std.sys.SystemProcess, std.sys.ProcSys } { watch_stop_child(child) }
+            let started = provide { std.sys.SystemProcess, std.sys.ProcSys } { watch_spawn(bin_path, args.clone()) }
+            if started.live {
+                child = started
+                built_once = true
+                generation = generation + 1u64
+                watch_eprint("watch: reloaded (generation $generation)\n")
+            } else {
+                built_once = false
+                watch_eprint("watch: start failed; keeping watch for changes\n")
+            }
+        } else {
+            watch_eprint("watch: build failed; keeping previous process\n")
+        }
+    }
+    provide { std.sys.SystemProcess, std.sys.ProcSys } { watch_stop_child(child) }
+    blood.diag.Rendered { text: "watch: stopped\n", code: 0u8 }
+}

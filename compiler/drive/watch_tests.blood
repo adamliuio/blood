@@ -1,0 +1,34 @@
+/// Unit tests for the `blood run --watch` source filter and change signature.
+namespace blood.drive.watch_tests
+
+test "watch filters hidden/build directories and test-only blood files" {
+    assert blood.drive.watch_dir_ignored(".git")
+    assert blood.drive.watch_dir_ignored(".blood")
+    assert blood.drive.watch_dir_ignored("target") && blood.drive.watch_dir_ignored("build")
+    assert blood.drive.watch_dir_ignored("node_modules") && blood.drive.watch_dir_ignored("dist")
+    assert !blood.drive.watch_dir_ignored("src") && !blood.drive.watch_dir_ignored("pkg")
+    assert blood.drive.watch_file_wanted("main.blood")
+    assert blood.drive.watch_file_wanted("package.blood") && blood.drive.watch_file_wanted("workspace.blood")
+    assert !blood.drive.watch_file_wanted("main_tests.blood")
+    assert !blood.drive.watch_file_wanted("tests.blood")
+    assert !blood.drive.watch_file_wanted("main_test.blood") && !blood.drive.watch_file_wanted("layout_spec.blood")
+    assert !blood.drive.watch_file_wanted("README.md") && !blood.drive.watch_file_wanted("main.bir")
+}
+
+test "watch_files_changed compares file set, size and mtime" {
+    let a: Vec<blood.drive.WatchFile> = [
+        blood.drive.WatchFile { path: "package.blood", size: 10u64, mtime_ns: 100i64 },
+        blood.drive.WatchFile { path: "src/main.blood", size: 20u64, mtime_ns: 200i64 },
+    ]
+    let same = a.clone()
+    assert !blood.drive.watch_files_changed(a.view_of(), same.view_of())
+    let mut_size = a.clone()
+    mut_size[1u64].size = 21u64
+    assert blood.drive.watch_files_changed(a.view_of(), mut_size.view_of())
+    let mut_mtime = a.clone()
+    mut_mtime[0u64].mtime_ns = 101i64
+    assert blood.drive.watch_files_changed(a.view_of(), mut_mtime.view_of())
+    let fewer = a.clone()
+    fewer.truncate(1u64)
+    assert blood.drive.watch_files_changed(a.view_of(), fewer.view_of())
+}

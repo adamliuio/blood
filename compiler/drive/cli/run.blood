@@ -1675,6 +1675,7 @@ priv fn run_script_with(
         symbols: mode.symbols,
         target: target.clone(),
         args: [],
+        watch: false,
     })
     if qv2_unknown_target_refusal(effective_target) is .Some(why) {
         return qv2_host_refused(HostRefusal { text: why }, inv.format, 1)
