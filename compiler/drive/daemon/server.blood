@@ -329,6 +329,8 @@ priv fn daemon_run_invocation(
             blood.diag.render_store_error(.Io { path, code }, inv.format)
         }
         PkgFetchNeedsClient { .. } => {
+            let handoff = std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut req_lease, .None)
+            daemon_sync_store_lease(mut srv, inv.db, move handoff)
             return .Error { message: "missing locked dependencies bypass the resident daemon" }
         }
     }

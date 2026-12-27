@@ -1,6 +1,14 @@
 /// Tests for per-verb `--offline` parsing and on-miss auto-fetch of missing locked dependencies.
 namespace blood.drive
 
+/// Test-only wrapper collapsing `PkgCacheEntry.Missing` into `PkgFault`.
+priv fn pkg_verify_receipt(cache: str, root: blood.drive_core.PackageManifest, d: blood.drive_core.LockedDep) -> str needs { std.os.Libc } fails { PkgFault } {
+    match pkg_verify_receipt_status(cache, root, d)? {
+        .Ready { path } => path
+        .Missing { why } => fail PkgFault { why }
+    }
+}
+
 priv fn auto_fetch_parse(args: Vec<str>) -> CliInvocation fails { CliError } {
     parse_args(args, "", .Compact)?
 }
@@ -178,29 +186,13 @@ test "auto-fetch populates missing locked deps, defers in daemon, and stays offl
         assert auto_fetch_absent(cold)
         blood.drive_core.host_unsetenv(blood.drive_core.TOOLCHAIN_OFFLINE_ENV)
 
-        // Resident daemon refuses to fetch with its own env and signals client-side fallback.
+        // Resident daemon refuses to fetch with its own env; maps deferral to `DaemonReply.Error`.
         let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 101, b: 102, c: 103, d: 104 }, "")?
-        let slot: Option<DaemonState> = .Some(DaemonState {})
-        let d_lib = QueryStd {}
-        let d_prof = blood.drive_core.RunProfile.off()
-        let d_warn: Vec<str> = []
-        let d_cc: Option<ObservedBuildCc> = .None
-        let d_inv = CliInvocation { db: db.clone(), db_explicit: true, ..auto_fetch_parse(["check"])? }
-        let deferred = try {
-            let _ = qv2_run_with_warnings(mut slot, d_inv, app, mut d_lib, identity, mut d_prof, Qv2RunOpts {}, mut d_warn, mut d_cc)?
-            false
-        } catch {
-            PkgFetchNeedsClient { .. } => true
-            _ => ?
-        }
-        assert deferred
-        assert auto_fetch_absent(cold)
-
-        // `daemon_run_invocation` maps that deferral to `DaemonReply.Error` (client fallback).
         let abs_app = std.sys.Fs.resolve(app)?
         let abs_db = "$dir/db-daemon"
         std.os.mkdir_all(abs_db)?
         let srv = daemon_server_new(identity, DAEMON_DEFAULT_MAX_RSS_BYTES)
+        defer { daemon_server_close(mut srv) }
         let rep = daemon_run_invocation(mut srv, abs_app, abs_app, abs_db, true, daemon_format_to_u8(.Compact), ["check"])
         match rep {
             .Error { message } => assert message == "missing locked dependencies bypass the resident daemon"
@@ -359,6 +351,22 @@ test "auto-fetch skips non-miss refusals, mixed authority errors, and corrupt re
         }
         assert auto_fetch_absent("$cap_cache/$hex_a")
 
+        // Same-name cached tree without a receipt for a different URL reports the missing receipt,
+        // never `PkgCachedCheck.Authority` from the unproven tree.
+        let cap_lock = blood.drive_core.parse_package_lock(pkg_manifest_text("$cap_app/package.lock")?)?
+        let dep_cap = (if cap_lock.deps[0].name == "capdep" { cap_lock.deps[0] } else { cap_lock.deps[1] }).clone()
+        let ghost_url = "https://example.test/ghost.git"
+        let ghost_dep = blood.drive_core.LockedDep { url: ghost_url.clone(), ..dep_cap }
+        let ghost_mf = blood.drive_core.PackageManifest {
+            name: "ghostapp",
+            deps: [blood.drive_core.DepSpec { name: "capdep", source: .Git { url: ghost_url, rev: cap_sha.clone() } }],
+        }
+        let ghost_local: Vec<blood.drive_core.PkgFound> = [blood.drive_core.PkgFound { dir: ".", manifest: ghost_mf.clone() }]
+        match try blood.drive_core.pkg_check_cached_detailed(mut disk, cap_app, ghost_mf, blood.drive_core.PackageLock { deps: [ghost_dep] }, .ReadOnly, ghost_local) {
+            .Err(blood.drive_core.WorkspaceFault.Malformed { at, .. }) => assert at.contains("provenance receipt")
+            _ => assert false
+        }
+
         // Monorepo: missing primary `.git-*` receipt plus corrupt `.ws-*` sibling receipt must
         // refuse without replacing the corrupt `.ws-*` receipt; mismatched sibling commit with an
         // absent `.ws-*` receipt must also refuse without fetching.
@@ -385,23 +393,41 @@ test "auto-fetch skips non-miss refusals, mixed authority errors, and corrupt re
         let dep_ma = (if mono_lock.deps[0].name == "malpha" { mono_lock.deps[0] } else { mono_lock.deps[1] }).clone()
         let (ma_rpath, ma_rval) = pkg_fetch_git_receipt(mono_cache, dep_ma)
         let (ws_rpath, _) = pkg_ws_member_receipt(mono_cache, dep_ma.url, mono_sha, "mbeta")
+        pf_install_deny_git(dir)?
         std.sys.Fs.remove(ma_rpath)?
         pf_write(ws_rpath, "corrupt-ws")
         assert auto_fetch_discover(mono_app) is .Refused { .. }
         assert auto_fetch_absent(ma_rpath)
         assert (blood.drive_core.pkg_file_text(mut disk, ws_rpath) ?? "") == "corrupt-ws"
+        assert auto_fetch_absent("$dir/git-called")
 
         pf_write(ma_rpath, ma_rval)
         std.sys.Fs.remove(ws_rpath)?
         let other_sha = "0000000000000000000000000000000000000000"
         let mono_lock_text = pkg_manifest_text("$mono_app/package.lock")?
-        let mbeta_pos = std.text.find(mono_lock_text, "\"mbeta\"") ?? 0u64
+        let mbeta_pos = std.text.find(mono_lock_text, "name: \"mbeta\"") ?? 0u64
         assert mbeta_pos > 0u64
         let head_part = mono_lock_text[0..mbeta_pos].clone()
         let tail_raw = mono_lock_text[mbeta_pos..mono_lock_text.len()].clone()
         let tail_part = std.text.replace(tail_raw, mono_sha, other_sha)
         pf_write("$mono_app/package.lock", "$head_part$tail_part")
-        assert auto_fetch_discover(mono_app) is .Refused { .. }
+        match auto_fetch_discover(mono_app) {
+            .Refused { text } => assert text.contains("dependency pins, capabilities or FFI rejected")
+            _ => assert false
+        }
         assert auto_fetch_absent(ws_rpath)
+        assert auto_fetch_absent("$dir/git-called")
+
+        // Unresolved `ref` (non-SHA `rev`) on a selectorless Git edge refuses without fetching.
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cold)
+        pf_write("$bad_app/package.blood", "Package { name: \"bad\", deps: [Dep { name: \"alpha\", source: .Git { url: \"file://$repo_a\" } }] }\n")
+        let unref = blood.drive_core.LockedDep { name: "alpha", url: "file://$repo_a", ref: "refs/heads/main", rev: "refs/heads/main", hash: dep_a.hash.clone() }
+        pf_write("$bad_app/package.lock", blood.drive_core.render_package_lock(blood.drive_core.PackageLock { deps: [unref] }))
+        match auto_fetch_discover(bad_app) {
+            .Refused { text } => assert text.contains("unresolved Git ref")
+            _ => assert false
+        }
+        assert auto_fetch_absent(cold)
+        assert auto_fetch_absent("$dir/git-called")
     }
 }

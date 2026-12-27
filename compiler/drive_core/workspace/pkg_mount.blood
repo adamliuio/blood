@@ -797,6 +797,7 @@ pub enum PkgCacheEntry {
 /// (`ENOENT`). Invalid hashes, symlinks, non-directories, unreadable entries, and hash mismatches
 /// still fail with `PkgFault`.
 pub fn pkg_cached_status(cache: str, hash: str) -> PkgCacheEntry needs { std.os.Libc } fails { PkgFault } {
+    if cache == "" { fail PkgFault { why: "empty package cache path" } }
     if !blood.drive_core.pkg_pin_hash_ok(hash) { fail PkgFault { why: "invalid package hash" } }
     try {
         .Ready { path: pkg_cached(cache, hash)? }
@@ -1172,26 +1173,20 @@ fn pkg_checkout_allow_file(d: blood.drive_core.LockedDep, is_direct: bool, paren
     allow_local && pkg_local_target(fetch_url)
 }
 
-/// Offline cache reads require the current root's source policy and a Git receipt for this exact
-/// lock entry, in that order. Answers the cache tree's path with its bytes not yet checked;
-/// callers verify the cached tree bytes via `pkg_cached` before reading files.
-priv fn pkg_verify_receipt(cache: str, root: blood.drive_core.PackageManifest, d: blood.drive_core.LockedDep) -> str needs { std.os.Libc } fails { PkgFault } {
-    match pkg_verify_receipt_status(cache, root, d)? {
-        .Ready { path } => path
-        .Missing { why } => fail PkgFault { why }
-    }
-}
-
-/// Like [[pkg_verify_receipt]], checking primary, commit, and release-tag receipts together so any
-/// invalid, symlinked, or unreadable receipt fails with `PkgFault` even when another receipt is
-/// absent. Returns `.Missing` only when policy and pins pass and every non-matching receipt is
-/// strictly absent (`ENOENT`).
+/// Offline cache reads require the current root's source policy, valid pins, and Git receipts for
+/// this exact lock entry, in that order. Checks primary, commit, and release-tag receipts together
+/// so any invalid, symlinked, or unreadable receipt fails with `PkgFault` even when another receipt
+/// is absent. Returns `.Missing` only when policy and pins pass and every non-matching receipt is
+/// strictly absent (`ENOENT`); callers verify cached tree bytes via `pkg_cached` before reading.
 pub fn pkg_verify_receipt_status(cache: str, root: blood.drive_core.PackageManifest, d: blood.drive_core.LockedDep) -> PkgCacheEntry needs { std.os.Libc } fails { PkgFault } {
     let is_direct = pkg_direct(root, d)
     pkg_source_check(d)?
     let _ = pkg_checkout_allow_file(d, is_direct, "")?
     if !blood.drive_core.pkg_pin_hash_ok(d.hash) { fail PkgFault { why: "invalid package hash" } }
     pkg_commit_pin_check(d)?
+    if d.ref != "" && !blood.drive_core.pkg_commit_sha_ok(d.rev) {
+        fail PkgFault { why: "unresolved Git ref for ${d.name}: ${d.ref} requires a 40-char commit rev" }
+    }
     let (git_receipt_path, git_receipt) = pkg_fetch_git_receipt(cache, d)
     let primary = pkg_receipt_check(git_receipt_path, git_receipt)
     let commit = pkg_commit_receipt_check(cache, d, d.commit)
