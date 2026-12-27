@@ -233,14 +233,14 @@ pub fn predict_f32(m: Model, values: [f32]) -> Assignment needs { std.tasks.Task
 
 /// Rows, dims and clusters of one fit.
 @derive(Eq, Show, Copy)
-pub struct Shape { pub n: u64, pub d: u64, pub k: u64 }
+priv struct Shape { priv n: u64, priv d: u64, priv k: u64 }
 
-pub fn check_rows(len: u64, dims: u64) -> Shape fails { Error } {
+priv fn check_rows(len: u64, dims: u64) -> Shape fails { Error } {
     if dims == 0 || len == 0 || len % dims != 0 { fail Error.Shape { len, dims } }
     Shape { n: len / dims, d: dims, k: 0 }
 }
 
-pub fn check_input(len: u64, dims: u64, opts: Options) -> Shape fails { Error } {
+priv fn check_input(len: u64, dims: u64, opts: Options) -> Shape fails { Error } {
     let s = check_rows(len, dims)?
     // A mini-batch permutation stores u32 row indices. Keep size arithmetic
     // representable even for caller-provided extreme option values.
@@ -258,7 +258,7 @@ pub fn check_input(len: u64, dims: u64, opts: Options) -> Shape fails { Error } 
     Shape { n: s.n, d: dims, k: opts.k }
 }
 
-pub fn check_finite_f64(values: [f64], base: u64) fails { Error } {
+priv fn check_finite_f64(values: [f64], base: u64) fails { Error } {
     if values.len() > 0 && base > std.u64.MAX - (values.len() - 1) { fail Error.BadOption }
     // `x - x` is 0 for every finite x and NaN otherwise, so one vector sum finds any bad value;
     // only then does the scalar scan name it.
@@ -276,7 +276,7 @@ pub fn check_finite_f64(values: [f64], base: u64) fails { Error } {
     }
 }
 
-pub fn check_finite_f32(values: [f32], base: u64) fails { Error } {
+priv fn check_finite_f32(values: [f32], base: u64) fails { Error } {
     if values.len() > 0 && base > std.u64.MAX - (values.len() - 1) { fail Error.BadOption }
     // `x - x` is 0 for every finite x and NaN otherwise, so one vector sum finds any bad value;
     // only then does the scalar scan name it.

@@ -6,26 +6,26 @@ namespace kmeans
 /// share of the centroid update, and `const_val`/`const_left` track per-(cluster, feature)
 /// coordinates that stayed equal to one nonzero finite value across every assigned row (`NaN`
 /// once values differ or are zero; empty when the pass did not accumulate).
-pub struct Block {
-    pub lo: u64
-    pub hi: u64
-    pub labels: Vec<u32>
-    pub dists: Vec<f64>
-    pub sums: Vec<f64>
-    pub counts: Vec<u64>
-    pub const_val: Vec<f64>
-    pub const_left: Vec<u64>
-    pub inertia: f64
+priv struct Block {
+    priv lo: u64
+    priv hi: u64
+    priv labels: Vec<u32>
+    priv dists: Vec<f64>
+    priv sums: Vec<f64>
+    priv counts: Vec<u64>
+    priv const_val: Vec<f64>
+    priv const_left: Vec<u64>
+    priv inertia: f64
 }
 
 /// Every row, split into blocks whose bounds depend only on the shape: the per-block partial
 /// sums reduce in block order, so a fit's bits do not depend on the thread count. `group` blocks
 /// form one unit of parallel work (`1`: blocks are stolen one at a time).
 pub struct Blocks {
-    pub rows_per: u64
-    pub group: u64
-    pub serial: bool
-    pub items: Vec<Block>
+    priv rows_per: u64
+    priv group: u64
+    priv serial: bool
+    priv items: Vec<Block>
 }
 
 /// At most this many blocks; past that, partial sums cost more than they balance.
@@ -104,10 +104,10 @@ pub fn Blocks.to_assignment(b: Blocks) -> Assignment { Assignment { labels: b.la
 /// `(cluster, feature)` coordinate when every assigned row agreed on one nonzero finite value,
 /// and `NaN` otherwise (empty when a caller supplies raw sums without constant tracking).
 pub struct Totals {
-    pub sums: Vec<f64>
-    pub counts: Vec<u64>
-    pub distsum: f64
-    pub const_val: Vec<f64> = []
+    priv sums: Vec<f64>
+    priv counts: Vec<u64>
+    priv distsum: f64
+    priv const_val: Vec<f64> = []
 }
 
 /// Adds every block's partial sums in block order.
@@ -156,7 +156,7 @@ pub fn Blocks.reduce(b: Blocks, k: u64, d: u64) -> Totals {
 
 /// One row moved into an empty cluster by [[recover_empty]].
 @derive(Eq, Show, Copy)
-pub struct Move { pub row: u64, pub from: u32, pub to: u32 }
+priv struct Move { priv row: u64, priv from: u32, priv to: u32 }
 
 /// One row that may donate a slot to an empty cluster; the max-heap orders by `dist`, then row.
 @derive(Copy)
@@ -208,7 +208,7 @@ priv fn recover_empty_linear(mut b: Blocks, mut t: Totals, n: u64) -> Vec<Move> 
 /// distance becomes `0` and `t.distsum` (and each block's `inertia`) is re-reduced from the
 /// surviving distances in block order. Returns the moves so the caller can move the row's values
 /// between `t.sums` entries.
-pub fn recover_empty(mut b: Blocks, mut t: Totals, n: u64) -> Vec<Move> {
+priv fn recover_empty(mut b: Blocks, mut t: Totals, n: u64) -> Vec<Move> {
     let empty: u64 = 0u64
     for c in 0..t.counts.len() {
         if t.counts[c] == 0 { empty += 1 }
@@ -289,7 +289,9 @@ pub fn recover_empty(mut b: Blocks, mut t: Totals, n: u64) -> Vec<Move> {
 /// every assigned row agreed on one nonzero finite value keep that exact value instead of
 /// drifting by rounding or overflowing the intermediate sum. `narrow` rounds each mean to `f32`.
 /// Fails when a mean is not finite.
-pub fn means_into(t: Totals, d: u64, narrow: bool, mut cent: Vec<f64>, iteration: u64) fails { Error } {
+priv fn means_into(
+    t: Totals, d: u64, narrow: bool, mut cent: Vec<f64>, iteration: u64,
+) fails { Error } {
     let has_const = t.const_val.len() > 0 && t.const_val.len() == t.sums.len()
     for c in 0..t.counts.len() {
         let m = t.counts[c]
@@ -308,7 +310,7 @@ pub fn means_into(t: Totals, d: u64, narrow: bool, mut cent: Vec<f64>, iteration
 
 /// Where the stop rule stands: the last distance sum and the run of non-improving iterations.
 @derive(Copy)
-pub struct StopState { pub prev: f64 = std.f64.INFINITY, pub misses: u64 = 0 }
+pub struct StopState { priv prev: f64 = std.f64.INFINITY, priv misses: u64 = 0 }
 
 /// Feeds one iteration's distance sum; `false` ends the iteration.
 pub fn StopState.next(mut s: StopState, rule: Stop, err: f64) -> bool {
@@ -327,27 +329,29 @@ pub fn StopState.next(mut s: StopState, rule: Stop, err: f64) -> bool {
 
 /// The centroids a fit starts from, as `f64` (exact `f32` values for an `f32` fit), with the
 /// counts the init left (random partition) or empty.
-pub struct Start {
-    pub rows: Vec<f64>
-    pub counts: Vec<u64>
+priv struct Start {
+    priv rows: Vec<f64>
+    priv counts: Vec<u64>
 }
 
 /// Which mini-batch window comes next: drawn from a seeded stream or replayed from a record.
-pub enum Starts {
+priv enum Starts {
     Drawn { seed: u64 }
     Replayed { at: Vec<u64> }
 }
 
 /// A mini-batch run's sampling: the shuffle and the window starts.
 pub struct Schedule {
-    pub batch: u64
-    pub order: Vec<u32>
-    pub starts: Starts
+    priv batch: u64
+    priv order: Vec<u32>
+    priv starts: Starts
 }
 
 /// Separate streams for the init and the schedule, so changing one never shifts the other.
 priv const SCHEDULE_STREAM: u64 = 0x5eed_5c4e_d01e_0001
-pub fn stream(seed: u64, tag: u64) -> std.rand.Rng { std.rand.seeded(std.rand.splitmix_mix(seed ^ tag)) }
+priv fn stream(seed: u64, tag: u64) -> std.rand.Rng {
+    std.rand.seeded(std.rand.splitmix_mix(seed ^ tag))
+}
 
 /// A Fisher-Yates shuffle of `0..n` and uniform window starts in `0..=n - batch`, from `opts.seed`.
 pub fn Schedule.seeded(n: u64, batch: u64, opts: Options) -> Schedule {
@@ -391,7 +395,7 @@ pub fn Schedule.next_start(s: Schedule, n: u64, it: u64) -> Option<u64> {
 }
 
 /// Labels per cluster.
-pub fn count_labels(labels: [u32], k: u64) -> Vec<u64> {
+priv fn count_labels(labels: [u32], k: u64) -> Vec<u64> {
     let counts: Vec<u64> = Vec.filled(k, 0u64)
     for i in 0..labels.len() {
         let c = labels[i].to_u64()
@@ -432,7 +436,7 @@ priv fn check_cent_layout(rows_len: u64, k: u64, d: u64, metric: Metric, narrow_
 }
 
 /// The padding slots a histogram distance adds for `d` features (`0` for `Euclidean` or `pad_to <= 1`).
-pub fn hist_pad(metric: Metric, d: u64) -> u64 {
+priv fn hist_pad(metric: Metric, d: u64) -> u64 {
     match metric {
         .Euclidean => 0,
         .Histogram { pad_to } => if pad_to <= 1 { 0 } else { (pad_to - d % pad_to) % pad_to },
@@ -441,7 +445,7 @@ pub fn hist_pad(metric: Metric, d: u64) -> u64 {
 priv const INIT_STREAM: u64 = 0x5eed_1417_0000_0001
 
 /// `k` distinct rows of `0..n`, each `k`-subset equally likely (Floyd's algorithm), in draw order.
-pub fn sample_rows(n: u64, k: u64, mut rng: std.rand.Rng) -> Vec<u64> {
+priv fn sample_rows(n: u64, k: u64, mut rng: std.rand.Rng) -> Vec<u64> {
     let picked: Set<u64> = []
     let out: Vec<u64> = Vec.with_capacity(k)
     for j in n - k..n {
@@ -454,7 +458,7 @@ pub fn sample_rows(n: u64, k: u64, mut rng: std.rand.Rng) -> Vec<u64> {
 }
 
 /// One uniform label in `0..k` per row, drawn in row order.
-pub fn partition_labels(n: u64, k: u64, mut rng: std.rand.Rng) -> Vec<u32> {
+priv fn partition_labels(n: u64, k: u64, mut rng: std.rand.Rng) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity(n)
     for _ in 0..n { out.push(rng.below(k).to_u32()) }
     out
@@ -511,7 +515,7 @@ priv fn weighted_row_overflow(bs: Blocks, n: u64, mut rng: std.rand.Rng) -> u64 
 }
 
 /// A row drawn with probability proportional to its kept distance (uniform when all are zero).
-pub fn weighted_row(bs: Blocks, n: u64, mut rng: std.rand.Rng) -> u64 {
+priv fn weighted_row(bs: Blocks, n: u64, mut rng: std.rand.Rng) -> u64 {
     let total = bs.inertia()
     if !(total > 0.0) { return rng.below(n) }
     if !total.is_finite() { return weighted_row_overflow(bs, n, mut rng) }
@@ -544,7 +548,10 @@ pub fn weighted_row(bs: Blocks, n: u64, mut rng: std.rand.Rng) -> u64 {
 }
 
 /// Assembles the model once the iteration is over: distances and inertia come from `bs`.
-pub fn finish(s: Shape, opts: Options, precision: Precision, move cent: Vec<f64>, move counts: Vec<u64>, bs: Blocks, move history: Vec<f64>, stopped: Stopped) -> Model fails { Error } {
+priv fn finish(
+    s: Shape, opts: Options, precision: Precision, move cent: Vec<f64>,
+    move counts: Vec<u64>, bs: Blocks, move history: Vec<f64>, stopped: Stopped,
+) -> Model fails { Error } {
     let inertia = bs.inertia()
     if !inertia.is_finite() { fail Error.Overflow { iteration: history.len() } }
     Model {
@@ -567,15 +574,15 @@ pub fn finish(s: Shape, opts: Options, precision: Precision, move cent: Vec<f64>
 
 /// One row's nearest centroid and its distance.
 @derive(Copy)
-pub struct Hit { pub label: u32, pub dist: f64 }
+pub struct Hit { priv label: u32, priv dist: f64 }
 
 /// Cached distance sum for mini-batch iterations: tracks subtracted distance and updated rows so
 /// cancellation, non-finite intermediates or drift trigger a fresh block-order sum.
 @derive(Copy)
 pub struct RunningSum {
-    pub total: f64
-    pub dropped: f64 = 0.0
-    pub edits: u64 = 0
+    priv total: f64
+    priv dropped: f64 = 0.0
+    priv edits: u64 = 0
 }
 
 /// Applies `hits` over `w..w + hits.len()` and returns the updated distance sum, recomputing in
@@ -602,8 +609,8 @@ pub fn RunningSum.apply(mut s: RunningSum, mut bs: Blocks, w: u64, hits: [Hit], 
 
 /// A mini-batch window is split across the pool once its distance work (rows * k * dims) reaches
 /// this, in pieces of `WINDOW_ROWS` rows.
-pub const WINDOW_PAR_WORK: u64 = 131_072
-pub const WINDOW_ROWS: u64 = 256
+priv const WINDOW_PAR_WORK: u64 = 131_072
+priv const WINDOW_ROWS: u64 = 256
 
 /// Statically monomorphized precision hooks shared by `f32` and `f64` drivers (zero dynamic
 /// dispatch; every method stays pure so `std.tasks.Tasks` stays inside the shared helpers).
