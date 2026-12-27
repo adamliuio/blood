@@ -233,6 +233,8 @@ test "Net.Live.accept on a non-blocking Windows listener returns a blocking sock
     }
 }
 
+namespace std.rt
+
 test "win_send_wsa_to_errno maps WSAECONNABORTED to EPIPE without altering shared table" {
     assert win_send_wsa_to_errno(10053) == std.os.EPIPE
     assert std.sys.io_of(win_send_wsa_to_errno(10053), "").kind is .BrokenPipe
@@ -242,6 +244,9 @@ test "win_send_wsa_to_errno maps WSAECONNABORTED to EPIPE without altering share
     assert win_send_wsa_to_errno(10101) == std.os.EPIPE
     assert win_send_wsa_to_errno(10035) == std.os.EAGAIN
     assert win_send_wsa_to_errno(10004) == std.os.EINTR
+    assert win_send_wsa_to_errno(995) == std.os.EINTR
+    assert win_send_wsa_to_errno(6) == std.os.EBADF
+    assert win_send_wsa_to_errno(-1) == std.os.EIO
     assert win_send_wsa_to_errno(99999) == std.os.EIO
     if !(std.os.target() is .Windows) {
         let buf: [u8; 4] = [1; 4]
@@ -255,17 +260,20 @@ test "win_send_wsa_to_errno maps WSAECONNABORTED to EPIPE without altering share
     }
 }
 
-/// Selector for the Windows stream-send operation exercised by [[send_until_err]].
+namespace std
+
+/// Selector for the Windows stream-send operation exercised by [[send_until_error]].
 @derive(Copy)
 priv enum WinSendOp {
     Send,
     SendFrom,
     SendVectored2,
+    SendVectored2Sliced,
 }
 
 /// Calls `op` repeatedly with `payload` until the closed peer causes an `IoError`, failing
 /// `.TimedOut` once the bounded retry budget expires.
-priv fn send_until_err(
+priv fn send_until_error(
     fd: std.os.Fd,
     op: WinSendOp,
     payload: [u8],
@@ -282,6 +290,18 @@ priv fn send_until_err(
                 .SendFrom => { let _ = std.sys.Net.send_from(fd, tx, 0)? },
                 .SendVectored2 => {
                     let _ = std.sys.Net.send_vectored2(fd, payload[0..mid], payload[mid..])?
+                },
+                .SendVectored2Sliced => {
+                    let _ = try {
+                        win_net_send_vectored2(
+                            fd.borrow().raw_fd(),
+                            payload[0..mid],
+                            payload[mid..],
+                            .Sliced { began_ns: std.rt.monotonic_ns() },
+                        )?
+                    } catch {
+                        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+                    }
                 },
             }
             .None
@@ -344,7 +364,7 @@ test "Windows stream sends to a closed peer fail BrokenPipe while reset stays EC
         let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
         let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 5, nsec: 0 })
         let payload: [u8; 16] = [65; 16]
-        let ops: [WinSendOp; 3] = [.Send, .SendFrom, .SendVectored2]
+        let ops: [WinSendOp; 4] = [.Send, .SendFrom, .SendVectored2, .SendVectored2Sliced]
         let rx = std.bytes.Bytes.new()
 
         for op in ops {
@@ -354,7 +374,7 @@ test "Windows stream sends to a closed peer fail BrokenPipe while reset stays EC
             std.sys.Net.close_quiet(move peer)
             rx.clear()
             assert std.sys.Net.recv(client, mut rx)? == 0
-            let kind = send_until_err(client, op, payload[0..16])?
+            let kind = send_until_error(client, op, payload[0..16])?
             assert kind is .BrokenPipe
         }
 
@@ -364,7 +384,7 @@ test "Windows stream sends to a closed peer fail BrokenPipe while reset stays EC
         let s_shut = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move s_shut)
         std.sys.Net.shutdown_write(c_shut)?
-        let shut_kind = send_until_err(c_shut, .Send, payload[0..16])?
+        let shut_kind = send_until_error(c_shut, .Send, payload[0..16])?
         assert shut_kind is .BrokenPipe
 
         // Closing a peer with unread bytes sends RST (WSAECONNRESET) and stays ECONNRESET.
@@ -377,7 +397,7 @@ test "Windows stream sends to a closed peer fail BrokenPipe while reset stays EC
             wait_readable(s_rst, 16)?
         }
         wait_socket_event(c_rst)?
-        let rst_kind = send_until_err(c_rst, .Send, payload[0..16])?
+        let rst_kind = send_until_error(c_rst, .Send, payload[0..16])?
         assert rst_kind is .Other { code } && code == std.os.ECONNRESET
     }
 }

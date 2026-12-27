@@ -759,15 +759,18 @@ pub fn std.rt.win_net_accept_nonblocking(lraw: i32) -> std.os.Fd fails { std.os.
     win_accept_inner(lraw, 1u32)?
 }
 
-/// Translates a Winsock `send` error to a `std.os` errno code, mapping `WSAECONNABORTED` (which
-/// Winsock reports on a follow-up write after a peer closes a stream socket, as well as on local
-/// connection aborts) to `EPIPE` so stream sends match `std.sys.Net`'s `BrokenPipe` contract.
-/// Leaves `wsa_err_to_errno` (`accept`, `connect`, `recv`) and `WSAECONNRESET` unchanged.
-priv fn win_send_wsa_to_errno(wsa: i32) -> i32 {
+/// Translates a Winsock `send` or `WSASend` `WSAGetLastError()` code to a `std.os` errno code
+/// without calling counted helpers. Maps `WSAECONNABORTED` (which Winsock reports on a follow-up
+/// write after a peer closes a stream socket, as well as on local connection aborts) to `EPIPE` so
+/// stream sends match `std.sys.Net`'s `BrokenPipe` contract. Leaves `wsa_err_to_errno` (`accept`,
+/// `connect`, `recv`) and `WSAECONNRESET` unchanged.
+priv fn std.rt.win_send_wsa_to_errno(wsa: i32) -> i32 {
     if wsa == WIN_WSAECONNABORTED {
         std.os.EPIPE
+    } else if wsa < 0 {
+        std.os.EIO
     } else {
-        std.sys.wsa_err_to_errno(wsa)
+        std.rt.win32_error_to_errno(wsa.to_u32())
     }
 }
 
@@ -793,9 +796,8 @@ pub fn std.rt.win_net_send(raw: i32, bytes: [u8]) -> u64 fails { std.os.Errno } 
             break rc.to_u64()
         }
         let wsa = provide { WinNetSys } { WinNetSys.wsa_get_last_error() }
-        let code = win_send_wsa_to_errno(wsa)
-        if code != std.os.EINTR {
-            fail std.os.Errno { code }
+        if wsa != WIN_WSAEINTR {
+            fail std.os.Errno { code: std.rt.win_send_wsa_to_errno(wsa) }
         }
     }
 }
@@ -820,11 +822,6 @@ priv fn std.rt.win_net_ns_to_ms_ceil(ns: u64) -> u32 {
     let q = ns / 1_000_000
     let ms = if ns % 1_000_000 == 0 { q } else { q + 1 }
     if ms > 0x7FFF_FFFF { 0x7FFF_FFFF } else { ms.to_u32() }
-}
-
-/// Maps a `WSAGetLastError()` code to `std.os` errno without calling counted helpers.
-priv fn std.rt.win_net_wsa_code_to_errno(wsa: i32) -> i32 {
-    if wsa < 0 { std.os.EIO } else { std.rt.win32_error_to_errno(wsa.to_u32()) }
 }
 
 /// Cancels a pending overlapped `WSASend` on `sock` and drains it to completion before returning.
@@ -864,7 +861,7 @@ priv fn std.rt.win_net_wsa_send_drain(
     let code = if wsa == WIN_WSA_OPERATION_ABORTED {
         abort_errno
     } else {
-        std.rt.win_net_wsa_code_to_errno(wsa)
+        std.rt.win_send_wsa_to_errno(wsa)
     }
     fail std.os.Errno { code }
 }
@@ -908,7 +905,7 @@ priv fn std.rt.win_net_wsa_send_overlapped(
         let wsa = provide { WinNetSys } { WinNetSys.wsa_get_last_error() }
         if wsa == WIN_WSA_IO_PENDING { break WIN_WSA_IO_PENDING }
         if wsa != WIN_WSAEINTR {
-            fail std.os.Errno { code: std.rt.win_net_wsa_code_to_errno(wsa) }
+            fail std.os.Errno { code: std.rt.win_send_wsa_to_errno(wsa) }
         }
         ov.internal = 0
         ov.internal_high = 0
@@ -925,7 +922,7 @@ priv fn std.rt.win_net_wsa_send_overlapped(
         if ok != 0 { return got }
         let wsa = provide { WinNetSys } { WinNetSys.wsa_get_last_error() }
         if wsa != WIN_WSA_IO_INCOMPLETE && !std.rt.win_net_ov_is_pending(ov_addr) {
-            fail std.os.Errno { code: std.rt.win_net_wsa_code_to_errno(wsa) }
+            fail std.os.Errno { code: std.rt.win_send_wsa_to_errno(wsa) }
         }
     }
     loop {
@@ -974,14 +971,15 @@ priv fn std.rt.win_net_wsa_send_overlapped(
             continue
         }
         if std.rt.win_net_ov_is_pending(ov_addr) {
-            let code = std.rt.win_net_wsa_code_to_errno(wsa)
+            let code = std.rt.win_send_wsa_to_errno(wsa)
             return std.rt.win_net_wsa_send_drain(sock, ov_addr, code)?
         }
-        fail std.os.Errno { code: std.rt.win_net_wsa_code_to_errno(wsa) }
+        fail std.os.Errno { code: std.rt.win_send_wsa_to_errno(wsa) }
     }
 }
 
-/// Sends `a` then `b` on Windows socket `raw` in one `WSASend` call, skipping an empty slice.
+/// Sends `a` then `b` on Windows socket `raw` in one `WSASend` call, skipping an empty slice and
+/// mapping `WSAECONNABORTED` to `EPIPE`.
 /// Callers must pass at least one non-empty slice with `a.len() + b.len() <= WIN_NET_IO_MAX`.
 priv fn win_net_send_vectored2(
     raw: i32,
@@ -1030,9 +1028,9 @@ priv fn win_net_send_vectored2(
         if rc == 0 {
             break std.rt.win_u32_out_value(sent).to_u64()
         }
-        let code = win_last_wsa_errno()
-        if code != std.os.EINTR {
-            fail std.os.Errno { code }
+        let wsa = provide { WinNetSys } { WinNetSys.wsa_get_last_error() }
+        if wsa != WIN_WSAEINTR {
+            fail std.os.Errno { code: std.rt.win_send_wsa_to_errno(wsa) }
         }
     }
 }
