@@ -112,6 +112,44 @@ test "extract_baggage merges multiple headers and enforces cumulative raw byte c
     assert merged.len() == 1u64
     assert merged.get("a") == .Some("1")
     assert merged.get("b") is .None
+
+    // Empty headers still contribute an implicit ',' separator toward BAGGAGE_MAX_BYTES (8192).
+    let v8190: str = repeat_byte_str('a', 8190u64)
+    let v8189: str = repeat_byte_str('a', 8189u64)
+    let exact_single: http.ClientHeaders = http.ClientHeaders.new()
+    exact_single.append("baggage", "k=${v8190}")?
+    assert extract_baggage(exact_single).len() == 1u64
+
+    let empty_first_over: http.ClientHeaders = http.ClientHeaders.new()
+    empty_first_over.append("baggage", "")?
+    empty_first_over.append("baggage", "k=${v8190}")?
+    assert extract_baggage(empty_first_over).len() == 0u64
+
+    let empty_first_fit: http.ClientHeaders = http.ClientHeaders.new()
+    empty_first_fit.append("baggage", "")?
+    empty_first_fit.append("baggage", "k=${v8189}")?
+    assert extract_baggage(empty_first_fit).len() == 1u64
+
+    let two_empty_over: http.ClientHeaders = http.ClientHeaders.new()
+    two_empty_over.append("baggage", "")?
+    two_empty_over.append("baggage", "")?
+    two_empty_over.append("baggage", "k=${v8189}")?
+    assert extract_baggage(two_empty_over).len() == 0u64
+
+    let v8185: str = repeat_byte_str('a', 8185u64)
+    let v8186: str = repeat_byte_str('a', 8186u64)
+    let empty_mid_fit: http.ClientHeaders = http.ClientHeaders.new()
+    empty_mid_fit.append("baggage", "a=1")?
+    empty_mid_fit.append("baggage", "")?
+    empty_mid_fit.append("baggage", "k=${v8185}")?
+    assert extract_baggage(empty_mid_fit).len() == 2u64
+
+    let empty_mid_over: http.ClientHeaders = http.ClientHeaders.new()
+    empty_mid_over.append("baggage", "a=1")?
+    empty_mid_over.append("baggage", "")?
+    empty_mid_over.append("baggage", "k=${v8186}")?
+    let mid_bag: otel.Baggage = extract_baggage(empty_mid_over)
+    assert mid_bag.len() == 1u64 && mid_bag.get("a") == .Some("1")
 }
 
 test "extract_trace_context rejects duplicate traceparent headers" {

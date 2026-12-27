@@ -15,9 +15,18 @@ pub enum Error {
     InvalidBatchSize,
 }
 
+/// OTLP signal used to select `OTEL_EXPORTER_OTLP_<SIGNAL>_*` environment variables and resolve
+/// `Config.Endpoint.Base` paths.
+@derive(std.Eq, std.Show, Copy)
+pub enum Signal {
+    Traces,
+    Logs,
+}
+
 /// OTLP/HTTP wire serialization format.
-/// `Protocol.Json` is traces-only: `LogSink` supports `.Protobuf` only and rejects `.Json`
-/// with `Error.UnsupportedProtocol`.
+/// `Protocol.Json` is traces-only: `LogSink.Config.logs` supports `.Protobuf` only and rejects
+/// `.Json` with `Error.UnsupportedProtocol`, while `Exporter` and `LogSink.Config.traces` accept
+/// both `.Protobuf` and `.Json`.
 @derive(std.Eq, std.Show, Copy)
 pub enum Protocol {
     Protobuf,
@@ -33,14 +42,22 @@ pub fn Protocol.content_type(p: Protocol) -> str {
     }
 }
 
-/// Shared OTLP/HTTP transport configuration for `Exporter` and `LogSink.Config`.
+/// Target URL for a single-signal `Config`.
+/// `.Base` appends `/v1/traces` or `/v1/logs` (via `traces_url` / `logs_url`) when resolved for a
+/// `Signal`; `.Exact` is sent verbatim with no path suffix appended.
+@derive(std.Eq, std.Show)
+pub enum Config.Endpoint {
+    Base(str),
+    Exact(str),
+}
+
+/// Single-signal OTLP/HTTP transport configuration for `Exporter` and each signal of
+/// `LogSink.Config` (`logs` and `traces`).
 /// Header values use `std.Redacted<str>`, so `Show` redacts them safely and `Eq` is omitted.
 /// Construct defaults with `Config {}`.
 @derive(std.Show)
 pub struct Config {
-    pub endpoint: str = "http://127.0.0.1:4318",
-    pub traces_endpoint: Option<str> = .None,
-    pub logs_endpoint: Option<str> = .None,
+    pub endpoint: Config.Endpoint = .Base("http://127.0.0.1:4318"),
     pub protocol: Protocol = .Protobuf,
     pub compression: otel.Compression = .Identity,
     pub headers: Vec<otel.Header> = [],
@@ -85,12 +102,8 @@ priv fn strip_query_and_fragment(url: str) -> str {
     url[0u64..end].clone()
 }
 
-priv fn is_ascii_alpha(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
 priv fn is_scheme_char(b: u8) -> bool {
-    is_ascii_alpha(b) || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+    std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.'
 }
 
 priv fn url_has_at_before_path(url: str) -> bool {
@@ -98,7 +111,7 @@ priv fn url_has_at_before_path(url: str) -> bool {
     let n: u64 = prefix.len()
     let i: u64 = 0u64
     while i < n && prefix.byte(i) <= ' ' { i += 1u64 }
-    if i < n && is_ascii_alpha(prefix.byte(i)) {
+    if i < n && std.text.is_ascii_alpha(prefix.byte(i)) {
         let j: u64 = i + 1u64
         while j < n && is_scheme_char(prefix.byte(j)) { j += 1u64 }
         if j < n && prefix.byte(j) == ':' { i = j + 1u64 }
@@ -146,28 +159,18 @@ priv fn parse_validated_endpoint(endpoint: str) -> bool fails { Error } {
     is_http && parsed.host == "127.0.0.1"
 }
 
-/// Loads and validates `Config` from standard OpenTelemetry environment variables:
-/// `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`,
-/// `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`,
-/// `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL`,
-/// `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` / `OTEL_EXPORTER_OTLP_COMPRESSION`,
-/// `OTEL_EXPORTER_OTLP_TRACES_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS`, and
-/// `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` / `OTEL_EXPORTER_OTLP_TIMEOUT`.
-///
-/// Values are trimmed of ASCII space and tab (OWS) only; OWS-only values count as unset and
-/// fall back from `TRACES_*` to the generic variable. Calls `Config.validate` before returning.
-pub fn Config.from_env() -> Config needs { std.sys.Env } fails { otel.Error, Error } {
+priv fn config_from_env_unvalidated(signal: Signal) -> Config needs { std.sys.Env } fails { otel.Error } {
+    let prefix: str = match signal {
+        .Traces => "OTEL_EXPORTER_OTLP_TRACES_",
+        .Logs => "OTEL_EXPORTER_OTLP_LOGS_",
+    }
     let cfg: Config = Config {}
-    if read_env_ows("OTEL_EXPORTER_OTLP_ENDPOINT") is .Some(base) {
-        cfg.endpoint = strip_trailing_slashes(base)
+    if read_env_ows("${prefix}ENDPOINT") is .Some(ep) {
+        cfg.endpoint = .Exact(ep)
+    } else if read_env_ows("OTEL_EXPORTER_OTLP_ENDPOINT") is .Some(base) {
+        cfg.endpoint = .Base(strip_trailing_slashes(base))
     }
-    if read_env_ows("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") is .Some(ep) {
-        cfg.traces_endpoint = .Some(ep)
-    }
-    if read_env_ows("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") is .Some(ep) {
-        cfg.logs_endpoint = .Some(ep)
-    }
-    if env_var_ows("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL") is .Some(p) {
+    if env_var_ows("${prefix}PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL") is .Some(p) {
         if std.text.eq_ignore_ascii_case(p, "http/protobuf") {
             cfg.protocol = .Protobuf
         } else if std.text.eq_ignore_ascii_case(p, "http/json") {
@@ -176,28 +179,43 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { otel.Error, Err
             fail otel.Error.InvalidConfig { detail: "unsupported OTLP protocol: $p" }
         }
     }
-    if env_var_ows("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION") is .Some(c) {
+    if env_var_ows("${prefix}COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION") is .Some(c) {
         cfg.compression = otel.Compression.parse(c)?
     }
-    if env_var_ows("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS") is .Some(h) {
+    if env_var_ows("${prefix}HEADERS", "OTEL_EXPORTER_OTLP_HEADERS") is .Some(h) {
         cfg.headers = otel.parse_headers_env(h)?
     }
-    if env_var_ows("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "OTEL_EXPORTER_OTLP_TIMEOUT") is .Some(t) {
+    if env_var_ows("${prefix}TIMEOUT", "OTEL_EXPORTER_OTLP_TIMEOUT") is .Some(t) {
         cfg.timeout = otel.parse_timeout_env(t)?
     }
+    cfg
+}
+
+/// Loads and validates a single-signal `Config` from standard OpenTelemetry environment variables
+/// for `signal` (`OTEL_EXPORTER_OTLP_TRACES_*` or `OTEL_EXPORTER_OTLP_LOGS_*`), falling back to
+/// generic `OTEL_EXPORTER_OTLP_*` for `ENDPOINT`, `PROTOCOL`, `COMPRESSION`, `HEADERS`, and
+/// `TIMEOUT`. Never reads another signal's variables, and skips `OTEL_EXPORTER_OTLP_ENDPOINT`
+/// when the signal-specific `ENDPOINT` is set (stored as `.Exact`; generic is stored as `.Base`
+/// with trailing slashes stripped).
+///
+/// Values are trimmed of ASCII space and tab (OWS) only; OWS-only values count as unset. Unknown
+/// protocol strings fail with `otel.Error.InvalidConfig` (while `LogSink.Config.validate` rejects
+/// `Protocol.Json` on `logs` with `Error.UnsupportedProtocol`). Calls `Config.validate` before
+/// returning.
+pub fn Config.from_env(signal: Signal = .Traces) -> Config needs { std.sys.Env } fails { otel.Error, Error } {
+    let cfg: Config = config_from_env_unvalidated(signal)?
     cfg.validate()?
     cfg
 }
 
-/// Validates endpoints, durations, and all configured header names and values without leaking
-/// header values, userinfo, query strings, or fragments.
+/// Validates `config.endpoint`, durations, and all configured header names and values (including
+/// caller-supplied `Content-Type` and `Content-Encoding`, which are replaced on the wire after
+/// validation) without leaking header values, userinfo, query strings, or fragments.
 pub fn Config.validate(config: Config) fails { Error } {
-    let _: bool = parse_validated_endpoint(config.endpoint)?
-    if config.traces_endpoint is .Some(ep) {
-        let _: bool = parse_validated_endpoint(ep)?
-    }
-    if config.logs_endpoint is .Some(ep) {
-        let _: bool = parse_validated_endpoint(ep)?
+    match config.endpoint {
+        .Base(ep) | .Exact(ep) => {
+            let _: bool = parse_validated_endpoint(ep)?
+        },
     }
     if config.timeout.ns <= 0i64 {
         fail Error.InvalidDuration { field: "timeout" }
@@ -236,17 +254,15 @@ pub fn logs_url(endpoint: str) -> str {
     signal_url(endpoint, "/v1/logs")
 }
 
-priv fn resolve_traces_url(config: Config) -> str {
-    match config.traces_endpoint {
-        .Some(ep) => ep.clone(),
-        .None => traces_url(config.endpoint),
-    }
-}
-
-priv fn resolve_logs_url(config: Config) -> str {
-    match config.logs_endpoint {
-        .Some(ep) => ep.clone(),
-        .None => logs_url(config.endpoint),
+/// Resolves `config.endpoint` to the target URL for `signal` (`.Exact` verbatim; `.Base` via
+/// `traces_url` or `logs_url`).
+pub fn Config.url(config: Config, signal: Signal = .Traces) -> str {
+    match config.endpoint {
+        .Exact(ep) => ep.clone(),
+        .Base(base) => match signal {
+            .Traces => traces_url(base),
+            .Logs => logs_url(base),
+        },
     }
 }
 
@@ -256,19 +272,38 @@ pub fn is_retryable_status(status: u16) -> bool {
     status == 429u16 || status == 502u16 || status == 503u16 || status == 504u16
 }
 
-/// Only the cleartext IPv4 loopback literal `127.0.0.1` (with a valid non-zero port when given,
-/// without userinfo, query, or fragment, and valid under `http.parse_url`) opts into HTTP and
-/// private addresses; every other endpoint keeps the fail-closed default policy because `http`'s
-/// live transports currently reject IPv6 addresses (`[::1]` included).
-/// The returned `ClientFetchConfig` widens `allow_http` / `allow_private_ips` **scope-wide**
-/// for that `ClientFetch` layer rather than acting as a per-host allowlist, so keep it dedicated
-/// to OTLP or shadow it with `http.Client.Live` inside `body` for outbound application calls.
-pub fn client_fetch_config(endpoint: str) -> http.ClientFetchConfig {
-    let is_loopback: bool = parse_validated_endpoint(endpoint) ?? false
+priv fn endpoint_is_loopback(endpoint: Config.Endpoint) -> bool {
+    match endpoint {
+        .Base(ep) | .Exact(ep) => parse_validated_endpoint(ep) ?? false,
+    }
+}
+
+priv fn fetch_config_for_loopback(is_loopback: bool) -> http.ClientFetchConfig {
     if is_loopback {
         http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     } else {
         http.ClientFetchConfig.default()
+    }
+}
+
+/// Returns an `http.ClientFetchConfig` for `config.endpoint`. Only the cleartext IPv4 loopback
+/// literal `127.0.0.1` (with a valid non-zero port when given, without userinfo, query, or
+/// fragment, and valid under `http.parse_url`) opts into HTTP and private addresses; every other
+/// endpoint keeps the fail-closed default policy because `http`'s live transports currently reject
+/// IPv6 addresses (`[::1]` included).
+///
+/// The returned `ClientFetchConfig` widens `allow_http` / `allow_private_ips` **scope-wide** for
+/// that `ClientFetch` layer rather than acting as a per-host allowlist, so keep it dedicated to
+/// OTLP or shadow it with `http.Client.Live` inside `body` for outbound application calls.
+/// For `LogSink`, use `LogSink.Config.client_fetch_config` so both signals are checked together.
+pub fn Config.client_fetch_config(config: Config) -> http.ClientFetchConfig {
+    fetch_config_for_loopback(endpoint_is_loopback(config.endpoint))
+}
+
+priv fn clone_endpoint(endpoint: Config.Endpoint) -> Config.Endpoint {
+    match endpoint {
+        .Base(ep) => .Base(ep.clone()),
+        .Exact(ep) => .Exact(ep.clone()),
     }
 }
 
@@ -285,9 +320,7 @@ priv fn clone_headers(headers: Vec<otel.Header>) -> Vec<otel.Header> {
 
 priv fn clone_http_config(config: Config) -> Config {
     Config {
-        endpoint: config.endpoint.clone(),
-        traces_endpoint: config.traces_endpoint.clone(),
-        logs_endpoint: config.logs_endpoint.clone(),
+        endpoint: clone_endpoint(config.endpoint),
         protocol: config.protocol,
         compression: config.compression,
         headers: clone_headers(config.headers),

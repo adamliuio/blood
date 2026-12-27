@@ -12,7 +12,7 @@ For OTLP/HTTP export, `http.ClientHeaders` propagation adapters, and the `std.Lo
   - `TRACE_FLAG_SAMPLED` (`0x01`) and `TRACE_FLAG_RANDOM` (`0x02`), W3C `TraceState` (32-entry cap, vendor/tenant validation, update-to-front, delete, `TraceState.wire_len`, `TraceState.push_header`, `TraceState.to_header`), always-valid `TraceContext` (`span` + `trace_state`), and fast SplitMix64 `IdGenerator` (`IdGenerator.from_random` seeded once from `std.sys.Random`, or deterministic `IdGenerator.seeded`).
 - **W3C propagation (`propagate.blood`)**:
   - W3C Trace Context `traceparent` delegated to `std.log.SpanContext` (`parse_traceparent`, `to_traceparent`, stack-only zero-alloc `to_traceparent_bytes`; version `00` preserves all 8 flag bits including `0x02`, future versions `01..=fe` mask flags to `0x01` per Level 1), `tracestate` (`parse_tracestate`, `parse_tracestate_bytes`), and `extract_trace_context_from_str`.
-  - W3C Baggage (`Baggage`, `parse_baggage`, `Baggage.merge_bytes` for cumulative multi-header raw-byte merging, percent-encoding/decoding, properties, 180-entry / 8 KiB limits).
+  - W3C Baggage (`Baggage`, `parse_baggage`, `Baggage.Parser` (`new`, `feed`, `finish`) for cumulative multi-header raw-byte parsing, percent-encoding/decoding, properties, 180-entry / 8 KiB limits).
   - `http.ClientHeaders` adapters live in [`pkg/otel/http`](http/) (`otel.http`).
 - **Head-based sampling (`sampler.blood`)**:
   - Compact 48-byte `Copy` `Sampler` with precomputed 56-bit thresholds (zero heap allocation, zero dynamic dispatch): `Sampler.always_on`, `Sampler.always_off`, `Sampler.trace_id_ratio`, `Sampler.parent_based`, and `Sampler.parent_based_with`.

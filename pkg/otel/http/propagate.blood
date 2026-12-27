@@ -111,12 +111,11 @@ pub fn inject_baggage(bag: otel.Baggage, mut headers: http.ClientHeaders) fails 
 /// Extracts W3C `baggage` directly from `http.ClientHeaders` raw entries (merging multiple headers).
 pub fn extract_baggage(headers: http.ClientHeaders) -> otel.Baggage {
     let entries: [http.ClientHeader] = headers.entries()
-    let bag: otel.Baggage = otel.Baggage.empty()
-    let used_bytes: u64 = 0u64
+    let parser: otel.Baggage.Parser = otel.Baggage.Parser.new()
     for i in 0..entries.len() {
         if std.text.eq_ignore_ascii_case(entries[i].name, otel.HEADER_BAGGAGE) {
-            bag.merge_bytes(entries[i].value.view_of(), mut used_bytes)
+            parser.feed(entries[i].value.view_of())
         }
     }
-    bag
+    parser.finish()
 }

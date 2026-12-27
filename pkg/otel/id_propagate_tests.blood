@@ -183,11 +183,11 @@ test "baggage enforces 8192 byte cap on whole members without fabricating trunca
         assert entries[i].value.len() == 90u64
     }
 
-    // Multiple baggage header values merged via Baggage.merge_bytes
-    let merged: Baggage = Baggage.empty()
-    let used_bytes: u64 = 0u64
-    merged.merge_bytes("a=1,b=two%20words", mut used_bytes)
-    merged.merge_bytes("b=override,c=3", mut used_bytes)
+    // Multiple baggage header values merged via Baggage.Parser
+    let parser: Baggage.Parser = Baggage.Parser.new()
+    parser.feed("a=1,b=two%20words")
+    parser.feed("b=override,c=3")
+    let merged: Baggage = parser.finish()
     assert merged.len() == 3u64
     assert merged.get("a") == .Some("1")
     assert merged.get("b") == .Some("override")
@@ -283,9 +283,9 @@ test "baggage escapes percent signs so literal percent and escapes round-trip" {
     assert parsed.get("sp") == .Some("%20")
     assert parsed.get("mix") == .Some("a b%c")
 
-    let got: Baggage = Baggage.empty()
-    let used: u64 = 0u64
-    got.merge_bytes(bag.to_header(), mut used)
+    let got_parser: Baggage.Parser = Baggage.Parser.new()
+    got_parser.feed(bag.to_header())
+    let got: Baggage = got_parser.finish()
     assert got.len() == 6u64
     assert got.get("bare") == .Some("%")
     assert got.get("pct") == .Some("50%")
@@ -413,10 +413,10 @@ test "baggage replaces invalid percent-encoded UTF-8 with U+FFFD without droppin
     assert bad_esc.get("k") == .Some("good")
     assert bad_esc.get("after") == .Some("1")
 
-    // Baggage.merge_bytes shares the same lossy decoding path across raw header bytes.
-    let extracted = Baggage.empty()
-    let used_lossy: u64 = 0u64
-    extracted.merge_bytes("place=caf%E9,region=eu", mut used_lossy)
+    // Baggage.Parser shares the same lossy decoding path across raw header bytes.
+    let lossy_parser = Baggage.Parser.new()
+    lossy_parser.feed("place=caf%E9,region=eu")
+    let extracted = lossy_parser.finish()
     assert extracted.len() == 2
     assert extracted.get("place") == .Some(cafe_lossy)
     assert extracted.to_header() == "place=caf%EF%BF%BD,region=eu"

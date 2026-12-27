@@ -658,6 +658,24 @@ test "SpanTracker.IdGen.resolve keeps existing parent and inherits only matching
     let (diff, diff_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_other), .Some(bare_in), 2)
     assert diff_ds
     assert diff.parent_id is .None
+    assert !diff.parent_is_remote
+
+    let eff_remote = std.log.SpanContext {
+        trace_id: same_trace,
+        span_id: eff_same.span_id,
+        flags: 1,
+        is_remote: true,
+    }
+    let (minted_r, minted_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .None, 3)
+    assert !minted_ds && minted_r.parent_is_remote && !minted_r.ctx.is_remote
+    let matched_in = SpanTracker.Meta { ctx: inner_ctx, parent_id: .Some(eff_remote.span_id), start_ns: 3 }
+    let (matched_r, _) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .Some(matched_in), 3)
+    assert matched_r.parent_is_remote
+    let (inherited_r, _) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .Some(bare_in), 3)
+    assert inherited_r.parent_is_remote
+    let (overridden_r, _) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .Some(kept_in), 3)
+    assert !overridden_r.parent_is_remote
+    assert std.mem.size_of<SpanTracker.Meta>() <= 64u64
 }
 
 priv struct AppState {

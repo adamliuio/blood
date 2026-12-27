@@ -19,20 +19,26 @@ pub struct SpanTracker {
 }
 
 /// Copy projection of `std.log.SpanOpen` used inside `Mutex.with` / `Shared.with_mutex` closures.
+/// `parent_is_remote` records whether `parent_id` came from a remote `std.log.SpanContext` (always
+/// `false` when `parent_id` is `.None`). `std.log.SpanOpen` does not carry this bit, so
+/// `SpanTracker.IdGen.resolve` recovers it from `eff_parent` when the resolved
+/// `(trace_id, parent_id)` matches.
 @derive(Copy)
 pub struct SpanTracker.Meta {
     pub ctx: std.log.SpanContext,
     pub parent_id: Option<std.log.SpanId>,
+    pub parent_is_remote: bool = false,
     pub start_ns: u64,
 }
 
-/// Unpacks an owned `std.log.SpanOpen` into a copyable `SpanTracker.Meta`.
+/// Unpacks an owned `std.log.SpanOpen` into a copyable `SpanTracker.Meta` (`parent_is_remote`
+/// starts `false` because `std.log.SpanOpen` omits it).
 pub fn SpanTracker.Meta.from_open(move open: std.log.SpanOpen) -> SpanTracker.Meta {
     let (ctx, parent_id, start_ns) = std.log.SpanOpen.into_parts(move open)
     SpanTracker.Meta { ctx, parent_id, start_ns }
 }
 
-/// Packs a `SpanTracker.Meta` back into `std.log.SpanOpen`.
+/// Packs a `SpanTracker.Meta` back into `std.log.SpanOpen` (dropping `parent_is_remote`).
 pub fn SpanTracker.Meta.to_open(m: SpanTracker.Meta) -> std.log.SpanOpen {
     std.log.SpanOpen.new(m.ctx, m.parent_id, m.start_ns)
 }
@@ -48,6 +54,7 @@ pub struct SpanTracker.Active {
     priv owner_id: u64,
     pub ctx: std.log.SpanContext,
     pub parent_id: Option<std.log.SpanId>,
+    pub parent_is_remote: bool = false,
     pub start_wall_ns: i64,
     pub start_ns: u64,
     pub level: std.log.Level,
@@ -131,6 +138,7 @@ priv fn id_gen_mint_with(
         .Some(p) => SpanTracker.Meta {
             ctx: std.log.SpanContext { trace_id: p.trace_id, span_id: sid, flags: p.flags },
             parent_id: .Some(p.span_id),
+            parent_is_remote: p.is_remote,
             start_ns,
         },
         .None => {
@@ -176,14 +184,22 @@ pub fn SpanTracker.IdGen.resolve(
 ) -> (SpanTracker.Meta, bool) {
     match inner {
         .Some(o) => {
-            let pid: Option<std.log.SpanId> = if o.parent_id is .Some {
-                o.parent_id
-            } else if eff_parent is .Some(p) && p.trace_id == o.ctx.trace_id {
-                .Some(p.span_id)
-            } else {
-                .None
+            let (pid, parent_is_remote): (Option<std.log.SpanId>, bool) = match o.parent_id {
+                .Some(opid) => {
+                    let remote: bool = if eff_parent is .Some(p) && p.trace_id == o.ctx.trace_id && p.span_id == opid {
+                        p.is_remote
+                    } else {
+                        o.parent_is_remote
+                    }
+                    (.Some(opid), remote)
+                },
+                .None => if eff_parent is .Some(p) && p.trace_id == o.ctx.trace_id {
+                    (.Some(p.span_id), p.is_remote)
+                } else {
+                    (.None, false)
+                },
             }
-            (SpanTracker.Meta { ctx: o.ctx, parent_id: pid, start_ns: o.start_ns }, true)
+            (SpanTracker.Meta { ctx: o.ctx, parent_id: pid, parent_is_remote, start_ns: o.start_ns }, true)
         },
         .None => (id_gen_mint(ids, eff_parent, now_ns), false),
     }
@@ -262,6 +278,7 @@ priv fn span_tracker_enter(
         owner_id: span_owner_id(),
         ctx: meta.ctx,
         parent_id: meta.parent_id,
+        parent_is_remote: meta.parent_is_remote,
         start_wall_ns,
         start_ns: meta.start_ns,
         level,

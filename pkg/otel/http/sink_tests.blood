@@ -3,8 +3,12 @@
 namespace otel.http
 
 priv fn encode_traces(service_name: str, records: [log.OwnedRecord]) -> Vec<u8> {
+    let items: Vec<QueuedSpan> = Vec.with_capacity(records.len())
+    for i in 0u64..records.len() {
+        items.push(QueuedSpan { record: records[i].clone(), parent_is_remote: false })
+    }
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    let _ = encode_traces_into(service_name, records, mut buf)
+    let _ = encode_traces_into(service_name, items.view_of(), .Protobuf, mut buf)
     buf.into_vec()
 }
 
@@ -181,12 +185,13 @@ test "LogSink.Config defaults, env loading, redaction, and validation" {
     assert base.batch_size == 256u64
     assert base.flush_interval == std.time.millis(1_000)
     assert base.shutdown_timeout == std.time.millis(2_000)
-    assert base.http.endpoint == "http://127.0.0.1:4318"
-    assert base.http.protocol == .Protobuf
-    assert base.http.compression == .Identity
-    assert base.http.max_retries == 3u32
-    assert base.http.timeout == std.time.millis(10_000)
-    assert base.http.headers.len() == 0u64
+    assert base.logs.endpoint == .Base("http://127.0.0.1:4318")
+    assert base.traces.endpoint == .Base("http://127.0.0.1:4318")
+    assert base.logs.protocol == .Protobuf && base.traces.protocol == .Protobuf
+    assert base.logs.compression == .Identity
+    assert base.logs.max_retries == 3u32
+    assert base.logs.timeout == std.time.millis(10_000)
+    assert base.logs.headers.len() == 0u64
 
     assert sink_config_error(base) is .None
     assert sink_config_error(LogSink.Config { max_queue: 0u64 }) == .Some(.InvalidQueueCapacity)
@@ -198,35 +203,40 @@ test "LogSink.Config defaults, env loading, redaction, and validation" {
     assert sink_config_error(LogSink.Config { shutdown_timeout: std.time.millis(-1) })
         == .Some(.InvalidDuration { field: "shutdown_timeout" })
     assert sink_config_error(LogSink.Config { shutdown_timeout: std.time.millis(0) }) is .None
-    assert sink_config_error(LogSink.Config { http: Config { protocol: .Json } }) == .Some(.UnsupportedProtocol)
-    assert sink_config_error(LogSink.Config { http: Config { endpoint: "http://user:pw@example.com" } })
+    assert sink_config_error(LogSink.Config { logs: Config { protocol: .Json } }) == .Some(.UnsupportedProtocol)
+    assert sink_config_error(LogSink.Config { traces: Config { protocol: .Json } }) is .None
+    assert sink_config_error(LogSink.Config { logs: Config { endpoint: .Base("http://user:pw@example.com") } })
         == .Some(.UserinfoNotAllowed)
+    assert sink_config_error(LogSink.Config { traces: Config { endpoint: .Exact("http://example.com/t?k=1") } })
+        == .Some(.InvalidEndpoint { endpoint: "http://example.com/t" })
 
     provide { std.sys.Env.Test } {
         let clean = LogSink.Config.from_env("custom")?
-        assert clean.http.endpoint == "http://127.0.0.1:4318"
+        assert clean.logs.endpoint == .Base("http://127.0.0.1:4318")
+        assert clean.traces.endpoint == .Base("http://127.0.0.1:4318")
         assert clean.service_name == "custom"
-        assert clean.http.compression == .Identity
-        assert clean.http.headers.len() == 0u64
+        assert clean.logs.compression == .Identity
+        assert clean.logs.headers.len() == 0u64
 
         std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_ENDPOINT", "  http://127.0.0.1:27686///  ")
         std.sys.Env.Test.set("OTEL_SERVICE_NAME", "  biller  ")
         std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_COMPRESSION", "none")
         std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_HEADERS", " Authorization = Bearer super-secret , X-Team=core, X-Empty= ")
         let cfg = LogSink.Config.from_env()?
-        assert cfg.http.endpoint == "http://127.0.0.1:27686"
+        assert cfg.logs.endpoint == .Base("http://127.0.0.1:27686")
+        assert cfg.traces.endpoint == .Base("http://127.0.0.1:27686")
         assert cfg.service_name == "biller"
-        assert cfg.http.compression == .Identity
-        assert cfg.http.headers.len() == 3u64
-        assert cfg.http.headers[0u64].name == "Authorization" && std.Redacted.eq_str(cfg.http.headers[0u64].value, "Bearer super-secret")
-        assert cfg.http.headers[1u64].name == "X-Team" && std.Redacted.eq_str(cfg.http.headers[1u64].value, "core")
-        assert cfg.http.headers[2u64].name == "X-Empty" && std.Redacted.eq_str(cfg.http.headers[2u64].value, "")
+        assert cfg.logs.compression == .Identity
+        assert cfg.logs.headers.len() == 3u64
+        assert cfg.logs.headers[0u64].name == "Authorization" && std.Redacted.eq_str(cfg.logs.headers[0u64].value, "Bearer super-secret")
+        assert cfg.logs.headers[1u64].name == "X-Team" && std.Redacted.eq_str(cfg.logs.headers[1u64].value, "core")
+        assert cfg.logs.headers[2u64].name == "X-Empty" && std.Redacted.eq_str(cfg.logs.headers[2u64].value, "")
         let shown = std.text.show(cfg)
         assert shown.contains("<REDACTED>") && !shown.contains("super-secret")
         assert sink_config_error(cfg) is .None
 
         std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_COMPRESSION", "gzip")
-        assert LogSink.Config.from_env()?.http.compression == .Gzip
+        assert LogSink.Config.from_env()?.logs.compression == .Gzip
 
         std.sys.Env.Test.set("OTEL_SERVICE_NAME", " \t ")
         assert LogSink.Config.from_env("fallback")?.service_name == "fallback"
@@ -452,7 +462,7 @@ test "LogSink layer batches gzip/custom headers, plain export, and merged span a
         service_name: "svc",
         min_level: .Info,
         batch_size: 8u64,
-        http: Config {
+        logs: Config {
             compression: .Gzip,
             headers: [hdr("X-Auth", "top-secret")],
         },
@@ -548,47 +558,106 @@ test "LogSink layer batches gzip/custom headers, plain export, and merged span a
     }
 }
 
-test "LogSink honors logs_endpoint and traces_endpoint overrides and rejects Json protocol" {
+test "LogSink isolates per-signal env configs, fetch policy, and JSON trace export" {
+    let cfg: LogSink.Config = provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://base.example?v=1"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20generic-secret"),
+            ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://logs.example/custom/logs"),
+            ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "Authorization=Bearer%20log-secret"),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://traces.example/custom/traces"),
+            ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "Authorization=Bearer%20trace-secret"),
+            ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/json"),
+            ("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "gzip"),
+            ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "750"),
+        ])?)
+    } {
+        LogSink.Config.from_env("override-svc")?
+    }
+    assert cfg.logs.protocol == .Protobuf && cfg.logs.compression == .Identity
+    assert cfg.logs.timeout == std.time.millis(10_000)
+    assert cfg.traces.protocol == .Json && cfg.traces.compression == .Gzip
+    assert cfg.traces.timeout == std.time.millis(750)
+    let fc_remote = cfg.client_fetch_config()
+    assert !fc_remote.allow_http && !fc_remote.allow_private_ips
+
     let q = Queue.new(8u64)?
     defer q.close()
-    let cfg = LogSink.Config {
-        service_name: "override-svc",
-        batch_size: 8u64,
-        http: Config {
-            endpoint: "http://127.0.0.1:4318",
-            logs_endpoint: .Some("http://logs.local:4318/custom/logs"),
-            traces_endpoint: .Some("http://traces.local:4318/custom/traces"),
-        },
-    }
     let ctx = ctx_of(1, 2, 3, 1)?
     queue_push(q, .Log(event_of("app", 10i64, "hi", [], .None)))
-    queue_push(q, .Span(log.OwnedRecord {
-        kind: .SpanEnd,
-        level: .Info,
-        target: "app",
-        ts_ns: 20i64,
-        ctx: .Some(ctx),
-        parent_id: .None,
-        msg: "op",
-        fields: [],
-        duration_ns: 5u64,
-        status: .Ok,
+    queue_push(q, .Span(QueuedSpan {
+        record: log.OwnedRecord {
+            kind: .SpanEnd,
+            level: .Info,
+            target: "app",
+            ts_ns: 20i64,
+            ctx: .Some(ctx),
+            parent_id: .None,
+            msg: "op",
+            fields: [],
+            duration_ns: 5u64,
+            status: .Ok,
+        },
+        parent_is_remote: false,
     }))
     provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/custom/logs", 200u16, "")
-        http.ClientStubCtrl.on_post("/custom/traces", 200u16, "")
+        http.ClientStubCtrl.on_post("/custom/traces", 200u16, "{\"partialSuccess\":{\"rejectedSpans\":\"1\",\"errorMessage\":\"trace-secret\"}}")
         assert drain_once(q, cfg) == 2u64
-        assert q.failed() == 0u64
+        assert q.failed() == 1u64
+        assert q.last_error() == .Some("OTLP partial rejection (1 rejected)")
         let reqs = http.ClientStubCtrl.requests()
         assert reqs.len() == 2u64
-        assert reqs[0u64].url == "http://logs.local:4318/custom/logs"
-        assert reqs[1u64].url == "http://traces.local:4318/custom/traces"
+        assert reqs[0u64].url == "https://logs.example/custom/logs"
+        assert reqs[0u64].headers.get("Authorization") == .Some("Bearer log-secret")
+        assert reqs[0u64].headers.get("Content-Type") == .Some("application/x-protobuf")
+        assert reqs[0u64].headers.get("Content-Encoding") is .None
+        assert reqs[1u64].url == "https://traces.example/custom/traces"
+        assert reqs[1u64].headers.get("Authorization") == .Some("Bearer trace-secret")
+        assert reqs[1u64].headers.get("Content-Type") == .Some("application/json")
+        assert reqs[1u64].headers.get("Content-Encoding") == .Some("gzip")
+    }
+
+    // Without LOGS_HEADERS, logs fall back to generic OTLP_HEADERS (never TRACES_HEADERS).
+    // With default loopback base and one remote override, client_fetch_config fails closed.
+    provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [
+            ("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20generic-secret"),
+            ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "Authorization=Bearer%20trace-secret"),
+            ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://10.0.0.5:4318/v1/logs"),
+        ])?)
+    } {
+        let mixed = LogSink.Config.from_env()?
+        assert mixed.logs.headers.len() == 1u64
+        assert std.Redacted.eq_str(mixed.logs.headers[0u64].value, "Bearer generic-secret")
+        assert std.Redacted.eq_str(mixed.traces.headers[0u64].value, "Bearer trace-secret")
+        let fc = mixed.client_fetch_config()
+        assert !fc.allow_http && !fc.allow_private_ips
+    }
+    provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector.example:4318/v1/traces"),
+        ])?)
+    } {
+        let fc = LogSink.Config.from_env()?.client_fetch_config()
+        assert !fc.allow_http && !fc.allow_private_ips
+    }
+    // Remote base shadowed by both loopback signal overrides enables loopback fetch policy.
+    provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.example"),
+            ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://127.0.0.1:4318/v1/logs"),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:4318/v1/traces"),
+        ])?)
+    } {
+        let fc = LogSink.Config.from_env()?.client_fetch_config()
+        assert fc.allow_http && fc.allow_private_ips
     }
 
     let q_json = Queue.new(8u64)?
     defer q_json.close()
     queue_push(q_json, .Log(event_of("app", 1i64, "no-json", [], .None)))
-    let json_cfg = LogSink.Config { http: Config { protocol: .Json } }
+    let json_cfg = LogSink.Config { logs: Config { protocol: .Json } }
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
         assert drain_once(q_json, json_cfg) == 1u64
         assert q_json.failed() == 1u64
@@ -633,7 +702,7 @@ test "drain_once shields http client logging under std.Log.Null" {
 
 test "sink retries 503, does not retry 400, and accounts failed batches without leaks" {
     let q = Queue.new(8u64)?
-    let cfg = LogSink.Config { batch_size: 8u64, http: Config { max_retries: 2u32 } }
+    let cfg = LogSink.Config { batch_size: 8u64, logs: Config { max_retries: 2u32 } }
     queue_push(q, .Log(event_of("", 1i64, "a", [], .None)))
     queue_push(q, .Log(event_of("", 2i64, "b", [], .None)))
     provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -657,7 +726,7 @@ test "sink retries 503, does not retry 400, and accounts failed batches without 
 
     let secret = "never-print-this-token"
     let q3 = Queue.new(8u64)?
-    let bad_header = LogSink.Config { http: Config { headers: [hdr("Bad Name", secret)] } }
+    let bad_header = LogSink.Config { logs: Config { headers: [hdr("Bad Name", secret)] } }
     queue_push(q3, .Log(event_of("", 1i64, "d", [], .None)))
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
         assert drain_once(q3, bad_header) == 1u64
@@ -758,7 +827,7 @@ test "post_signal rejects unsafe endpoints and client error summaries never leak
     queue_push(q, .Log(event_of("", 1i64, "unsafe", [], .None)))
     let unsafe_cfg = LogSink.Config {
         batch_size: 4u64,
-        http: Config { endpoint: "https://user:secret@127.0.0.1:4318?api_key=tok" },
+        logs: Config { endpoint: .Base("https://user:secret@127.0.0.1:4318?api_key=tok") },
     }
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
         assert drain_once(q, unsafe_cfg) == 1u64
@@ -770,7 +839,7 @@ test "post_signal rejects unsafe endpoints and client error summaries never leak
 
     let cfg = LogSink.Config {
         batch_size: 4u64,
-        http: Config { endpoint: "https://127.0.0.1:4318", max_retries: 2u32 },
+        logs: Config { endpoint: .Base("https://127.0.0.1:4318"), max_retries: 2u32 },
     }
     let q2 = Queue.new(8u64)?
     defer q2.close()
@@ -808,7 +877,7 @@ test "post_signal rejects unsafe endpoints and client error summaries never leak
 }
 
 test "OTLP retry allowlist retries 429 but not 501" {
-    let cfg = LogSink.Config { batch_size: 4u64, http: Config { max_retries: 2u32 } }
+    let cfg = LogSink.Config { batch_size: 4u64, logs: Config { max_retries: 2u32 } }
     let q = Queue.new(8u64)?
     defer q.close()
     queue_push(q, .Log(event_of("", 1i64, "a", [], .None)))
@@ -837,7 +906,7 @@ test "custom headers cannot overwrite framing headers and duplicates are preserv
         service_name: "svc",
         min_level: .Info,
         batch_size: 4u64,
-        http: Config {
+        logs: Config {
             compression: .Gzip,
             headers: [
                 hdr("content-type", "text/plain"),
@@ -867,7 +936,7 @@ test "custom headers cannot overwrite framing headers and duplicates are preserv
         service_name: "svc",
         min_level: .Info,
         batch_size: 4u64,
-        http: Config {
+        logs: Config {
             compression: .Identity,
             headers: [hdr("Content-Encoding", "identity")],
         },
@@ -934,7 +1003,7 @@ test "encode deduplicates attributes keeping last value and skips spans without 
     assert encode_traces("svc", no_ctx_spans.view_of()).len() == 0u64
     let q_empty = Queue.new(4u64)?
     defer q_empty.close()
-    queue_push(q_empty, .Span(move no_ctx))
+    queue_push(q_empty, .Span(QueuedSpan { record: move no_ctx, parent_is_remote: false }))
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
         assert drain_once(q_empty, LogSink.Config {}) == 1u64
         assert http.ClientStubCtrl.request_count() == 0u64
@@ -973,7 +1042,11 @@ test "HTTP 200 partial_success increments failed without retrying" {
     defer q.close()
     let cfg = LogSink.Config {
         batch_size: 8u64,
-        http: Config {
+        logs: Config {
+            max_retries: 2u32,
+            headers: [hdr("Authorization", "Bearer top-secret-tok")],
+        },
+        traces: Config {
             max_retries: 2u32,
             headers: [hdr("Authorization", "Bearer top-secret-tok")],
         },
@@ -994,17 +1067,20 @@ test "HTTP 200 partial_success increments failed without retrying" {
     // Trace partial_success also discards error_message and clamps rejected count to sent spans.
     let qt = Queue.new(8u64)?
     defer qt.close()
-    queue_push(qt, .Span(log.OwnedRecord {
-        kind: .SpanEnd,
-        level: .Info,
-        target: "app",
-        ts_ns: 100i64,
-        ctx: .Some(ctx_of(1, 2, 3, 1)?),
-        parent_id: .None,
-        msg: "op",
-        fields: [],
-        duration_ns: 10u64,
-        status: .Ok,
+    queue_push(qt, .Span(QueuedSpan {
+        record: log.OwnedRecord {
+            kind: .SpanEnd,
+            level: .Info,
+            target: "app",
+            ts_ns: 100i64,
+            ctx: .Some(ctx_of(1, 2, 3, 1)?),
+            parent_id: .None,
+            msg: "op",
+            fields: [],
+            duration_ns: 10u64,
+            status: .Ok,
+        },
+        parent_is_remote: false,
     }))
     let tbody: Vec<u8> = partial_success_response(9u64, "echo Bearer top-secret-tok")
     provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -1046,7 +1122,7 @@ test "shutdown deadline marks remaining items failed without granting a second b
 test "HTTP 200 response body read errors retry, fail, and never leak details or URL" {
     let q = Queue.new(8u64)?
     defer q.close()
-    let cfg = LogSink.Config { batch_size: 8u64, http: Config { max_retries: 2u32 } }
+    let cfg = LogSink.Config { batch_size: 8u64, logs: Config { max_retries: 2u32 } }
     queue_push(q, .Log(event_of("", 1i64, "a", [], .None)))
     provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let route: http.StubRoute = http.StubRoute.any(
@@ -1063,7 +1139,7 @@ test "HTTP 200 response body read errors retry, fail, and never leak details or 
         assert q.last_error() == .Some("OTLP response read error")
         let shown = std.text.show(q.last_error())
         assert !shown.contains("secret") && !shown.contains("127.0.0.1") && !shown.contains("/v1/logs")
-        assert http.ClientStubCtrl.request_count() == cfg.http.max_retries.to_u64() + 1u64
+        assert http.ClientStubCtrl.request_count() == cfg.logs.max_retries.to_u64() + 1u64
         assert http.ClientStubCtrl.open_body_count() == 0u64
     }
 }
@@ -1073,7 +1149,7 @@ test "HTTP 200 oversized response records too large without retrying" {
     defer q.close()
     let cfg = LogSink.Config {
         batch_size: 8u64,
-        http: Config { max_response_bytes: 65_536u64, max_retries: 2u32 },
+        logs: Config { max_response_bytes: 65_536u64, max_retries: 2u32 },
     }
     queue_push(q, .Log(event_of("", 1i64, "a", [], .None)))
     queue_push(q, .Log(event_of("", 2i64, "b", [], .None)))
@@ -1123,4 +1199,78 @@ test "classify_client_error marks PrivateAddress non-retryable with a static sum
     let (retry, msg) = classify_client_error(err)
     assert !retry
     assert msg == "OTLP private address refused"
+}
+
+test "LogSink preserves remote parent_is_remote flag standalone and stacked over log.Ring" {
+    let remote = std.log.SpanContext.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    assert remote is .Some
+    let cfg = LogSink.Config { service_name: "api-svc", batch_size: 8u64 }
+
+    let q1 = Queue.new(8u64)?
+    defer q1.close()
+    provide { std.sys.Clock.Test, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/traces", 200u16, "")
+        provide { LogSink(q1, cfg.min_level) } {
+            let outer = std.Log.span_at(.Info, "api", remote, "handle")
+            let inner = std.Log.span_at(.Info, "api", .None, "child")
+            inner.end()
+            outer.end()
+        }
+        assert drain_once(q1, cfg) == 2u64
+        let reqs = http.ClientStubCtrl.requests()
+        let raw = sent_body(reqs[0u64].clone())
+        let data: [u8] = raw.view_of()
+        let rs: [u8] = proto.Field.payload(want_field(data, 1u32)?, data)
+        let scope: [u8] = proto.Field.payload(fields_of(rs, 2u32)?[0u64], rs)
+        let spans = fields_of(scope, 2u32)?
+        assert spans.len() == 2u64
+        let child_sp: [u8] = proto.Field.payload(spans[0u64], scope)
+        let outer_sp: [u8] = proto.Field.payload(spans[1u64], scope)
+        assert str_at(child_sp, 5u32)? == "child" && fixed32_or(child_sp, 16u32, 0u32)? == 0x101u32
+        assert str_at(outer_sp, 5u32)? == "handle" && fixed32_or(outer_sp, 16u32, 0u32)? == 0x301u32
+    }
+
+    // Stacked over log.Ring (which returns std.log.SpanOpen without parent_is_remote).
+    let ring = log.Ring.Buffer.new(8u64)
+    defer ring.close()
+    let q2 = Queue.new(8u64)?
+    defer q2.close()
+    provide { std.sys.Clock.Test, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/traces", 200u16, "")
+        provide { log.Ring(ring) } {
+            provide { LogSink(q2, cfg.min_level) } {
+                let outer = std.Log.span_at(.Info, "api", remote, "handle")
+                outer.end()
+            }
+        }
+        assert drain_once(q2, cfg) == 1u64
+        let reqs = http.ClientStubCtrl.requests()
+        let raw = sent_body(reqs[0u64].clone())
+        let data: [u8] = raw.view_of()
+        let rs: [u8] = proto.Field.payload(want_field(data, 1u32)?, data)
+        let scope: [u8] = proto.Field.payload(fields_of(rs, 2u32)?[0u64], rs)
+        let sp: [u8] = proto.Field.payload(fields_of(scope, 2u32)?[0u64], scope)
+        assert fixed32_or(sp, 16u32, 0u32)? == 0x301u32
+    }
+}
+
+test "LogSink caps sliced retry backoff sleep at 30 seconds" {
+    let q = Queue.new(4u64)?
+    defer q.close()
+    let cfg = LogSink.Config {
+        batch_size: 4u64,
+        logs: Config {
+            max_retries: 1u32,
+            initial_backoff: std.time.Duration { ns: std.i64.MAX },
+            max_backoff: std.time.Duration { ns: std.i64.MAX },
+        },
+    }
+    queue_push(q, .Log(event_of("", 1i64, "cap", [], .None)))
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/logs", 503u16, "busy")
+        let t0: u64 = std.sys.Clock.now()
+        assert drain_once(q, cfg) == 1u64
+        assert std.sys.Clock.now() - t0 == 30_000_000_000u64
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
 }

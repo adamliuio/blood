@@ -299,26 +299,45 @@ pub fn Baggage.delete(mut b: Baggage, key: str) {
 /// W3C Baggage section 3.2, replacing invalid percent-decoded UTF-8 sequences with `U+FFFD` per
 /// section 3.3.1.3, and enforcing the 180-entry / 8192-byte bounds without truncating mid-member.
 pub fn parse_baggage(header: str) -> Baggage {
-    let bag: Baggage = Baggage.empty()
-    let used_bytes: u64 = 0u64
-    bag.merge_bytes(header, mut used_bytes)
+    let parser: Baggage.Parser = Baggage.Parser.new()
+    parser.feed(header)
+    parser.finish()
+}
+
+/// Stateful parser for one or more raw W3C `baggage` header values.
+/// Tracks cumulative raw wire bytes (including implicit `,` separators between headers,
+/// even when an earlier header is empty, plus OWS and empty, malformed, or
+/// entry-cap-rejected segments) against `BAGGAGE_MAX_BYTES` without truncating mid-member.
+pub struct Baggage.Parser {
+    priv bag: Baggage,
+    priv used_bytes: u64,
+    priv saw_header: bool,
+}
+
+/// Creates an empty multi-header `Baggage.Parser`.
+pub fn Baggage.Parser.new() -> Baggage.Parser {
+    Baggage.Parser { bag: Baggage.empty(), used_bytes: 0u64, saw_header: false }
+}
+
+/// Consumes `p` and returns the accumulated `Baggage`.
+pub fn Baggage.Parser.finish(move p: Baggage.Parser) -> Baggage {
+    let Baggage.Parser { bag, .. } = move p
     bag
 }
 
-/// Parses raw `baggage` bytes and merges valid whole members into `b`, enforcing
-/// `BAGGAGE_MAX_BYTES` over cumulative raw wire bytes (including separators, OWS, and
-/// empty, malformed, or entry-cap-rejected segments) across one or more header values.
-/// Initialize `used_bytes` to `0` before the first header in a multi-header sequence and
-/// pass the same counter to each subsequent call; it tracks cumulative raw wire bytes
-/// consumed against `BAGGAGE_MAX_BYTES`.
-pub fn Baggage.merge_bytes(mut b: Baggage, raw: [u8], mut used_bytes: u64) {
+/// Feeds one complete raw `baggage` header field value (not an arbitrary mid-token byte chunk)
+/// and merges valid whole members into `p`, counting the implicit `,` separator after any
+/// previously fed header. An empty `header` still records a header boundary and its separator.
+pub fn Baggage.Parser.feed(mut p: Baggage.Parser, header: [u8]) {
+    if p.used_bytes > BAGGAGE_MAX_BYTES { return }
+    let raw: [u8] = header
     let n: u64 = raw.len()
-    if used_bytes > BAGGAGE_MAX_BYTES || n == 0u64 { return }
     let pos: u64 = 0u64
-    let has_sep: bool = used_bytes > 0u64
+    let has_sep: bool = p.saw_header
+    p.saw_header = true
     while pos <= n {
-        if used_bytes > BAGGAGE_MAX_BYTES { return }
-        let remaining: u64 = BAGGAGE_MAX_BYTES.saturating_sub(used_bytes)
+        if p.used_bytes > BAGGAGE_MAX_BYTES { return }
+        let remaining: u64 = BAGGAGE_MAX_BYTES.saturating_sub(p.used_bytes)
         let limit: u64 = pos.saturating_add(remaining).saturating_add(1u64)
         let scan_end: u64 = if limit < n { limit } else { n }
         let comma: u64 = if pos < n { raw.find_byte(pos, scan_end, 44u8) } else { n }
@@ -326,11 +345,11 @@ pub fn Baggage.merge_bytes(mut b: Baggage, raw: [u8], mut used_bytes: u64) {
         let seg_end: u64 = if has_comma { comma } else { n }
         let sep: u64 = if has_sep { 1u64 } else { 0u64 }
         let raw_cost: u64 = sep.saturating_add(seg_end - pos)
-        if used_bytes.saturating_add(raw_cost) > BAGGAGE_MAX_BYTES {
-            used_bytes = used_bytes.saturating_add(raw_cost)
+        if p.used_bytes.saturating_add(raw_cost) > BAGGAGE_MAX_BYTES {
+            p.used_bytes = p.used_bytes.saturating_add(raw_cost)
             return
         }
-        used_bytes += raw_cost
+        p.used_bytes += raw_cost
         let (ms, me): (u64, u64) = trim_ows(raw, pos, seg_end)
         pos = if has_comma { comma + 1u64 } else { n.saturating_add(1u64) }
         has_sep = true
@@ -347,9 +366,9 @@ pub fn Baggage.merge_bytes(mut b: Baggage, raw: [u8], mut used_bytes: u64) {
         } catch {
             std.Malformed { .. } => continue,
         }
-        if b.entries.len() >= BAGGAGE_MAX_ENTRIES {
-            let existing: bool = for i in 0..b.entries.len() {
-                if b.entries[i].key == key {
+        if p.bag.entries.len() >= BAGGAGE_MAX_ENTRIES {
+            let existing: bool = for i in 0..p.bag.entries.len() {
+                if p.bag.entries[i].key == key {
                     break true
                 }
             } else {
@@ -423,7 +442,7 @@ pub fn Baggage.merge_bytes(mut b: Baggage, raw: [u8], mut used_bytes: u64) {
             }
         }
         if !member_ok { continue }
-        if (try { b.insert_with_properties(key, decoded_val, move props)? }) is .Err(_) {
+        if (try { p.bag.insert_with_properties(key, decoded_val, move props)? }) is .Err(_) {
             continue
         }
     }

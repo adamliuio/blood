@@ -124,7 +124,7 @@ test "otlp http exporter sends protobuf json gzip handles partial success and re
     provide { std.sys.Clock.Fixed, http.Client.Stub(move stub_cfg) } {
         // Empty export_traces and export_spans short-circuit with zero HTTP requests.
         let exp: Exporter = Exporter.new(Config {
-            endpoint: "http://collector.local:4318",
+            endpoint: .Base("http://collector.local:4318"),
             protocol: .Protobuf,
             compression: .Gzip,
             headers: [hdr("X-Api-Key", "secret")],
@@ -158,7 +158,7 @@ test "otlp http exporter sends protobuf json gzip handles partial success and re
 
         // Non-retryable 400 fails immediately and records export error on flush_batch
         let exp_bad: Exporter = Exporter.new(Config {
-            traces_endpoint: .Some("http://collector.local:4318/v1/bad"),
+            endpoint: .Exact("http://collector.local:4318/v1/bad"),
             max_retries: 2u32,
         })
         let err400: Option<Error> = export_spans_http_err(mut exp_bad, res, [s1.clone()])?
@@ -179,7 +179,7 @@ test "otlp http exporter sends protobuf json gzip handles partial success and re
 
         // Retryable 503 exhausts retries and reports retryable: true
         let exp_503: Exporter = Exporter.new(Config {
-            traces_endpoint: .Some("http://collector.local:4318/v1/retry"),
+            endpoint: .Exact("http://collector.local:4318/v1/retry"),
             max_retries: 2u32,
             initial_backoff: std.time.millis(1),
             max_backoff: std.time.millis(2),
@@ -263,9 +263,9 @@ test "otlp http exporter delivers real protobuf gzip and json payloads over loop
         let (srv_ok, cli_ok): (bool, bool) = scope {
             let t_cli = fork {
                 defer handle.shutdown()
-                provide { http.ClientFetch(client_fetch_config("http://127.0.0.1:$port")) } {
+                provide { http.ClientFetch((Config { endpoint: .Base("http://127.0.0.1:$port") }).client_fetch_config()) } {
                     let exp_proto: Exporter = Exporter.new(Config {
-                        endpoint: "http://127.0.0.1:$port",
+                        endpoint: .Base("http://127.0.0.1:$port"),
                         protocol: .Protobuf,
                         compression: .Gzip,
                         timeout: std.time.millis(2000),
@@ -273,7 +273,7 @@ test "otlp http exporter delivers real protobuf gzip and json payloads over loop
                     })
                     let r1: Option<otel.ExportTraceResponse> = try { exp_proto.export_spans(res, [s1.clone()])? }
                     let exp_json: Exporter = Exporter.new(Config {
-                        traces_endpoint: .Some("http://127.0.0.1:$port/v1/traces/json"),
+                        endpoint: .Exact("http://127.0.0.1:$port/v1/traces/json"),
                         protocol: .Json,
                         compression: .Identity,
                         timeout: std.time.millis(2000),
@@ -340,7 +340,7 @@ test "otlp http retries transient POST transport errors and refuses permanent TL
     provide { std.sys.Clock.Fixed, http.Client.Stub(move stub_cfg) } {
         http.ClientStubCtrl.clear_requests()
         let exp_tr: Exporter = Exporter.new(Config {
-            traces_endpoint: .Some("http://collector.local:4318/v1/transport-err"),
+            endpoint: .Exact("http://collector.local:4318/v1/transport-err"),
             max_retries: 2u32,
             initial_backoff: std.time.millis(1),
             max_backoff: std.time.millis(2),
@@ -351,7 +351,7 @@ test "otlp http retries transient POST transport errors and refuses permanent TL
 
         http.ClientStubCtrl.clear_requests()
         let exp_to: Exporter = Exporter.new(Config {
-            traces_endpoint: .Some("http://collector.local:4318/v1/timeout-err"),
+            endpoint: .Exact("http://collector.local:4318/v1/timeout-err"),
             max_retries: 1u32,
             initial_backoff: std.time.millis(1),
             max_backoff: std.time.millis(2),
@@ -362,7 +362,7 @@ test "otlp http retries transient POST transport errors and refuses permanent TL
 
         http.ClientStubCtrl.clear_requests()
         let exp_tls: Exporter = Exporter.new(Config {
-            traces_endpoint: .Some("http://collector.local:4318/v1/tls-err"),
+            endpoint: .Exact("http://collector.local:4318/v1/tls-err"),
             max_retries: 3u32,
         })
         let r_tls: Option<Error> = export_spans_http_err(mut exp_tls, res, [s1])?
@@ -448,7 +448,7 @@ test "flush_shared_all is bounded to pending spans at entry across empty queue n
 
     provide { std.sys.Clock.Fixed, CountingOtlpClient(st_cli, s_cli) } {
         let exp: Exporter = Exporter.new(Config {
-            endpoint: "http://collector.local:4318",
+            endpoint: .Base("http://collector.local:4318"),
             protocol: .Protobuf,
             max_retries: 0u32,
         })
@@ -517,7 +517,7 @@ test "shared batch processor flushes via exporter and accounts json partial succ
         ))
     provide { std.sys.Clock.Fixed, http.Client.Stub(move stub_cfg) } {
         let exp: Exporter = Exporter.new(Config {
-            endpoint: "http://collector.local:4318",
+            endpoint: .Base("http://collector.local:4318"),
             protocol: .Json,
         })
         let final_stats: otel.BatchStats = exp.flush_shared_all(shared)?
@@ -561,7 +561,7 @@ test "otlp http partial success is terminal and never retried for protobuf or js
 
     provide { std.sys.Clock.Fixed, CountingOtlpClient(st_cli, s_cli) } {
         let exp_pb: Exporter = Exporter.new(Config {
-            endpoint: "http://collector.local:4318",
+            endpoint: .Base("http://collector.local:4318"),
             protocol: .Protobuf,
             max_retries: 3u32,
             initial_backoff: std.time.millis(1),
@@ -578,7 +578,7 @@ test "otlp http partial success is terminal and never retried for protobuf or js
             s.body = std.bytes.of_str("{\"partialSuccess\":{\"rejectedSpans\":\"1\",\"errorMessage\":\"json partial\"}}")
         }
         let exp_json: Exporter = Exporter.new(Config {
-            endpoint: "http://collector.local:4318",
+            endpoint: .Base("http://collector.local:4318"),
             protocol: .Json,
             max_retries: 3u32,
             initial_backoff: std.time.millis(1),
@@ -649,7 +649,7 @@ test "otlp http validates backoff bounds honors Retry-After and saturates sleep 
         // max_backoff < initial_backoff is rejected before sending any request.
         http.ClientStubCtrl.clear_requests()
         let exp_inv: Exporter = Exporter.new(Config {
-            traces_endpoint: .Some("http://collector.local:4318/v1/retry-503"),
+            endpoint: .Exact("http://collector.local:4318/v1/retry-503"),
             initial_backoff: std.time.millis(500),
             max_backoff: std.time.millis(50),
             max_retries: 1u32,
@@ -661,7 +661,7 @@ test "otlp http validates backoff bounds honors Retry-After and saturates sleep 
         // Equal initial and max backoff sleeps exactly that delay on retry.
         http.ClientStubCtrl.clear_requests()
         let exp_eq: Exporter = Exporter.new(Config {
-            traces_endpoint: .Some("http://collector.local:4318/v1/retry-503"),
+            endpoint: .Exact("http://collector.local:4318/v1/retry-503"),
             initial_backoff: std.time.millis(50),
             max_backoff: std.time.millis(50),
             max_retries: 1u32,
@@ -676,7 +676,7 @@ test "otlp http validates backoff bounds honors Retry-After and saturates sleep 
         std.sync.Shared.with_mutex<Vec<i64>, ()>(sleeps) { mut entries => entries.clear() }
         http.ClientStubCtrl.clear_requests()
         let exp_zero: Exporter = Exporter.new(Config {
-            traces_endpoint: .Some("http://collector.local:4318/v1/retry-503"),
+            endpoint: .Exact("http://collector.local:4318/v1/retry-503"),
             initial_backoff: std.time.millis(0),
             max_backoff: std.time.millis(0),
             max_retries: 1u32,
@@ -691,7 +691,7 @@ test "otlp http validates backoff bounds honors Retry-After and saturates sleep 
         std.sync.Shared.with_mutex<Vec<i64>, ()>(sleeps) { mut entries => entries.clear() }
         http.ClientStubCtrl.clear_requests()
         let exp_ra: Exporter = Exporter.new(Config {
-            traces_endpoint: .Some("http://collector.local:4318/v1/retry-after"),
+            endpoint: .Exact("http://collector.local:4318/v1/retry-after"),
             initial_backoff: std.time.millis(50),
             max_backoff: std.time.millis(2000),
             max_retries: 1u32,
@@ -705,7 +705,7 @@ test "otlp http validates backoff bounds honors Retry-After and saturates sleep 
         std.sync.Shared.with_mutex<Vec<i64>, ()>(sleeps) { mut entries => entries.clear() }
         http.ClientStubCtrl.clear_requests()
         let exp_sat: Exporter = Exporter.new(Config {
-            traces_endpoint: .Some("http://collector.local:4318/v1/retry-503"),
+            endpoint: .Exact("http://collector.local:4318/v1/retry-503"),
             initial_backoff: std.time.millis(9_223_372_036_854),
             max_backoff: std.time.Duration { ns: std.i64.MAX },
             max_retries: 2u32,
@@ -722,7 +722,7 @@ test "otlp http validates backoff bounds honors Retry-After and saturates sleep 
         std.sync.Shared.with_mutex<Vec<i64>, ()>(sleeps) { mut entries => entries.clear() }
         http.ClientStubCtrl.clear_requests()
         let exp_err: Exporter = Exporter.new(Config {
-            traces_endpoint: .Some("http://collector.local:4318/v1/retry-err"),
+            endpoint: .Exact("http://collector.local:4318/v1/retry-err"),
             initial_backoff: std.time.Duration { ns: std.i64.MAX },
             max_backoff: std.time.Duration { ns: std.i64.MAX },
             max_retries: 1u32,

@@ -3,10 +3,11 @@
 namespace otel.http
 
 priv const BACKOFF_SLICE_NS: u64 = 50_000_000u64
+priv const MAX_SLICED_BACKOFF_NS: u64 = 30_000_000_000u64
 
 /// Backoff sleep strategy for `send_payload`: `Single` issues one `Clock.sleep` per retry (so
-/// huge `Duration` values never loop in 50 ms slices); `Sliced` wakes every 50 ms to observe a
-/// `Queue` shutdown deadline.
+/// huge `Duration` values never loop in 50 ms slices); `Sliced` caps each sleep at 30 s and wakes
+/// every 50 ms to observe a `Queue` shutdown deadline.
 @derive(std.Eq, std.Show, Copy)
 priv enum SleepMode {
     Single,
@@ -69,10 +70,10 @@ priv fn request_timeout(timeout: std.time.Duration, deadline_ns: Option<u64>) ->
     http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
 }
 
-/// Builds the request for one OTLP/HTTP export attempt: appends configured custom headers
-/// (preserving duplicate names and skipping caller-supplied `Content-Type` / `Content-Encoding`
-/// case-insensitively), then sets `Content-Type` and `Content-Encoding` (`gzip` under
-/// compression, removed otherwise).
+/// Builds the request for one OTLP/HTTP export attempt from already-validated `headers`:
+/// appends custom headers (preserving duplicate names and skipping caller-supplied `Content-Type`
+/// / `Content-Encoding` case-insensitively), then sets `Content-Type` and `Content-Encoding`
+/// (`gzip` under compression, removed otherwise).
 priv fn build_encoded_request(
     url: str,
     protocol: Protocol,
@@ -115,8 +116,9 @@ priv fn parse_retry_after_ns(raw: str) -> Option<u64> {
     .Some(secs.saturating_mul(1_000_000_000u64))
 }
 
-/// Validates `config`, optionally gzip-compresses `payload` once using the caller's reusable
-/// scratch buffers, and sends it with bounded response reads and `pkg/schedule` retries.
+/// Optionally gzip-compresses `payload` once using the caller's reusable scratch buffers and
+/// sends it with bounded response reads and `pkg/schedule` retries. Callers must validate
+/// `config` via `Config.validate` before calling.
 /// Returns the raw 2xx response body bytes (never exceeding `config.max_response_bytes`).
 priv fn send_payload(
     config: Config,
@@ -128,7 +130,6 @@ priv fn send_payload(
     sleep_mode: SleepMode,
     poll_close: (u64) -> Option<u64>,
 ) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
-    config.validate()?
     if config.compression is .Gzip {
         gzip_buf.clear()
         let _ = std.compress.gzip.compress_with_scratch_into(payload, mut deflate_scratch, mut gzip_buf)
@@ -197,8 +198,9 @@ priv fn send_payload(
                             }
                         }
                         let rem: u64 = read_cap - buf.len()
+                        let want: u64 = std.num.min<u64>(rem, http.CLIENT_READ_CHUNK_BYTES)
                         let chunk_res: Result<http.ClientBodyChunk, http.ClientError> =
-                            try http.Client.read_body(mut handle, rem)
+                            try http.Client.read_body(mut handle, want)
                         match move chunk_res {
                             .Ok(chunk) => {
                                 let http.ClientBodyChunk { data, done } = move chunk
@@ -269,14 +271,15 @@ priv fn send_payload(
                         }
                     },
                     .Sliced => {
+                        let capped_wait: u64 = std.num.min<u64>(wait_ns, MAX_SLICED_BACKOFF_NS)
                         let sleep_dl: Option<u64> = match eff_dl {
                             .Some(dl) => .Some(dl),
                             .None => poll_close(now_ns),
                         }
-                        if sleep_dl is .Some(dl) && now_ns.saturating_add(wait_ns) >= dl {
+                        if sleep_dl is .Some(dl) && now_ns.saturating_add(capped_wait) >= dl {
                             fail Error.Transport { status: err_status, retryable: true, message: msg }
                         }
-                        let remaining: u64 = wait_ns
+                        let remaining: u64 = capped_wait
                         while remaining > 0u64 {
                             let slice: u64 = if remaining > BACKOFF_SLICE_NS { BACKOFF_SLICE_NS } else { remaining }
                             std.sys.Clock.sleep(std.time.nanos(slice))
@@ -308,16 +311,19 @@ priv fn rejected_span_count(resp: otel.ExportTraceResponse) -> u64 {
 /// batch-drain buffers.
 pub struct Exporter {
     priv config: Config,
+    priv validated: bool,
     priv encode_buf: std.bytes.Bytes,
     priv gzip_buf: Vec<u8>,
     priv deflate_scratch: std.compress.deflate.CompressScratch,
     priv batch_buf: Vec<otel.SpanData>,
 }
 
-/// Creates a new `Exporter` from `config`.
+/// Creates a new `Exporter` from `config`. `config.validate()` runs once on the first
+/// non-empty export.
 pub fn Exporter.new(move config: Config = Config {}) -> Exporter {
     Exporter {
         config: move config,
+        validated: false,
         encode_buf: std.bytes.Bytes.with_capacity(4096u64),
         gzip_buf: [],
         deflate_scratch: std.compress.deflate.CompressScratch.new(),
@@ -328,7 +334,11 @@ pub fn Exporter.new(move config: Config = Config {}) -> Exporter {
 priv fn send_trace_buf(
     mut exp: Exporter,
 ) -> otel.ExportTraceResponse needs { http.Client, std.sys.Clock } fails { otel.Error, Error } {
-    let url: str = resolve_traces_url(exp.config)
+    if !exp.validated {
+        exp.config.validate()?
+        exp.validated = true
+    }
+    let url: str = exp.config.url(.Traces)
     let body: Vec<u8> = send_payload(
         exp.config,
         url,

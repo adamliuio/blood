@@ -186,8 +186,8 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `lua` (early) | sandboxed Lua 5.1 interpreter | pure |
 | `metrics` (early) | Prometheus counters, gauges and histograms | pure |
 | `objc` (workspace-only) | Objective-C interop | `ffi` |
-| `otel` (early) | OpenTelemetry tracing, codecs and OTLP/HTTP export (including `std.Log`) | `Clock`, `Env`, `Random` |
-| `otel.http` (early) | OpenTelemetry tracing, codecs and OTLP/HTTP export (including `std.Log`) | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
+| `otel` (early) | OpenTelemetry tracing and codecs | `Clock`, `Env`, `Random` |
+| `otel.http` (early) | OTLP/HTTP export and `std.Log` sink | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
 | `verify` | property tests, model checking and simulation | pure |
 | `walk` | walks directories, following `.gitignore` | `Env`, `Fs`, `ffi` |
 | `watch` | watches a directory tree for changes, also from C | `Clock`, `Env`, `Fs`, `ffi` |

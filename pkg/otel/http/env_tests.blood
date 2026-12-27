@@ -6,6 +6,11 @@ priv fn hdr(name: str, value: str) -> otel.Header {
     otel.Header { name: name.clone(), value: std.Redacted.new<str>(value.clone()) }
 }
 
+priv fn fetch_cfg(endpoint: str) -> http.ClientFetchConfig {
+    let cfg: Config = Config { endpoint: .Base(endpoint.clone()) }
+    cfg.client_fetch_config()
+}
+
 priv fn config_error(config: Config) -> Option<Error> {
     try {
         config.validate()?
@@ -63,11 +68,9 @@ test "otlp http from_env falls back from whitespace-only traces vars to generic 
         ])?)
     } {
         let cfg: Config = Config.from_env()?
-        assert cfg.endpoint == "http://example:4318"
-        assert cfg.traces_endpoint is .None
-        assert cfg.logs_endpoint is .None
-        assert resolve_traces_url(cfg) == "http://example:4318/v1/traces"
-        assert resolve_logs_url(cfg) == "http://example:4318/v1/logs"
+        assert cfg.endpoint == .Base("http://example:4318")
+        assert cfg.url(.Traces) == "http://example:4318/v1/traces"
+        assert cfg.url(.Logs) == "http://example:4318/v1/logs"
         assert cfg.protocol == .Json
         assert cfg.compression == .Gzip
         assert cfg.timeout == std.time.millis(2500)
@@ -85,12 +88,12 @@ test "otlp http from_env trims endpoint vars and keeps signal overrides exact" {
             ("OTEL_EXPORTER_OTLP_ENDPOINT", "  http://example:4318///  "),
         ])?)
     } {
-        let cfg: Config = Config.from_env()?
-        assert cfg.endpoint == "http://example:4318"
-        assert cfg.traces_endpoint == .Some("http://example:4318/custom/")
-        assert cfg.logs_endpoint == .Some("http://logs.example:4318/ingest")
-        assert resolve_traces_url(cfg) == "http://example:4318/custom/"
-        assert resolve_logs_url(cfg) == "http://logs.example:4318/ingest"
+        let tcfg: Config = Config.from_env()?
+        assert tcfg.endpoint == .Exact("http://example:4318/custom/")
+        assert tcfg.url(.Traces) == "http://example:4318/custom/"
+        let lcfg: Config = Config.from_env(.Logs)?
+        assert lcfg.endpoint == .Exact("http://logs.example:4318/ingest")
+        assert lcfg.url(.Logs) == "http://logs.example:4318/ingest"
     }
     provide {
         std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [
@@ -98,10 +101,39 @@ test "otlp http from_env trims endpoint vars and keeps signal overrides exact" {
         ])?)
     } {
         let cfg: Config = Config.from_env()?
-        assert cfg.endpoint == "http://example:4318"
-        assert cfg.traces_endpoint is .None
-        assert cfg.logs_endpoint is .None
-        assert resolve_traces_url(cfg) == "http://example:4318/v1/traces"
+        assert cfg.endpoint == .Base("http://example:4318")
+        assert cfg.url() == "http://example:4318/v1/traces"
+    }
+    // Shadowed generic endpoint and unrelated other-signal endpoint are not read or validated.
+    provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://base.example?v=1"),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://traces.example/v1/traces"),
+            ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://logs.example/v1/logs?v=1"),
+            ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "malformed-no-eq"),
+        ])?)
+    } {
+        let tcfg: Config = Config.from_env(.Traces)?
+        assert tcfg.endpoint == .Exact("https://traces.example/v1/traces")
+        assert tcfg.headers.len() == 0u64
+    }
+    provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://base.example?v=1"),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://traces.example/v1/traces?v=1"),
+            ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "Authorization=Bearer trace-only"),
+            ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://logs.example/v1/logs"),
+            ("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "gzip"),
+            ("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "3200"),
+            ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/protobuf"),
+        ])?)
+    } {
+        let lcfg: Config = Config.from_env(.Logs)?
+        assert lcfg.endpoint == .Exact("https://logs.example/v1/logs")
+        assert lcfg.compression == .Gzip
+        assert lcfg.timeout == std.time.millis(3200)
+        assert lcfg.protocol == .Protobuf
+        assert lcfg.headers.len() == 0u64
     }
 }
 
@@ -121,8 +153,7 @@ test "otlp http from_env prefers trimmed traces vars over generic vars" {
         ])?)
     } {
         let cfg: Config = Config.from_env()?
-        assert cfg.endpoint == "http://generic.example:4318"
-        assert cfg.traces_endpoint == .Some("http://traces.example:4318/custom")
+        assert cfg.endpoint == .Exact("http://traces.example:4318/custom")
         assert cfg.protocol == .Json
         assert cfg.compression == .Gzip
         assert cfg.timeout == std.time.millis(750)
@@ -149,9 +180,7 @@ test "otlp http from_env keeps defaults when primary and fallback vars are white
         ])?)
     } {
         let cfg: Config = Config.from_env()?
-        assert cfg.endpoint == "http://127.0.0.1:4318"
-        assert cfg.traces_endpoint is .None
-        assert cfg.logs_endpoint is .None
+        assert cfg.endpoint == .Base("http://127.0.0.1:4318")
         assert cfg.protocol == .Protobuf
         assert cfg.compression == .Identity
         assert cfg.timeout == std.time.millis(10_000)
@@ -171,7 +200,7 @@ test "otlp config parses standard OTEL env vars case-insensitively and rejects i
         std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_HEADERS", "x-tenant=acme, authorization=Bearer%20tok")
         std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_TIMEOUT", " 1500 ")
         let cfg: Config = Config.from_env()?
-        assert cfg.endpoint == "http://127.0.0.1:4318"
+        assert cfg.endpoint == .Base("http://127.0.0.1:4318")
         assert cfg.protocol == .Json
         assert cfg.compression == .Gzip
         assert cfg.timeout == std.time.millis(1500)
@@ -244,9 +273,9 @@ test "Config validation, URL helpers, and fetch policy enforce strict boundaries
     assert logs_url("http://127.0.0.1:27686/v1/logs") == "http://127.0.0.1:27686/v1/logs"
     assert logs_url("http://[::1]:4318") == "http://[::1]:4318/v1/logs"
 
-    let local = client_fetch_config("http://127.0.0.1:4318")
+    let local = fetch_cfg("http://127.0.0.1:4318")
     assert local.allow_http && local.allow_private_ips
-    let default_port = client_fetch_config("http://127.0.0.1")
+    let default_port = fetch_cfg("http://127.0.0.1")
     assert default_port.allow_http && default_port.allow_private_ips
     for denied in [
         "http://[::1]:4318/v1/logs",
@@ -262,45 +291,49 @@ test "Config validation, URL helpers, and fetch policy enforce strict boundaries
         "http://127.0.0.1:4318/a%ZZ",
         "not a url",
     ] {
-        let fc = client_fetch_config(denied)
+        let fc = fetch_cfg(denied)
         assert !fc.allow_http && !fc.allow_private_ips
     }
 
     assert config_error(Config {}) is .None
-    assert config_error(Config { endpoint: "not a url" }) == .Some(.InvalidEndpoint { endpoint: "not a url" })
-    assert config_error(Config { endpoint: "ftp://example.com" }) == .Some(.InvalidEndpoint { endpoint: "ftp://example.com" })
-    assert config_error(Config { endpoint: "http://example.com/?q=1" }) == .Some(.InvalidEndpoint { endpoint: "http://example.com/" })
-    assert config_error(Config { endpoint: "http://example.com/#frag" }) == .Some(.InvalidEndpoint { endpoint: "http://example.com/" })
-    let query_secret = config_error(Config { endpoint: "http://example.com/?api_key=secret-token" })
+    assert config_error(Config { endpoint: .Base("not a url") }) == .Some(.InvalidEndpoint { endpoint: "not a url" })
+    assert config_error(Config { endpoint: .Base("ftp://example.com") }) == .Some(.InvalidEndpoint { endpoint: "ftp://example.com" })
+    assert config_error(Config { endpoint: .Base("http://example.com/?q=1") }) == .Some(.InvalidEndpoint { endpoint: "http://example.com/" })
+    assert config_error(Config { endpoint: .Base("http://example.com/#frag") }) == .Some(.InvalidEndpoint { endpoint: "http://example.com/" })
+    let query_secret = config_error(Config { endpoint: .Base("http://example.com/?api_key=secret-token") })
     assert query_secret == .Some(.InvalidEndpoint { endpoint: "http://example.com/" })
     assert !std.text.show(query_secret).contains("secret-token")
-    assert config_error(Config { endpoint: "http:user:secret@host" }) == .Some(.UserinfoNotAllowed)
-    let user_secret = config_error(Config { endpoint: "https://user:secret-token@example.com" })
+    assert config_error(Config { endpoint: .Base("http:user:secret@host") }) == .Some(.UserinfoNotAllowed)
+    let user_secret = config_error(Config { endpoint: .Base("https://user:secret-token@example.com") })
     assert user_secret == .Some(.UserinfoNotAllowed)
     assert !std.text.show(user_secret).contains("secret-token")
-    assert config_error(Config { endpoint: "http://user:pw@example.com" }) == .Some(.UserinfoNotAllowed)
-    assert config_error(Config { endpoint: "http://@example.com" }) == .Some(.UserinfoNotAllowed)
-    assert config_error(Config { endpoint: "ftp://secret:pass@127.0.0.1:4318" }) == .Some(.UserinfoNotAllowed)
-    assert config_error(Config { endpoint: "http://127.0.0.1:4318/a[0]" }) is .Some(.InvalidEndpoint)
-    assert config_error(Config { endpoint: "http://127.0.0.1:4318/a%ZZ" }) is .Some(.InvalidEndpoint)
-    assert config_error(Config { endpoint: "http://user:pw@127.0.0.1:4318/a[0]" }) == .Some(.UserinfoNotAllowed)
-    assert config_error(Config { endpoint: "http://[::1]:4318" }) is .None
-    assert config_error(Config { endpoint: "https://[::1]:4318" }) is .None
+    assert config_error(Config { endpoint: .Base("http://user:pw@example.com") }) == .Some(.UserinfoNotAllowed)
+    assert config_error(Config { endpoint: .Base("http://@example.com") }) == .Some(.UserinfoNotAllowed)
+    assert config_error(Config { endpoint: .Base("ftp://secret:pass@127.0.0.1:4318") }) == .Some(.UserinfoNotAllowed)
+    assert config_error(Config { endpoint: .Base("http://127.0.0.1:4318/a[0]") }) is .Some(.InvalidEndpoint)
+    assert config_error(Config { endpoint: .Base("http://127.0.0.1:4318/a%ZZ") }) is .Some(.InvalidEndpoint)
+    assert config_error(Config { endpoint: .Base("http://user:pw@127.0.0.1:4318/a[0]") }) == .Some(.UserinfoNotAllowed)
+    assert config_error(Config { endpoint: .Base("http://[::1]:4318") }) is .None
+    assert config_error(Config { endpoint: .Base("https://[::1]:4318") }) is .None
 
-    // Signal endpoint overrides are also validated and sanitized
-    assert config_error(Config { traces_endpoint: .Some("http://example.com/t?k=secret") })
+    // Exact endpoints are also validated, sanitized, and checked by client_fetch_config.
+    assert config_error(Config { endpoint: .Exact("http://example.com/t?k=secret") })
         == .Some(.InvalidEndpoint { endpoint: "http://example.com/t" })
-    assert config_error(Config { logs_endpoint: .Some("http://user:pw@example.com/l") })
+    assert config_error(Config { endpoint: .Exact("http://user:pw@example.com/l") })
         == .Some(.UserinfoNotAllowed)
+    let exact_local = (Config { endpoint: .Exact("http://127.0.0.1:4318/custom") }).client_fetch_config()
+    assert exact_local.allow_http && exact_local.allow_private_ips
+    let exact_priv = (Config { endpoint: .Exact("http://10.0.0.5:4318/v1/traces") }).client_fetch_config()
+    assert !exact_priv.allow_http && !exact_priv.allow_private_ips
 
     let cafe_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     cafe_bytes.push_str("http://127.0.0.1:4318/caf")
     cafe_bytes.push_byte(0xc3u8)
     cafe_bytes.push_byte(0xa9u8)
     let cafe_url: str = cafe_bytes.to_str()?
-    let cafe = client_fetch_config(cafe_url)
+    let cafe = fetch_cfg(cafe_url)
     assert !cafe.allow_http && !cafe.allow_private_ips
-    assert config_error(Config { endpoint: cafe_url }) is .Some(.InvalidEndpoint)
+    assert config_error(Config { endpoint: .Base(cafe_url) }) is .Some(.InvalidEndpoint)
 
     // Durations
     assert config_error(Config { timeout: std.time.millis(0) }) == .Some(.InvalidDuration { field: "timeout" })
@@ -335,23 +368,23 @@ test "malformed authority URLs reject userinfo and port zero is invalid" {
         "  http://user:secret@host",
     ]
     for i in 0u64..malformed_userinfo.len() {
-        let err = config_error(Config { endpoint: malformed_userinfo[i].clone() })
+        let err = config_error(Config { endpoint: .Base(malformed_userinfo[i].clone()) })
         assert err == .Some(.UserinfoNotAllowed)
         assert !std.text.show(err).contains("secret")
     }
-    let port_zero = config_error(Config { endpoint: "http://127.0.0.1:0" })
+    let port_zero = config_error(Config { endpoint: .Base("http://127.0.0.1:0") })
     assert port_zero == .Some(.InvalidEndpoint { endpoint: "http://127.0.0.1:0" })
 }
 
 test "parse_validated_endpoint enforces parse_view case-folding and strict loopback/whitespace rules" {
     for ep in ["HTTP://127.0.0.1:4318", "HtTp://127.0.0.1:4318", "HTTP://127.0.0.1"] {
-        let fc = client_fetch_config(ep)
+        let fc = fetch_cfg(ep)
         assert fc.allow_http && fc.allow_private_ips
-        assert config_error(Config { endpoint: ep.clone() }) is .None
+        assert config_error(Config { endpoint: .Base(ep.clone()) }) is .None
     }
-    let fc_s = client_fetch_config("HTTPS://127.0.0.1:4318")
+    let fc_s = fetch_cfg("HTTPS://127.0.0.1:4318")
     assert !fc_s.allow_http && !fc_s.allow_private_ips
-    assert config_error(Config { endpoint: "HTTPS://collector.example.com:4318" }) is .None
+    assert config_error(Config { endpoint: .Base("HTTPS://collector.example.com:4318") }) is .None
 
     for alias in [
         "http://127.1:4318",
@@ -359,7 +392,7 @@ test "parse_validated_endpoint enforces parse_view case-folding and strict loopb
         "http://2130706433:4318",
         "http://0177.0.0.1:4318",
     ] {
-        let fc = client_fetch_config(alias)
+        let fc = fetch_cfg(alias)
         assert !fc.allow_http && !fc.allow_private_ips
     }
 
@@ -372,14 +405,14 @@ test "parse_validated_endpoint enforces parse_view case-folding and strict loopb
         "http://127.0.0.1:4318\\v1",
         "FTP://127.0.0.1:4318",
     ] {
-        let fc = client_fetch_config(bad)
+        let fc = fetch_cfg(bad)
         assert !fc.allow_http && !fc.allow_private_ips
-        assert config_error(Config { endpoint: bad.clone() }) is .Some(.InvalidEndpoint)
+        assert config_error(Config { endpoint: .Base(bad.clone()) }) is .Some(.InvalidEndpoint)
     }
 
-    let fc_dup = client_fetch_config("http://a@b@127.0.0.1:4318")
+    let fc_dup = fetch_cfg("http://a@b@127.0.0.1:4318")
     assert !fc_dup.allow_http && !fc_dup.allow_private_ips
-    assert config_error(Config { endpoint: "http://a@b@127.0.0.1:4318" }) == .Some(.UserinfoNotAllowed)
+    assert config_error(Config { endpoint: .Base("http://a@b@127.0.0.1:4318") }) == .Some(.UserinfoNotAllowed)
 }
 
 priv layer RecordConnectNet(dials: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Net {
@@ -443,7 +476,7 @@ test "client_fetch_config allows ClientFetch loopback IPv4 and refuses IPv6 or p
 
     provide {
         std.sys.Clock.Test, std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty,
-        http.LiteralLookup, RecordConnectNet(dials), http.ClientFetch(client_fetch_config("http://127.0.0.1:4318")),
+        http.LiteralLookup, RecordConnectNet(dials), http.ClientFetch(fetch_cfg("http://127.0.0.1:4318")),
     } {
         assert otlp_test_get_err("http://127.0.0.1:4318/v1/traces") is .Some(.Request { kind: .Connect, .. })
     }
@@ -452,7 +485,7 @@ test "client_fetch_config allows ClientFetch loopback IPv4 and refuses IPv6 or p
 
     provide {
         std.sys.Clock.Test, std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty,
-        http.LiteralLookup, RecordConnectNet(dials), http.ClientFetch(client_fetch_config("http://[::1]:4318")),
+        http.LiteralLookup, RecordConnectNet(dials), http.ClientFetch(fetch_cfg("http://[::1]:4318")),
     } {
         assert otlp_test_insecure("http://[::1]:4318/v1/traces")
         assert otlp_test_insecure("http://127.0.0.1:4318/v1/traces")
@@ -462,7 +495,7 @@ test "client_fetch_config allows ClientFetch loopback IPv4 and refuses IPv6 or p
 
     provide {
         std.sys.Clock.Test, std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty,
-        http.LiteralLookup, RecordConnectNet(dials), http.ClientFetch(client_fetch_config("http://127.0.0.1:0")),
+        http.LiteralLookup, RecordConnectNet(dials), http.ClientFetch(fetch_cfg("http://127.0.0.1:0")),
     } {
         assert otlp_test_invalid_url("http://127.0.0.1:0/v1/traces")
         assert otlp_test_insecure("http://127.0.0.1:4318/v1/traces")
@@ -472,7 +505,7 @@ test "client_fetch_config allows ClientFetch loopback IPv4 and refuses IPv6 or p
 
     provide {
         std.sys.Clock.Test, std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty,
-        http.LiteralLookup, RecordConnectNet(dials), http.ClientFetch(client_fetch_config("http://127.0.0.1:4318/a[0]")),
+        http.LiteralLookup, RecordConnectNet(dials), http.ClientFetch(fetch_cfg("http://127.0.0.1:4318/a[0]")),
     } {
         assert otlp_test_invalid_url("http://127.0.0.1:4318/a[0]/v1/traces")
         assert otlp_test_insecure("http://127.0.0.1:4318/v1/traces")
@@ -520,10 +553,13 @@ test "otlp build_encoded_request preserves duplicate custom headers and ignores 
         hdr("content-type", "application/octet-stream"),
         hdr("Content-Encoding", "br"),
         hdr("content-encoding", "deflate"),
-        hdr("cOnTeNt-TyPe", "bad\rval"),
-        hdr("CoNtEnT-eNcOdInG", "bad\rval"),
         hdr("Authorization", "Bearer tok"),
     ]
+    assert config_error(Config { headers: clone_headers(hdrs) }) is .None
+    assert config_error(Config { headers: [hdr("cOnTeNt-TyPe", "bad\rval")] })
+        == .Some(.InvalidHeader { name: "cOnTeNt-TyPe" })
+    assert config_error(Config { headers: [hdr("CoNtEnT-eNcOdInG", "bad\rval")] })
+        == .Some(.InvalidHeader { name: "CoNtEnT-eNcOdInG" })
     let req: http.ClientRequest = build_encoded_request(
         "http://collector.local:4318/v1/traces",
         .Json,
@@ -592,7 +628,7 @@ test "Config Show redacts header values" {
     assert empty_shown.contains("headers: []")
 
     let cfg: Config = Config {
-        endpoint: "http://collector.local:4318",
+        endpoint: .Base("http://collector.local:4318"),
         protocol: .Json,
         compression: .Gzip,
         headers: [

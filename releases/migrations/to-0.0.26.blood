@@ -24,14 +24,14 @@ Migration {
         .Note { symbol: "otel.parse_otlp_headers_env", message: "replaced by strict otel.parse_headers_env(raw) -> Vec<otel.Header> fails { otel.Error } (redacted values; rejects missing '=' or empty key)", origin: .Blood }
 
         // `otel` HTTP transport and header adapters moved to `otel.http`.
-        .Note { symbol: "otel.DEFAULT_OTLP_HTTP_ENDPOINT", message: "removed; use otel.http.Config {} (base endpoint defaults to \"http://127.0.0.1:4318\")", origin: .Blood }
+        .Note { symbol: "otel.DEFAULT_OTLP_HTTP_ENDPOINT", message: "removed; use otel.http.Config {} (endpoint defaults to .Base(\"http://127.0.0.1:4318\"))", origin: .Blood }
         .Rename { from: "otel.OtlpProtocol", to: "otel.http.Protocol", origin: .Blood }
         .Rename { from: "otel.OtlpProtocol.content_type", to: "otel.http.Protocol.content_type", origin: .Blood }
         .Rename { from: "otel.OtlpHttpConfig", to: "otel.http.Config", origin: .Blood }
-        .Note { symbol: "otel.OtlpHttpConfig", message: "endpoint is now a base URL (default \"http://127.0.0.1:4318\"; use traces_endpoint/logs_endpoint for exact overrides), headers is Vec<otel.Header>, timeout/initial_backoff/max_backoff are std.time.Duration, Eq is removed, and validate rejects userinfo/query/fragment", origin: .Blood }
+        .Note { symbol: "otel.OtlpHttpConfig", message: "endpoint is now Config.Endpoint (.Base or .Exact, default .Base(\"http://127.0.0.1:4318\")), headers is Vec<otel.Header>, timeout/initial_backoff/max_backoff are std.time.Duration, Eq is removed, and validate rejects userinfo/query/fragment, malformed reserved headers, and max_backoff < initial_backoff (instead of clamping)", origin: .Blood }
         .Note { symbol: "otel.OtlpHttpConfig.default", message: "removed; use otel.http.Config {}", origin: .Blood }
         .Rename { from: "otel.OtlpHttpConfig.from_env", to: "otel.http.Config.from_env", origin: .Blood }
-        .Note { symbol: "otel.OtlpHttpConfig.from_env", message: "now fails { otel.Error, otel.http.Error }, validates endpoints and headers eagerly, and rejects zero or > i64.MAX / 1_000_000 ms timeouts", origin: .Blood }
+        .Note { symbol: "otel.OtlpHttpConfig.from_env", message: "now takes signal: Signal = .Traces (reading TRACES_* or LOGS_* with OTLP_* fallback, skipping OTLP_ENDPOINT when the signal endpoint is set), fails { otel.Error, otel.http.Error }, validates eagerly, and rejects zero or > i64.MAX / 1_000_000 ms timeouts", origin: .Blood }
         .Note { symbol: "otel.normalize_traces_endpoint", message: "replaced by otel.http.traces_url (trims OWS, strips trailing '/', appends /v1/traces unless already ending in /v1/traces; no query/fragment preservation or empty-string default)", origin: .Blood }
         .Rename { from: "otel.is_otlp_retryable_status", to: "otel.http.is_retryable_status", origin: .Blood }
         .Rename { from: "otel.OtlpHttpExporter", to: "otel.http.Exporter", origin: .Blood }
@@ -55,13 +55,13 @@ Migration {
         .Rename { from: "log.otlp.ConfigError", to: "otel.http.Error", origin: .Blood }
         .Note { symbol: "log.otlp.ConfigError", message: "merged into otel.http.Error (adds Transport, InvalidDuration, UnsupportedProtocol)", origin: .Blood }
         .Rename { from: "log.otlp.Config", to: "otel.http.LogSink.Config", origin: .Blood }
-        .Note { symbol: "log.otlp.Config", message: "transport fields moved under .http: otel.http.Config (compression defaults to .Identity instead of gzip, max_retries defaults to 3, timeout defaults to 10s); flush_ms/shutdown_ms became std.time.Duration flush_interval/shutdown_timeout", origin: .Blood }
+        .Note { symbol: "log.otlp.Config", message: "transport fields split into .logs and .traces: otel.http.Config (compression defaults to .Identity instead of gzip, max_retries 3, timeout 10s, max_response_bytes 1 MiB instead of 64 KiB, backoff 100ms..2s instead of 50ms..30s with a 30s per-sleep cap; logs is .Protobuf-only, traces accepts .Protobuf or .Json); flush_ms/shutdown_ms became std.time.Duration flush_interval/shutdown_timeout", origin: .Blood }
         .Rename { from: "log.otlp.Config.from_env", to: "otel.http.LogSink.Config.from_env", origin: .Blood }
-        .Note { symbol: "log.otlp.Config.from_env", message: "now fails { otel.Error, otel.http.Error } and validates eagerly", origin: .Blood }
+        .Note { symbol: "log.otlp.Config.from_env", message: "now loads LOGS_* and TRACES_* independently with OTLP_* fallback, fails { otel.Error, otel.http.Error }, and validates eagerly", origin: .Blood }
         .Rename { from: "log.otlp.Config.validate", to: "otel.http.LogSink.Config.validate", origin: .Blood }
         .Rename { from: "log.otlp.traces_url", to: "otel.http.traces_url", origin: .Blood }
         .Rename { from: "log.otlp.logs_url", to: "otel.http.logs_url", origin: .Blood }
-        .Rename { from: "log.otlp.client_fetch_config", to: "otel.http.client_fetch_config", origin: .Blood }
+        .Note { symbol: "log.otlp.client_fetch_config", message: "replaced by otel.http.LogSink.Config.client_fetch_config (checks both logs and traces endpoints, failing closed on mixed loopback and remote) and otel.http.Config.client_fetch_config", origin: .Blood }
         .Note { symbol: "log.otlp.encode_logs", message: "removed; log encoding is internal to otel.http.LogSink", origin: .Blood }
         .Note { symbol: "log.otlp.encode_traces", message: "removed; use otel.encode_export_trace_request or otel.encode_spans_proto", origin: .Blood }
         .Rename { from: "log.otlp.Queue", to: "otel.http.Queue", origin: .Blood }

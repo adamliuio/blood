@@ -536,7 +536,8 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `lua` (early): sandboxed Lua 5.1 interpreter
 - `metrics` (early): Prometheus counters, gauges and histograms
 - `objc`: Objective-C interop
-- `otel`, `otel.http` (early): OpenTelemetry tracing, codecs and OTLP/HTTP export (including `std.Log`)
+- `otel` (early): OpenTelemetry tracing and codecs
+- `otel.http` (early): OTLP/HTTP export and `std.Log` sink
 - `verify`: property tests, model checking and simulation
 - `walk`: walks directories, following `.gitignore`
 - `watch`, `watch.cabi`: watches a directory tree for changes, also from C
