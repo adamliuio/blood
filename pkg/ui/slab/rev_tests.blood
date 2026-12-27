@@ -868,10 +868,10 @@ test "Font.glyph_style packs GlyphAA and quantized gamma, and measure_key carrie
     // measure_key: face in bits 0..7, feature bits in 8..18, glyph_style in 19..25.
     let styled = ui.Font { size_pt: 16.0, face: 3u8, glyph_aa: .SubpixelBgr, glyph_gamma: 1.4, letter_spacing: 2.5 }
     let style_bits = (3u32 | (10u32 << 2u32)) << 19u32
-    assert styled.measure_key() == (3u32 | (160u32 << 8u32) | style_bits)
+    assert styled.measure_key() == (3u32 | (384u32 << 8u32) | style_bits)
     // run_style keeps the existing pitch/feature layout; glyph_style travels in TextRun.glyph_style.
-    assert styled.run_style() == (160u32 << 8u32)
-    assert styled.tabular_digits
+    assert styled.run_style() == (384u32 << 8u32)
+    assert !styled.tabular_digits
 }
 
 test "FieldFont forwards glyph_aa/glyph_gamma and invalidates FieldLine.shape on change" {

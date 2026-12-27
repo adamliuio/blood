@@ -2181,18 +2181,20 @@ typedef struct {
     uint32_t glyphs;
     float first_base;
     float last_base;
+    uint32_t feat;
 } Emit;
 typedef struct { float descent_px; float line_px; } SizedFont;
 typedef struct { uint32_t cluster; float adv; } Shaped;
 typedef struct { float rect[4]; } TextRun;
+static uint32_t ui_run_feature_bits(const TextRun *tr) { (void)tr; return 0u; }
 
 static Shaped g_shaped[256];
 
 static uint32_t shape(
-    UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len,
+    UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, uint32_t feat,
     float *out_w, const Shaped **out_glyphs
 ) {
-    (void)t; (void)f; (void)fb; (void)s;
+    (void)t; (void)f; (void)fb; (void)s; (void)feat;
     if (len > 256u) return 0u;
     for (uint32_t i = 0u; i < len; i++) {
         g_shaped[i] = (Shaped){ .cluster = i, .adv = 10.0f };
@@ -8821,12 +8823,12 @@ int main(void) {
         int n1 = snprintf(buf1, sizeof(buf1), "item %d", i);
         int n2 = snprintf(buf2, sizeof(buf2), "item %d", i);
         if (n1 <= 0 || n1 != n2) return 1;
-        uint64_t h1 = ui_measure_width_hash(1uLL, (const uint8_t *)buf1, (size_t)n1, 56u, sc1, 224u, 16u);
-        uint64_t h2 = ui_measure_width_hash(1uLL, (const uint8_t *)buf2, (size_t)n2, 56u, sc1, 224u, 16u);
+        uint64_t h1 = ui_measure_width_hash(1uLL, (const uint8_t *)buf1, (size_t)n1, 56u, sc1, 224u, 16u, 0u);
+        uint64_t h2 = ui_measure_width_hash(1uLL, (const uint8_t *)buf2, (size_t)n2, 56u, sc1, 224u, 16u, 0u);
         if (h1 != h2 || ui_measure_width_slot(h1) != ui_measure_width_slot(h2)) return 2;
 
-        uint64_t h_o2 = ui_measure_width_hash(2uLL, (const uint8_t *)buf1, (size_t)n1, 56u, sc1, 224u, 16u);
-        uint64_t h_b2 = ui_measure_width_hash(2uLL, (const uint8_t *)buf2, (size_t)n2, 56u, sc1, 224u, 16u);
+        uint64_t h_o2 = ui_measure_width_hash(2uLL, (const uint8_t *)buf1, (size_t)n1, 56u, sc1, 224u, 16u, 0u);
+        uint64_t h_b2 = ui_measure_width_hash(2uLL, (const uint8_t *)buf2, (size_t)n2, 56u, sc1, 224u, 16u, 0u);
         if (h_o2 != h_b2 || ui_measure_width_slot(h_o2) != ui_measure_width_slot(h_b2)) return 3;
         if (ui_measure_width_slot(h1) == ui_measure_width_slot(h_o2)) same_slot_between_owners++;
     }
@@ -8837,39 +8839,41 @@ int main(void) {
     const uint8_t s_ab[5] = { 'h', 'e', 'l', 'l', 'o' };
     const uint8_t s_ac[5] = { 'h', 'e', 'l', 'l', 'p' };
     const uint8_t s_sh[4] = { 'h', 'e', 'l', 'l' };
-    uint64_t wh = ui_measure_width_hash(1uLL, s_ab, 5u, 24u, sc1, 64u, 0u);
+    uint64_t wh = ui_measure_width_hash(1uLL, s_ab, 5u, 24u, sc1, 64u, 0u, 0u);
     MeasureWidthEntry we = { 0 };
-    ui_measure_width_store(&we, 1uLL, wh, 42.5f, 24u, sc1, 64u, 0u, s_ab, 5u);
-    if (!ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 64u, 0u, s_ab, 5u)) return 5;
-    if (ui_measure_width_matches(&we, 2uLL, wh, 24u, sc1, 64u, 0u, s_ab, 5u)) return 6;
-    if (ui_measure_width_matches(&we, 0uLL, wh, 24u, sc1, 64u, 0u, s_ab, 5u)) return 7;
-    if (ui_measure_width_matches(&we, 1uLL, wh ^ 1uLL, 24u, sc1, 64u, 0u, s_ab, 5u)) return 8;
-    if (ui_measure_width_matches(&we, 1uLL, wh, 25u, sc1, 64u, 0u, s_ab, 5u)) return 9;
-    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc05, 64u, 0u, s_ab, 5u)) return 10;
-    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 65u, 0u, s_ab, 5u)) return 11;
-    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 64u, 1u, s_ab, 5u)) return 12;
-    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 64u, 0u, s_sh, 4u)) return 13;
-    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 64u, 0u, s_ac, 5u)) return 14;
+    ui_measure_width_store(&we, 1uLL, wh, 42.5f, 24u, sc1, 64u, 0u, 0u, s_ab, 5u);
+    if (!ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 64u, 0u, 0u, s_ab, 5u)) return 5;
+    if (ui_measure_width_matches(&we, 2uLL, wh, 24u, sc1, 64u, 0u, 0u, s_ab, 5u)) return 6;
+    if (ui_measure_width_matches(&we, 0uLL, wh, 24u, sc1, 64u, 0u, 0u, s_ab, 5u)) return 7;
+    if (ui_measure_width_matches(&we, 1uLL, wh ^ 1uLL, 24u, sc1, 64u, 0u, 0u, s_ab, 5u)) return 8;
+    if (ui_measure_width_matches(&we, 1uLL, wh, 25u, sc1, 64u, 0u, 0u, s_ab, 5u)) return 9;
+    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc05, 64u, 0u, 0u, s_ab, 5u)) return 10;
+    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 65u, 0u, 0u, s_ab, 5u)) return 11;
+    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 64u, 1u, 0u, s_ab, 5u)) return 12;
+    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 64u, 0u, 0u, s_sh, 4u)) return 13;
+    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 64u, 0u, 0u, s_ac, 5u)) return 14;
+    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 64u, 0u, 1u, s_ab, 5u)) return 21;
+    if (wh == ui_measure_width_hash(1uLL, s_ab, 5u, 24u, sc1, 64u, 0u, 1u)) return 22;
 
     // Same px_q4 (24) at different scales (1.0 vs 0.5) hashes differently.
-    if (wh == ui_measure_width_hash(1uLL, s_ab, 5u, 24u, sc05, 64u, 0u)) return 15;
+    if (wh == ui_measure_width_hash(1uLL, s_ab, 5u, 24u, sc05, 64u, 0u, 0u)) return 15;
 
     // C23 NULL + 0 length is allowed without calling memcmp/memcpy; NULL + non-zero is rejected.
-    uint64_t wh0 = ui_measure_width_hash(1uLL, NULL, 0u, 24u, sc1, 64u, 0u);
+    uint64_t wh0 = ui_measure_width_hash(1uLL, NULL, 0u, 24u, sc1, 64u, 0u, 0u);
     MeasureWidthEntry we0 = { 0 };
-    ui_measure_width_store(&we0, 1uLL, wh0, 0.0f, 24u, sc1, 64u, 0u, NULL, 0u);
-    if (!ui_measure_width_matches(&we0, 1uLL, wh0, 24u, sc1, 64u, 0u, NULL, 0u)) return 16;
+    ui_measure_width_store(&we0, 1uLL, wh0, 0.0f, 24u, sc1, 64u, 0u, 0u, NULL, 0u);
+    if (!ui_measure_width_matches(&we0, 1uLL, wh0, 24u, sc1, 64u, 0u, 0u, NULL, 0u)) return 16;
     MeasureWidthEntry we_bad = { 0 };
-    ui_measure_width_store(&we_bad, 1uLL, wh, 1.0f, 24u, sc1, 64u, 0u, NULL, 3u);
+    ui_measure_width_store(&we_bad, 1uLL, wh, 1.0f, 24u, sc1, 64u, 0u, 0u, NULL, 3u);
     if (we_bad.used) return 17;
-    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 64u, 0u, NULL, 5u)) return 18;
+    if (ui_measure_width_matches(&we, 1uLL, wh, 24u, sc1, 64u, 0u, 0u, NULL, 5u)) return 18;
 
     // Clearing a non-zero owner_id drops only its entries and keeps shared owner_id == 0 entries.
     static MeasureWidthEntry widths[MEASURE_WIDTH_CAP] = { 0 };
-    ui_measure_width_store(&widths[0], 0uLL, wh, 10.0f, 24u, sc1, 64u, 0u, s_ab, 5u);
-    ui_measure_width_store(&widths[1], 1uLL, wh, 20.0f, 24u, sc1, 64u, 16u, s_ab, 5u);
-    ui_measure_width_store(&widths[2], 2uLL, wh, 30.0f, 24u, sc1, 64u, 16u, s_ab, 5u);
-    ui_measure_width_store(&widths[7], 1uLL, wh, 40.0f, 24u, sc1, 64u, 16u, s_ac, 5u);
+    ui_measure_width_store(&widths[0], 0uLL, wh, 10.0f, 24u, sc1, 64u, 0u, 0u, s_ab, 5u);
+    ui_measure_width_store(&widths[1], 1uLL, wh, 20.0f, 24u, sc1, 64u, 16u, 0u, s_ab, 5u);
+    ui_measure_width_store(&widths[2], 2uLL, wh, 30.0f, 24u, sc1, 64u, 16u, 0u, s_ab, 5u);
+    ui_measure_width_store(&widths[7], 1uLL, wh, 40.0f, 24u, sc1, 64u, 16u, 0u, s_ac, 5u);
     ui_measure_clear_widths_for_locked(NULL, 1uLL);
     ui_measure_clear_widths_for_locked(widths, 0uLL);
     if (!widths[0].used || !widths[1].used || !widths[2].used || !widths[7].used) return 19;
@@ -8898,6 +8902,7 @@ int main(void) {
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "pkg/ui/ui_clips.h"
 #include "pkg/ui/linux/wgpu_linux.c"
 
 static uint64_t g_shape_calls = 0uLL;
@@ -9087,10 +9092,10 @@ int main(void) {
     uint16_t sm = ui_linux_size_milli(14.0f);
     uint32_t pq = ui_linux_px_q4(sm, 1.0f);
     uint32_t slots[4] = {
-        ui_measure_width_slot(ui_measure_width_hash(0uLL, word, 5u, pq, sc1, sm, 0u)),
-        ui_measure_width_slot(ui_measure_width_hash(1uLL, word, 5u, pq, sc1, sm, 16u)),
-        ui_measure_width_slot(ui_measure_width_hash(2uLL, word, 5u, pq, sc1, sm, 16u)),
-        ui_measure_width_slot(ui_measure_width_hash(3uLL, word, 5u, pq, sc1, sm, 16u)),
+        ui_measure_width_slot(ui_measure_width_hash(0uLL, word, 5u, pq, sc1, sm, 0u, 0u)),
+        ui_measure_width_slot(ui_measure_width_hash(1uLL, word, 5u, pq, sc1, sm, 16u, 0u)),
+        ui_measure_width_slot(ui_measure_width_hash(2uLL, word, 5u, pq, sc1, sm, 16u, 0u)),
+        ui_measure_width_slot(ui_measure_width_hash(3uLL, word, 5u, pq, sc1, sm, 16u, 0u)),
     };
     for (uint32_t i = 0u; i < 4u; i++) {
         for (uint32_t j = i + 1u; j < 4u; j++) assert(slots[i] != slots[j]);

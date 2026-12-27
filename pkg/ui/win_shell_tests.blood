@@ -162,7 +162,7 @@ test "d3d12_win.c and text_win.c uphold minimum-power adapter selection, bounded
             "L\"Cascadia Mono\"",
             "L\"Consolas\"",
             "ui_text_measure(",
-            "weight < UI_FACE_SLOTS && t->slots[weight].set",
+            "face < UI_FACE_SLOTS && t->slots[face].set",
             "GetFamilyNames(",
             "SHAPE_CACHE_SLOTS",
             "ensure_shape_scratch(",
@@ -2150,7 +2150,7 @@ test "Windows text_win emit_wrapped wraps past 64 lines until the rect bottom" {
 typedef struct { float desc; float line; } DWRITE_FONT_METRICS;
 typedef struct { DWRITE_FONT_METRICS metrics; } FaceSlot;
 typedef struct { float scale; FaceSlot slots[1]; } UiText;
-typedef struct { uint32_t lines, glyphs; float first_base, last_base; } EmitCtx;
+typedef struct { uint32_t lines, glyphs; float first_base, last_base; uint32_t feat; } EmitCtx;
 typedef struct { uint32_t u16_cluster; float adv; } ShapedGlyph;
 typedef struct { float rect[4]; } TextRun;
 static ShapedGlyph g_glyphs[256];
@@ -2158,10 +2158,10 @@ static void face_metrics_px(
     const DWRITE_FONT_METRICS *fm, float em_px, float *asc, float *desc, float *line
 ) { (void)em_px; *asc = fm->line - fm->desc; *desc = fm->desc; *line = fm->line; }
 static uint32_t shape_cached(
-    UiText *t, uint32_t slot, const uint8_t *s, uint32_t len, float em_px,
+    UiText *t, uint32_t slot, const uint8_t *s, uint32_t len, float em_px, uint32_t feat,
     const ShapedGlyph **out_g, float *out_w
 ) {
-    (void)t; (void)slot; (void)em_px;
+    (void)t; (void)slot; (void)em_px; (void)feat;
     if (len > 256u) return 0u;
     for (uint32_t i = 0u; i < len; i++) {
         g_glyphs[i] = (ShapedGlyph){ .u16_cluster = i | (s[i] == ' ' ? UI_CLUSTER_SPACE : 0u),
