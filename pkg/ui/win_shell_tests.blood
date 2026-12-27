@@ -2357,3 +2357,87 @@ test "Windows glyph controls: per-run GlyphAA/gamma shape masks, tracking featur
         assert (((3u32 | (10u32 << 2u32)) >> 2u32) & 31u32) == 10u32
     }
 }
+
+priv fn txb_strengthen_ref(cov: f32, ink: f32) -> f32 {
+    let raw_k = 4.0 * (0.75 - ink)
+    let k = if raw_k < 0.0 { 0.0 } else if raw_k > 1.0 { 1.0 } else { raw_k }
+    let a = cov * (k + 1.0) / (cov * k + 1.0)
+    a + a * (1.0 - a) * ((0.1469 * ink - 0.8911) * a + 1.4644 * ink - 0.3234)
+}
+
+priv fn txb_srgb_decode_ref(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+priv fn txb_srgb_encode_ref(l: f32) -> f32 {
+    if l <= 0.0031308 { l * 12.92 } else { 1.055 * std.f32.pow(l, 1.0 / 2.4) - 0.055 }
+}
+
+priv fn txb_srgb_cov_ref(a: f32, ink_lin: f32, ink_srgb: f32, bg_srgb: f32) -> f32 {
+    let bg_lin = txb_srgb_decode_ref(bg_srgb)
+    let denom = ink_lin - bg_lin
+    let raw = (txb_srgb_decode_ref(bg_srgb + (ink_srgb - bg_srgb) * a) - bg_lin) / denom
+    if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+}
+
+priv fn txb_text_coverage_ref(cov: f32, ink_lin: f32, pol: u32) -> f32 {
+    let a = if cov < 0.0 { 0.0 } else if cov > 1.0 { 1.0 } else { cov }
+    let ink = if ink_lin < 0.0 { 0.0 } else if ink_lin > 1.0 { 1.0 } else { ink_lin }
+    let ink_srgb = txb_srgb_encode_ref(ink)
+    if pol == 1u32 { return txb_srgb_cov_ref(a, ink, ink_srgb, 0.94) }
+    if pol == 2u32 { return txb_srgb_cov_ref(txb_strengthen_ref(a, ink_srgb), ink, ink_srgb, 0.11) }
+    let t = if ink_srgb <= 0.35 { 0.0 } else if ink_srgb >= 0.65 { 1.0 } else {
+        let u = (ink_srgb - 0.35) / 0.30
+        u * u * (3.0 - 2.0 * u)
+    }
+    let light = txb_srgb_cov_ref(a, ink, ink_srgb, 0.94)
+    let dark = txb_srgb_cov_ref(txb_strengthen_ref(a, ink_srgb), ink, ink_srgb, 0.11)
+    light + (dark - light) * t
+}
+
+priv fn txb_ct_gamma_light_ref(a: f32, ink_lin: f32, gamma: f32) -> f32 {
+    let bg_srgb: f32 = 0.94
+    let bg_lin = txb_srgb_decode_ref(bg_srgb)
+    let denom = ink_lin - bg_lin
+    let ink_srgb = txb_srgb_encode_ref(ink_lin)
+    let bg_g = std.f32.pow(bg_srgb, gamma)
+    let ink_g = if ink_srgb > 0.0 { std.f32.pow(ink_srgb, gamma) } else { 0.0 }
+    let mid = bg_g + (ink_g - bg_g) * a
+    let target_srgb = if mid > 0.0 { std.f32.pow(mid, 1.0 / gamma) } else { 0.0 }
+    let raw = (txb_srgb_decode_ref(target_srgb) - bg_lin) / denom
+    if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+}
+
+test "Windows HLSL #2145 uses physical linear ClearType coverage on dark and strengthened grayscale while light keeps gamma tuning" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let hlsl: str = std.sys.Fs.read_text("pkg/ui/win/shaders.hlsl")?
+        assert hlsl.contains("float txb_strengthen(float cov, float ink) {\n    float k = clamp(4.0 * (0.75 - ink), 0.0, 1.0);\n    float a = cov * (k + 1.0) / (cov * k + 1.0);\n    return a + a * (1.0 - a) * ((0.1469 * ink - 0.8911) * a + 1.4644 * ink - 0.3234);\n}")
+        assert hlsl.contains("if (pol == 1u) { return txb_srgb_cov(a, ink_lin, ink_srgb, 0.94); }")
+        assert hlsl.contains("if (pol == 2u) { return txb_srgb_cov(txb_strengthen(a, ink_srgb), ink_lin, ink_srgb, 0.11); }")
+        assert hlsl.contains("float dark = txb_srgb_cov(txb_strengthen(a, ink_srgb), ink_lin, ink_srgb, 0.11);")
+        assert hlsl.contains("if (pol == 2u) { return a; }")
+        assert hlsl.contains("return lerp(txb_ct_gamma_cov(a, ink_lin, ink_srgb, 0.94, g, inv_g), a, t);")
+        assert hlsl.contains("if (pol == 1u) { return txb_ct_gamma_cov(a, ink_lin, ink_srgb, 0.94, g, inv_g); }")
+        assert !hlsl.contains("txb_srgb_cov(a, ink_lin, ink_srgb, 0.06)")
+        assert !hlsl.contains("0.06, g, inv_g")
+        // CPU reference of the HLSL formulas: white 50% grayscale coverage on dark moves from
+        // 0.239 (old 0.06 sRGB blend) to 0.480 linear coverage; light stays 0.94/gamma tuned.
+        let strengthen_light = txb_strengthen_ref(0.5, 0.8)
+        assert (strengthen_light - 0.6153325).abs() < 1e-5
+        let strengthen_dark = txb_strengthen_ref(0.5, 0.07)
+        assert (strengthen_dark - 0.48708815).abs() < 1e-5
+        assert txb_strengthen_ref(0.2, 0.8) < strengthen_light && strengthen_light < txb_strengthen_ref(0.8, 0.8)
+        assert txb_strengthen_ref(0.0, 0.8) == 0.0 && txb_strengthen_ref(1.0, 0.8) == 1.0
+        let gray_dark = txb_text_coverage_ref(0.5, 1.0, 2u32)
+        assert (gray_dark - 0.47997475).abs() < 1e-5 && gray_dark > 0.4
+        let gray_light = txb_text_coverage_ref(0.5, 0.0, 1u32)
+        assert (gray_light - 0.7844208).abs() < 1e-5
+        assert txb_text_coverage_ref(0.5, 0.279, 2u32) > 0.4
+        let ct_g10 = txb_ct_gamma_light_ref(0.5, 0.0, 1.0)
+        let ct_g12 = txb_ct_gamma_light_ref(0.5, 0.0, 1.2)
+        let ct_g18 = txb_ct_gamma_light_ref(0.5, 0.0, 1.8)
+        assert ct_g18 < ct_g12 && ct_g12 < ct_g10 && ct_g12 < 0.7844208
+        // Dark ClearType is the shader's direct `if (pol == 2u) { return a; }` physical branch:
+        // 50% coverage stays 0.5 regardless of the user's contrast gamma (source asserted above).
+    }
+}

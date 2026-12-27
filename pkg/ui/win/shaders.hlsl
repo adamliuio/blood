@@ -557,16 +557,26 @@ float txb_srgb_cov(float a, float ink_lin, float ink_srgb, float bg_srgb) {
     return saturate((target_lin - bg_lin) / denom);
 }
 
+// DirectWrite's coverage contrast curve (Windows Terminal dwrite.hlsl, MIT). Thickens light ink
+// on dark backdrops before the sRGB-blend inverse, while dark ink on light stays near sRGB.
+float txb_strengthen(float cov, float ink) {
+    float k = clamp(4.0 * (0.75 - ink), 0.0, 1.0);
+    float a = cov * (k + 1.0) / (cov * k + 1.0);
+    return a + a * (1.0 - a) * ((0.1469 * ink - 0.8911) * a + 1.4644 * ink - 0.3234);
+}
+
 // Linear-light *_sRGB coverage transfer (matches mac/shaders.metal.inc): analytical IEC 61966-2-1
-// sRGB-blend inverse across light backdrops (pol == 1) and dark backdrops (pol == 2).
+// sRGB-blend inverse on light backdrops (pol == 1); dark backdrops (pol == 2) use
+// txb_strengthen with the 0.11 dark backdrop (mirrors the Linux fix in #3937, #2145).
 float txb_text_coverage(float cov, float luminance, uint pol) {
     float a = saturate(cov);
     float ink_lin = saturate(luminance);
     float ink_srgb = txb_srgb_encode(ink_lin);
     if (pol == 1u) { return txb_srgb_cov(a, ink_lin, ink_srgb, 0.94); }
-    if (pol == 2u) { return txb_srgb_cov(a, ink_lin, ink_srgb, 0.06); }
+    if (pol == 2u) { return txb_srgb_cov(txb_strengthen(a, ink_srgb), ink_lin, ink_srgb, 0.11); }
     float t = smoothstep(0.35, 0.65, ink_srgb);
-    return lerp(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94), txb_srgb_cov(a, ink_lin, ink_srgb, 0.06), t);
+    float dark = txb_srgb_cov(txb_strengthen(a, ink_srgb), ink_lin, ink_srgb, 0.11);
+    return lerp(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94), dark, t);
 }
 
 float4 glyph_fs(GlyphVOut inp) : SV_Target0 {
@@ -935,13 +945,11 @@ float3 txb_ct_coverage(float3 cov, float luminance, uint pol, float gamma) {
     float ink_lin = saturate(luminance);
     float ink_srgb = txb_srgb_encode(ink_lin);
     if (pol == 1u) { return txb_ct_gamma_cov(a, ink_lin, ink_srgb, 0.94, g, inv_g); }
-    if (pol == 2u) { return txb_ct_gamma_cov(a, ink_lin, ink_srgb, 0.06, g, inv_g); }
+    // Dark polarity uses the render target's physical linear-light coverage: inverting a
+    // gamma-space ClearType blend on dark backdrops crushed 1x anti-aliasing edges (#2145).
+    if (pol == 2u) { return a; }
     float t = smoothstep(0.35, 0.65, ink_srgb);
-    return lerp(
-        txb_ct_gamma_cov(a, ink_lin, ink_srgb, 0.94, g, inv_g),
-        txb_ct_gamma_cov(a, ink_lin, ink_srgb, 0.06, g, inv_g),
-        t
-    );
+    return lerp(txb_ct_gamma_cov(a, ink_lin, ink_srgb, 0.94, g, inv_g), a, t);
 }
 
 // draw_pad packs ClearType contrast/gamma in bits 0..15 (500..3500, 0 -> 1400) and BGR order in bit 16.

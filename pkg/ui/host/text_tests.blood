@@ -2140,6 +2140,68 @@ test "Window.host_text and Window.font_metrics perform zero heap allocations" {
     }
 }
 
+test "expand_wrapped_runs_with expands wrapped runs without chunking single-line runs" {
+    let host = HostText { handle: PROBE_HANDLE_VALID, fallback_adv: PROBE_FALLBACK_ADVANCE }
+    let flags = RUN_CLIP_INDEX | RUN_BANDED
+    let no_clip = ui.Rect.new(std.f32.from_bits(NO_CLIP), 0.0, 1.0, 1.0)
+    let wrapped = text_run(
+        ui.Rect.new(0.0, 0.0, 25.0, 40.0), no_clip,
+        0, 5, BODY_SIZE_PT, ui.FACE_REGULAR, flags, 0, 0, 0, 255,
+    )
+    let single = text_run(
+        ui.Rect.new(10.0, 60.0, 80.0, 20.0), no_clip,
+        5, 2, BODY_SIZE_PT, ui.FACE_REGULAR, flags | RUN_TRIM_CAP, 0, 0, 0, 255,
+    )
+    let out: Vec<TextRun> = []
+    provide { HostTextProbe.Scripted } {
+        assert expand_wrapped_runs_with(host, [wrapped, single], b"ab cdxy", [], 8, mut out)
+        assert out.len() == 3
+        assert out[0].byte_off == 0 && out[0].byte_len == 2
+        assert out[1].byte_off == 3 && out[1].byte_len == 2
+        let first_rect = std.simd.f32x4.to_array(out[0].rect)
+        let second_rect = std.simd.f32x4.to_array(out[1].rect)
+        assert first_rect[1] == 0.0 && first_rect[3] == 18.0
+        assert second_rect[1] == 18.0 && second_rect[3] == 18.0
+        // The 80pt single-line run stays one unmeasured run (not chunked at the wrap width).
+        assert out[2].byte_off == 5 && out[2].byte_len == 2
+        let single_rect = std.simd.f32x4.to_array(out[2].rect)
+        assert single_rect[0] == 10.0 && single_rect[1] == 60.0
+        assert single_rect[2] == 80.0 && single_rect[3] == 20.0
+        assert out[2].align == (flags | RUN_TRIM_CAP)
+
+        // No wrapped run keeps the direct-submit fast path without copying any run.
+        assert !expand_wrapped_runs_with(host, [single], b"xy", [], 8, mut out)
+        assert out.is_empty()
+        assert expand_wrapped_runs_with(host, [wrapped, single], b"ab cdxy", [], 2, mut out)
+        assert out.len() == 2
+        assert out[0].byte_off == 0 && out[1].byte_off == 3
+        assert expand_wrapped_runs_with(host, [wrapped, single], b"ab cdxy", [], 1, mut out)
+        assert out.len() == 1
+        assert expand_wrapped_runs_with(host, [wrapped], b"ab cd", [], 0, mut out)
+        assert out.is_empty()
+    }
+}
+
+test "expand_wrapped_runs_with steps explicit newlines by the layout line-height pitch" {
+    let host = HostText { handle: PROBE_HANDLE_VALID, fallback_adv: PROBE_FALLBACK_ADVANCE }
+    let flags = RUN_CLIP_INDEX | RUN_BANDED
+    let pitch_bits = (32u32 * 16u32) << 19u32
+    let styled_clip = ui.Rect.new(std.f32.from_bits(NO_CLIP), std.f32.from_bits(pitch_bits), 1.0, 1.0)
+    let wrapped = text_run(
+        ui.Rect.new(0.0, 0.0, 120.0, 160.0), styled_clip,
+        0, 7, 16.0, ui.FACE_REGULAR, flags, 0, 0, 0, 255,
+    )
+    let out: Vec<TextRun> = []
+    provide { HostTextProbe.Scripted } {
+        assert expand_wrapped_runs_with(host, [wrapped], b"one\ntwo", [], 8, mut out)
+        assert out.len() == 2
+        assert out[0].byte_off == 0 && out[0].byte_len == 3
+        assert out[1].byte_off == 4 && out[1].byte_len == 3
+        assert std.simd.f32x4.to_array(out[0].rect)[1] == 0.0
+        assert std.simd.f32x4.to_array(out[1].rect)[1] == 32.0
+    }
+}
+
 namespace ui
 
 @budget(max_heap_allocs: 0)

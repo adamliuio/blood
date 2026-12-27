@@ -70,14 +70,29 @@ static size_t count_lit_bgra(const uint8_t *bgra, uint32_t w, uint32_t h, float 
     return n;
 }
 
+// Inverse of glyph_fs's dark-backdrop transfer (#2145/#3937): txb_strengthen(cov, white) before
+// the sRGB-blend inverse with the 0.11 dark backdrop. For white ink (k == 0) the strengthen curve
+// is a + a(1-a)(-0.7442a + 1.141), inverted by bisection to recover the original coverage.
+static double txb_strengthen_white(double cov) {
+    double a = cov;
+    return a + a * (1.0 - a) * (-0.7442 * a + 1.141);
+}
+
 static double undo_white_text_cov(double b) {
     if (b <= 0.002) return 0.0;
-    const double bg_srgb = 0.06;
-    const double bg_lin = 0.004776953480693729;
+    const double bg_srgb = 0.11;
+    const double bg_lin = 0.011645430905844125;
     double l = bg_lin + b * (1.0 - bg_lin);
     double s = (l <= 0.0031308) ? (12.92 * l) : (1.055 * pow(l, 1.0 / 2.4) - 0.055);
     double a = (s - bg_srgb) / (1.0 - bg_srgb);
-    return a > 1.0 ? 1.0 : (a > 0.0 ? a : 0.0);
+    if (a <= 0.0) return 0.0;
+    if (a >= 1.0) return 1.0;
+    double lo = 0.0, hi = 1.0;
+    for (int i = 0; i < 32; i++) {
+        double mid = 0.5 * (lo + hi);
+        if (txb_strengthen_white(mid) < a) lo = mid; else hi = mid;
+    }
+    return 0.5 * (lo + hi);
 }
 
 // Compute coverage-weighted ink centroid in pixel space from BGRA8 sRGB buffer (red channel c[2]).
@@ -2332,8 +2347,9 @@ static bool test_cleartype_render(bool prefer_warp) {
         }
         bgr_ok = bgr_ok && (swapped > 40u);
 
-        // Contrast gamma 1000 vs 2200: dark-on-light is darker at 1000; light-on-dark is brighter at 2200;
-        // contrast 0 defaults to 1400 (matches px bit-for-bit).
+        // Contrast gamma 1000 vs 2200: dark-on-light is darker at 1000; light-on-dark ignores the
+        // contrast gamma (physical linear-light coverage, #2145), so both settings yield identical
+        // dark pixels; contrast 0 defaults to 1400 (matches px bit-for-bit).
         ui_gpu_test_set_cleartype_params(true, true, false, 0u);
         (void)ui_gpu_render(ga, qs, 2u, NULL, 0u, rs, 2u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
         bool def_ok = (ui_gpu_read_pixels(ga, px2, nbytes) == nbytes) && (memcmp(px, px2, nbytes) == 0);
@@ -2369,7 +2385,7 @@ static bool test_cleartype_render(bool prefer_warp) {
                 sum_d_22 += (uint64_t)p[0] + p[1] + p[2];
             }
         }
-        gamma_ok = def_ok && g1_ok && g2_ok && (sum_l_10 < sum_l_22) && (sum_d_22 > sum_d_10);
+        gamma_ok = def_ok && g1_ok && g2_ok && (sum_l_10 < sum_l_22) && (sum_d_22 == sum_d_10);
         ui_gpu_test_set_cleartype_params(true, true, false, 1400u);
 #endif
 

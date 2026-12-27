@@ -3,6 +3,10 @@
 /// coalesced accessibility staging, and zero-alloc stack-array FFI arguments.
 namespace ui
 
+/// Maximum expanded `TextRun`s emitted per desktop frame before present
+/// (matches `ui.android.MAX_TEXT_RUNS`).
+priv const MAX_WRAPPED_RUNS: u64 = 262_144u64
+
 @budget(max_heap_allocs: 0)
 priv fn clamp_min_pt(v: f32) -> f32 {
     let pos = ui.nonneg_f32(v)
@@ -34,6 +38,9 @@ pub struct Window {
     a11y_focus: u64
     a11y_focus_changed: bool
     a11y_dirty: bool
+    /// Scratch runs holding wrapped text expanded into the layout-measured single-line runs
+    /// submitted by `WindowHost.present_frame`.
+    expanded_runs: Vec<ui.engine.TextRun> = []
     /// Active pointer cursor shape applied to the native host (starts at `Default`).
     cursor: ui.PointerCursor
     /// Monotonic revision bumped whenever `Window.font` binds or rebinds a face slot,
@@ -1325,12 +1332,24 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
     if onscreen { sh.last_onscreen_active = active }
     let prev = ui.WindowHost.gpu_fence(sh.core.host_handle(), 0)
     let frame_text: [u8] = if sh.core.fb.text.len() > 0u64 { sh.core.fb.text.view_of() } else { text_bytes }
+    // Desktop hosts submit wrapped text as the lines layout measured: one single-line run per
+    // line, so every renderer breaks lines like `HostText.wrap` instead of its own text engine.
+    let use_expanded = sh.core.fb.runs.len() > 0u64
+        && provide { ui.engine.HostTextProbe.Live } { ui.engine.expand_wrapped_runs_with(
+            sh.host_text(),
+            sh.core.fb.runs.view_of(),
+            frame_text,
+            sh.core.fb.clips.view_of(),
+            MAX_WRAPPED_RUNS,
+            mut sh.expanded_runs,
+        ) }
+    let runs_out: [ui.engine.TextRun] = if use_expanded { sh.expanded_runs.view_of() } else { sh.core.fb.runs.view_of() }
     let us = ui.WindowHost.present_frame(
         sh.core.host_handle(),
         sh.core.fb.quads.view_of(),
         sh.core.fb.tris.view_of(),
         sh.core.fb.icons.view_of(),
-        sh.core.fb.runs.view_of(),
+        runs_out,
         frame_text,
         sh.core.fb.strokes.view_of(),
         sh.core.fb.images.view_of(),
@@ -1410,6 +1429,7 @@ pub fn Window.close(mut sh: ui.Window) needs { ui.WindowHost } {
         sh.overlay_hits_blocking = 0u64
         sh.overlay_hits_dirty = false
         sh.overlay_hits_synced = false
+        sh.expanded_runs.clear()
         sh.cursor = ui.PointerCursor.Default
     }
 }

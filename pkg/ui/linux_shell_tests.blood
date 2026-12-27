@@ -9527,3 +9527,30 @@ test "Linux glyph controls: HarfBuzz tracking/tnum and feature-aware width cache
         assert sh.contains("(uint32_t)weight, family, family_len")
     }
 }
+
+priv fn txb_strengthen_ref(cov: f32, ink: f32) -> f32 {
+    let k = std.num.min<f32>(std.num.max<f32>(4.0 * (0.75 - ink), 0.0), 1.0)
+    let a = cov * (k + 1.0) / (cov * k + 1.0)
+    a + a * (1.0 - a) * ((0.1469 * ink - 0.8911) * a + 1.4644 * ink - 0.3234)
+}
+
+test "Linux dark text coverage strengthens light ink with the 0.11 dark backdrop while light stays 0.94" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let wgsl: str = std.sys.Fs.read_text("pkg/ui/linux/shaders.wgsl.inc")?
+        assert wgsl.contains("fn txb_strengthen(cov: f32, ink: f32) -> f32 {\n    let k = clamp(4.0 * (0.75 - ink), 0.0, 1.0);\n    let a = cov * (k + 1.0) / (cov * k + 1.0);\n    return a + a * (1.0 - a) * ((0.1469 * ink - 0.8911) * a + 1.4644 * ink - 0.3234);\n}")
+        assert wgsl.contains("if (pol == 1u) { return txb_srgb_cov(a, ink_lin, ink_srgb, 0.94); }")
+        assert wgsl.contains("if (pol == 2u) { return txb_srgb_cov(txb_strengthen(a, ink_srgb), ink_lin, ink_srgb, 0.11); }")
+        assert wgsl.contains("let dark = txb_srgb_cov(txb_strengthen(a, ink_srgb), ink_lin, ink_srgb, 0.11);")
+        assert wgsl.contains("return mix(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94), dark, t);")
+        assert !wgsl.contains("txb_srgb_cov(a, ink_lin, ink_srgb, 0.06)")
+        // CPU reference of the WGSL formula: light ink on dark gains coverage (~0.615 vs 0.5),
+        // dark ink on light moves slightly below its sRGB coverage (~0.487 vs 0.5), monotonic.
+        let light_mid = txb_strengthen_ref(0.5, 0.8)
+        assert (light_mid - 0.6153325).abs() < 1e-5
+        let dark_mid = txb_strengthen_ref(0.5, 0.07)
+        assert (dark_mid - 0.48708815).abs() < 1e-5
+        assert txb_strengthen_ref(0.2, 0.8) < light_mid && light_mid < txb_strengthen_ref(0.8, 0.8)
+        assert txb_strengthen_ref(0.5, 0.8) > txb_strengthen_ref(0.5, 0.07)
+        assert txb_strengthen_ref(0.0, 0.8) == 0.0 && txb_strengthen_ref(1.0, 0.8) == 1.0
+    }
+}
