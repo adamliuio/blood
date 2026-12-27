@@ -1192,6 +1192,7 @@ priv fn k2_exec_show_one_raw(mut read: K2Read, name: str, mode: ShowMode, fmt: b
             if mode is ShowMode.Docs {
                 match k2_show_docs_parts_checked(mut read, idx, fmt) {
                     K2ShowDocsResult.Ok { stem, file, sig, doc, member_docs, text } => {
+                        let file = read_display_path_one(read.package_cache, file)
                         let display = read.defs[idx].display.clone()
                         if fmt is blood.diag.RenderFormat.Json {
                             return blood.diag.Rendered.json(ShowDocJson { ok: true, name: display, hash: blood.Hash.hex(stem), file, sig, doc, member_docs, text }, 0u8)
@@ -1222,6 +1223,7 @@ priv fn k2_exec_show_one_raw(mut read: K2Read, name: str, mode: ShowMode, fmt: b
                 K2OpPartsResult.Ok { full, stem, file, text: op_text, sig, doc } => {
                     let h = stem
                     if mode is ShowMode.Docs {
+                        let file = read_display_path_one(read.package_cache, file)
                         let text = k2_format_show_docs_text(sig, doc, [])
                         if fmt is blood.diag.RenderFormat.Json {
                             return blood.diag.Rendered.json(ShowDocJson { ok: true, name: full, hash: blood.Hash.hex(h), file, sig, doc, member_docs: [], text }, 0u8)
@@ -1500,6 +1502,9 @@ priv fn k2_exec_show_many_raw(mut read: K2Read, names: Vec<str>, mode: ShowMode,
             }
         }
     }
+    let path_memo: Map<str, str> = Map.new()
+    for item in mut items { item.file = read_display_path(read.package_cache, item.file, mut path_memo) }
+    for item in mut doc_items { item.file = read_display_path(read.package_cache, item.file, mut path_memo) }
     let out_code: u8 = if missing.len() > 0 { 2u8 } else if any_err { 1u8 } else { 0u8 }
     if fmt is blood.diag.RenderFormat.Json {
         if mode is .Expanded {
@@ -1542,6 +1547,9 @@ pub fn qv2_read_run(inv: CliInvocation, root: str, mut lib: QueryStd, identity: 
     }
     if !read.pin.verify() {
         return k2_maybe_sanitize(sanitize, fmt, k2_render_query_fault(blood.query.QueryFault.Source(.Superseded), fmt))
+    }
+    if read_has_external_paths(read.defs.view_of()) {
+        read.package_cache = (try blood.drive_core.resolve_package_cache_for_checkout(read.root, .ReadOnly)).ok()
     }
     match inv.cmd {
         Command.Show { names, mode, all, kind } => match mode {

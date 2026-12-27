@@ -364,6 +364,12 @@ priv fn k2_exec_show_callers(
             }
         }
     }
+    let path_memo: Map<str, str> = Map.new()
+    for rep in mut reports {
+        for hit in mut rep.callers {
+            hit.file = read_display_path(read.package_cache, hit.file, mut path_memo)
+        }
+    }
     if one { return render_callers(reports[0], fmt) }
     render_callers_many(reports, missing, notes, fmt)
 }
@@ -949,6 +955,7 @@ fn k2_exec_defs(mut read: K2Read, patterns: Vec<str>, paths: Vec<str>, files: Ve
         cands.push(i)
     }
     if k2_need_rendered_fmt(mut read, cands, false, fmt) is Option.Some(refused) { return refused }
+    let path_memo: Map<str, str> = Map.new()
     for i in cands {
         let d = read.defs[i]
         if !k2_matches_patterns(patterns, d) { continue }
@@ -957,7 +964,8 @@ fn k2_exec_defs(mut read: K2Read, patterns: Vec<str>, paths: Vec<str>, files: Ve
         if kind != "" && kind != category { continue }
         if files.len() > 0 { let _ = matched_files.insert(d.path.clone()) }
         let (owner, short_name, is_type_owner) = defs_owner_of(d.display, tag)
-        matches.push(DefMatch { row: i.to_u32(), raw_name: d.display.clone(), name: d.display.clone(), tag, file: d.path.clone(), owner, short_name, is_type_owner })
+        let file = read_display_path(read.package_cache, d.path, mut path_memo)
+        matches.push(DefMatch { row: i.to_u32(), raw_name: d.display.clone(), name: d.display.clone(), tag, file, owner, short_name, is_type_owner })
     }
     let want_sig = format is DefsFormat.Signatures
     let explicit_file_outline = files.len() > 0 && matched_files.len() <= files.len()
@@ -991,6 +999,20 @@ fn k2_exec_defs(mut read: K2Read, patterns: Vec<str>, paths: Vec<str>, files: Ve
     blood.diag.Rendered { text, code: 0, doc }
 }
 
+priv fn read_resolve_map_defs(package_cache: Option<str>, mut defs: Vec<MapDef>, mut memo: Map<str, str>) needs { std.sys.Fs } {
+    for d in mut defs {
+        d.file = read_display_path(package_cache, d.file, mut memo)
+    }
+}
+
+priv fn read_resolve_map_report(package_cache: Option<str>, mut rep: MapReport) needs { std.sys.Fs } {
+    let memo: Map<str, str> = Map.new()
+    read_resolve_map_defs(package_cache, mut rep.sigs, mut memo)
+    read_resolve_map_defs(package_cache, mut rep.outline, mut memo)
+    for rank in mut rep.hotspots { read_resolve_map_defs(package_cache, mut rank.defs, mut memo) }
+    for rank in mut rep.smells { read_resolve_map_defs(package_cache, mut rank.defs, mut memo) }
+}
+
 fn k2_exec_query(mut read: K2Read, cmd: QueryCmd, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } {
     k2_sanitize_human_rendered(fmt, k2_exec_query_raw(mut read, cmd, fmt))
 }
@@ -1017,7 +1039,9 @@ priv fn k2_exec_query_raw(mut read: K2Read, cmd: QueryCmd, fmt: blood.diag.Rende
                         let kept_raw: Vec<str> = [p.clone() for p in req.patterns if !unknown.contains(p)]
                         render_map_no_match(kept_raw, fmt)
                     } else {
-                        render_map(value, fmt)
+                        let shown = move value
+                        read_resolve_map_report(read.package_cache, mut shown)
+                        render_map(shown, fmt)
                     }
                     k2_with_misses(rendered, unknown)
                 }
