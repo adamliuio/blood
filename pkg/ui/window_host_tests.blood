@@ -1934,6 +1934,86 @@ test "WINDOW_SCALE_1X, PixelSize, OverlayHud shadowless panel, and zero-PNG BGRA
     }
 }
 
+priv fn wrapped_text_regression_draw(_s: u64, mut v: ui.View<u64>) {
+    let t = ui.Theme.dark()
+    let page = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 20.0, style: page }) { mut v =>
+        v.label("https://example.com/0123456789012345678901234567890123456789012345678901234567890123456789END")
+        v.label("https:..example.com.0123456789012345678901234567890123456789012345678901234567890123456789END")
+    }
+}
+
+test "Window.present_offscreen draws layout-wrapped lines instead of re-wrapping in the host (#3865)" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let ws: str = std.sys.Fs.read_text("pkg/ui/window/shell.blood")?
+        assert ws.contains("ui.engine.expand_wrapped_runs_with(")
+        assert ws.contains("let runs_out: [ui.engine.TextRun] = if use_expanded { sh.expanded_runs.view_of() } else { sh.core.fb.runs.view_of() }")
+        assert ws.contains("        runs_out,\n        frame_text,")
+        assert !ws.contains("expand_frame_runs_with(")
+    }
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(300.0, 180.0, "wrapped-punctuation", ui.tokens.Theme.Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
+        assert sh.is_open()
+        defer sh.close()
+        let w = ui.Scene.open<u64>(64, 300.0, 180.0)
+        w.prefer(.Instant)
+        let k = w.step_host_with(0u64, mut sh, wrapped_text_regression_draw)
+        let _ = sh.present_offscreen(mut w, k, false)
+        let sz = sh.pixel_size()
+        assert sz.w == 600u32 && sz.h == 360u32
+        let px: buf<u8> = std.buf.filled<u8>(600u64 * 360u64 * 4u64, 0u8)
+        let got = {
+            let dst: [u8] = std.buf.slice_u8_mut(mut px, 0u64, 600u64 * 360u64 * 4u64)
+            sh.read_pixels(mut dst)
+        }
+        assert got == 600u64 * 360u64 * 4u64
+        let px_view: [u8] = std.buf.slice_u8_mut(mut px, 0u64, 600u64 * 360u64 * 4u64)
+        let rows: Vec<u64> = []
+        for y in 0u64..360u64 {
+            let ink = false
+            let x = 0u64
+            while x < 600u64 && !ink {
+                let at = (y * 600u64 + x) * 4u64
+                if px_view[at] > 80u8 || px_view[at + 1u64] > 80u8 || px_view[at + 2u64] > 80u8 { ink = true }
+                x = x + 1u64
+            }
+            if ink { rows.push(y) }
+        }
+        let starts: Vec<u64> = []
+        let ends: Vec<u64> = []
+        for y in rows {
+            if starts.len() == 0u64 || y > ends[starts.len() - 1u64] + 1u64 {
+                starts.push(y)
+                ends.push(y)
+            } else {
+                ends[ends.len() - 1u64] = y
+            }
+        }
+        // Both labels occupy three lines; their suffixes from line 2 on are identical and must
+        // render identically. Before layout-line expansion the slash URL lost "6789END" on line 3.
+        assert starts.len() == 6u64
+        let dy = starts[3u64] - starts[0u64]
+        assert dy > 0u64
+        assert starts[4u64] - starts[1u64] == dy && starts[5u64] - starts[2u64] == dy
+        for line in 1u64..3u64 {
+            let line_h = ends[line] - starts[line]
+            assert ends[line + 3u64] - starts[line + 3u64] == line_h
+            for y in 0u64..=line_h {
+                for x in 0u64..600u64 {
+                    let a = ((starts[line] + y) * 600u64 + x) * 4u64
+                    let b = ((starts[line + 3u64] + y) * 600u64 + x) * 4u64
+                    assert px_view[a] == px_view[b]
+                    assert px_view[a + 1u64] == px_view[b + 1u64]
+                    assert px_view[a + 2u64] == px_view[b + 2u64]
+                    assert px_view[a + 3u64] == px_view[b + 3u64]
+                }
+            }
+        }
+    }
+}
 
 priv fn str_vec_u8(s: str) -> Vec<u8> {
     let out: Vec<u8> = []
