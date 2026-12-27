@@ -578,7 +578,7 @@ priv fn plan_catchup_cyclic_frontier(
 /// `path` is strictly shorter.
 priv fn plan_short_path(mut row_paths: Map<u32, blood.SlotPath>, row: u32, path: blood.SlotPath) -> blood.SlotPath {
     if row_paths.get_view(row) is .Some(existing) && existing.slots.len() <= path.slots.len() {
-        return existing.clone()
+        return existing.to_owned()
     }
     row_paths.insert(row, path.clone())
     path
