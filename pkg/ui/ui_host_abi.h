@@ -67,6 +67,11 @@
 // macOS applicationShouldHandleReopen:hasVisibleWindows:; mods bit 0 and a are 1 when visible
 // windows exist, 0 otherwise. Matches ui.EV_REOPEN in pkg/ui/host/abi.blood.
 #define UI_EV_REOPEN      19u
+// System appearance changed (iOS trait collection): a = 1 dark, 0 light. Matches ui.EV_APPEARANCE.
+#define UI_EV_APPEARANCE  20u
+// Dynamic Type body scale changed (iOS): a = milli-units (1000 = default, clamped 500..3000).
+// Matches ui.EV_TEXT_SCALE in pkg/ui/host/abi.blood.
+#define UI_EV_TEXT_SCALE  21u
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.

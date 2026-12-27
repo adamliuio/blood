@@ -138,6 +138,7 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 // Optional AT-SPI D-Bus accessibility bridge (a11y_linux.c -> shell_linux.c).
 typedef struct UiLinuxA11y UiLinuxA11y;
 UiLinuxA11y *ui_linux_a11y_create(const char *title);
+void         ui_linux_a11y_set_action_callback(UiLinuxA11y *a, void (*cb)(uint64_t node_id, void *ctx), void *ctx);
 bool         ui_linux_a11y_update(
     UiLinuxA11y *a,
     const UiA11yNode *nodes, uint64_t node_count,

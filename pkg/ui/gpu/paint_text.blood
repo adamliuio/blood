@@ -199,6 +199,7 @@ namespace ui
 /// and before its children. Like `View.paint_rect`, must be called before emitting any child
 /// node of the enclosing group; the group owns picking, layout, and accessibility.
 pub fn View.paint_text<Msg>(mut v: ui.View<Msg>, text: str, mark: ui.PaintText) -> bool {
+    let mark = ui.PaintText { font: mark.font.with_scale(v.text_scale), ..mark }
     let .Some(node) = v.paint_group() else { return false }
     if !mark.valid() { return false }
     let tlen = text.len()

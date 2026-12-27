@@ -862,6 +862,8 @@ pub struct Font {
     glyph_aa: ui.GlyphAA = ui.GlyphAA.Default
     /// Coverage contrast gamma override (0 = backend default; finite values clamp to 0.5..3.5).
     glyph_gamma: f32 = 0.0
+    /// When true, scene-level Dynamic Type scaling multiplies this font's size; false opts out.
+    dynamic_type: bool = true
 }
 
 @budget(max_heap_allocs: 0)
@@ -988,6 +990,19 @@ pub fn Font.aligned(size_pt: f32, face: u8, align: ui.TextAlign) -> ui.Font {
 pub fn Font.effective_pt(f: ui.Font) -> f32 {
     let pt = ui.nonneg_f32(f.size_pt)
     if pt > 0.0 { pt } else { 13.0 * ui.nonneg_f32(f.scale) }
+}
+
+/// Returns `f` with its effective size multiplied by `factor` when `dynamic_type` is enabled.
+/// Non-finite or non-positive factors leave `f` unchanged; sizes saturate at `MAX_LAYOUT_F32`.
+pub fn Font.with_scale(f: ui.Font, factor: f32) -> ui.Font {
+    if !f.dynamic_type || !(factor > 0.0) || !std.f32.is_finite(factor) || factor == 1.0 { return f }
+    let pt = f.effective_pt()
+    let scaled = if pt > ui.MAX_LAYOUT_F32 / factor { ui.MAX_LAYOUT_F32 } else { pt * factor }
+    if ui.nonneg_f32(f.size_pt) > 0.0 {
+        ui.Font { size_pt: scaled, scale: scaled / 13.0, ..f }
+    } else {
+        ui.Font { scale: (13.0 * ui.nonneg_f32(f.scale)) * factor / 13.0, ..f }
+    }
 }
 
 /// Effective scale factor relative to 13 pt body text for layout metrics.

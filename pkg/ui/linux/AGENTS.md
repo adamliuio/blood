@@ -32,6 +32,6 @@ Run `blood test pkg/ui/window/wayland_tests.blood` with `DISPLAY` unset and `WAY
 
 ## Traps
 - `shaders_wgsl.h` embeds `shaders.wgsl.inc` directly with C23 `#embed`. Keep the `.inc` suffix: the native object cache tracks it as a header dependency.
-- `third_party/` is `wayland-scanner` output (1.22 for xdg-shell and xdg-decoration-unstable-v1, 1.23.1 for cursor-shape-v1); regenerate, never hand-edit. The optional text-input-v3 bindings are absent. AT-SPI stays off by default (`UI_LINUX_A11Y_ENABLED = 0`).
+- `third_party/` is `wayland-scanner` output (1.22 for xdg-shell and xdg-decoration-unstable-v1, 1.23.1 for cursor-shape-v1); regenerate, never hand-edit. The optional text-input-v3 bindings are absent. AT-SPI2 accessibility (`a11y_linux.c`) is enabled by default when `<dbus/dbus.h>` and the shell headers are present (`UI_LINUX_A11Y_ENABLED = 1`, advertising `UI_CAP_A11Y`); builds without those headers compile the fail-closed stubs and keep `UI_CAP_A11Y` off.
 - WGSL storage carries no f16: each `f16x4` is `vec2<u32>` read by `unpack2x16float`; `meta` is `info` (reserved word).
 - App-specific desktop host pieces (icons, SVG, dictionary, media, notifications, tabs, file watching, daemon socket) stay in each app's own host layer.

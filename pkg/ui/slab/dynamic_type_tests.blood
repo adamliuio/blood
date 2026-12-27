@@ -1,0 +1,92 @@
+/// Dynamic Type scene scaling and per-font opt-out (#520).
+namespace ui.dynamic_type_tests
+
+@derive(Copy)
+struct ScaleApp { opt_out: bool = false }
+
+priv fn scale_body(mut v: ui.View<u64>, deps: u64) {
+    let _ = deps
+    let base = ui.Font.sized(13.0, 0u8)
+    let fixed = ui.Font { dynamic_type: false, ..base }
+    let a = v.style(ui.Style { font: if deps == 1u64 { fixed } else { base } })
+    v.col("root", ui.Box {}, |mut v| {
+        v.text("label", "Dynamic Type", a)
+    })
+}
+
+impl ui.App<u64> for ScaleApp {
+    fn draw(s: ScaleApp, mut v: ui.View<u64>) {
+        v.memo("typed", if s.opt_out { 1u64 } else { 0u64 }, scale_body)
+    }
+    fn on(mut s: ScaleApp, msg: u64, mut _cmds: ui.Cmds<u64>) { let _ = msg; s.opt_out = !s.opt_out }
+}
+
+priv fn label_pt(w: ui.Scene<u64>) -> f32 {
+    for i in 0..w.slab.v.decl.font.len() {
+        if w.slab.v.decl.text_len[i] > 0u64 { return w.slab.v.decl.font[i].effective_pt() }
+    }
+    0.0
+}
+
+test "Font.with_scale multiplies explicit and relative sizes, respects dynamic_type, and saturates" {
+    let explicit = ui.Font.sized(16.0, 0u8)
+    let scaled = explicit.with_scale(1.5)
+    assert (scaled.effective_pt() - 24.0).abs() < 1e-5 && scaled.dynamic_type
+    let relative = ui.Font { scale: 1.25 }
+    let rel = relative.with_scale(2.0)
+    assert (rel.effective_pt() - 32.5).abs() < 1e-5
+    let fixed = ui.Font { dynamic_type: false, ..explicit }
+    let unchanged = fixed.with_scale(2.0)
+    assert unchanged.effective_pt() == 16.0 && !unchanged.dynamic_type
+    assert explicit.with_scale(std.f32.NAN).effective_pt() == 16.0
+    assert explicit.with_scale(0.0).effective_pt() == 16.0
+    let huge = explicit.with_scale(std.f32.MAX)
+    assert huge.effective_pt() == ui.MAX_LAYOUT_F32
+    assert ui.Stamp.stamp(ui.Font { dynamic_type: false, ..explicit }) != ui.Stamp.stamp(explicit)
+}
+
+test "Scene.set_text_scale resizes styled text, invalidates memoized regions, and clamps range" {
+    let w = ui.Scene.open<u64>(64u64, 320.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step(ScaleApp {}, mut sh, ui.OutlineText {})
+    let base_pt = label_pt(w)
+    let base_line = w.slab.v.decl.text_len.len()
+    assert base_pt == 13.0 && base_line > 0u64
+    assert ui.Scene.set_text_scale(mut w, 2.0)
+    assert !ui.Scene.set_text_scale(mut w, 2.0)
+    let _ = w.step(ScaleApp {}, mut sh, ui.OutlineText {})
+    assert w.text_scale == 2.0
+    assert w.slab.v.text_scale == 2.0
+    assert (label_pt(w) - 26.0).abs() < 1e-4
+    assert w.slab.laid.target[0u64].h > 0.0
+    // Clamp 0.5..3.0 and ignore non-finite values.
+    assert ui.Scene.set_text_scale(mut w, std.f32.NAN) == false
+    assert ui.Scene.set_text_scale(mut w, 99.0) && w.text_scale == 3.0
+    let _ = w.step(ScaleApp {}, mut sh, ui.OutlineText {})
+    assert (label_pt(w) - 39.0).abs() < 1e-4
+    assert ui.Scene.set_text_scale(mut w, 0.01) && w.text_scale == 0.5
+    let _ = w.step(ScaleApp {}, mut sh, ui.OutlineText {})
+    assert (label_pt(w) - 6.5).abs() < 1e-4
+    // Opt-out fonts keep their size through memoized draws.
+    w.invalidate()
+    let _ = w.step(ScaleApp { opt_out: true }, mut sh, ui.OutlineText {})
+    assert (label_pt(w) - 13.0).abs() < 1e-4
+    // iOS Surface.route applies trait events to its Scene and surface theme.
+    let surf = ui.ios.Surface.new<u64>(16u64, ui.tokens.Theme.Dark)
+    assert ui.ios.Surface.is_dark(surf) && ui.ios.Surface.text_scale(surf) == 1.0
+    route_traits(mut surf)
+}
+
+priv fn route_traits(mut surf: ui.ios.Surface<u64>) {
+    let ev_app = ui.engine.HostEvent { kind: ui.EV_APPEARANCE, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    ui.ios.Surface.route(mut surf, mut ScaleApp {}, ev_app)
+    assert !ui.ios.Surface.is_dark(surf)
+    let light = match surf.shell.core.theme {
+        .Light => true
+        .Dark => false
+    }
+    assert light
+    let ev_scale = ui.engine.HostEvent { kind: ui.EV_TEXT_SCALE, mods: 0u32, a: 1500, b: 0, t_ns: 0u64 }
+    ui.ios.Surface.route(mut surf, mut ScaleApp {}, ev_scale)
+    assert (ui.ios.Surface.text_scale(surf) - 1.5).abs() < 1e-6
+}

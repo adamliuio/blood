@@ -23,7 +23,11 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #  define UI_LINUX_HAS_XRANDR 0
 #endif
 #ifndef UI_LINUX_A11Y_ENABLED
+#if UI_LINUX_HAS_ATSPI
+#define UI_LINUX_A11Y_ENABLED 1
+#else
 #define UI_LINUX_A11Y_ENABLED 0
+#endif
 #endif
 #include "../ui_clips.h"
 #include "../ui_host_table.h"
@@ -1909,8 +1913,8 @@ uint64_t blood_ui_capabilities(void) {
     const char *wl = getenv("WAYLAND_DISPLAY");
     const char *x = getenv("DISPLAY");
     if (x && *x && !(wl && *wl)) caps |= UI_CAP_PANEL_ORIGIN;
-    // UI_CAP_A11Y stays gated off until a real org.a11y.Bus AT-SPI2 adapter with object
-    // registration and siiva{sv} signals is wired (UI_LINUX_A11Y_ENABLED == 0).
+    // CAP_A11Y is advertised when the optional AT-SPI2 D-Bus adapter compiled in (dbus-1 + shell
+    // headers); headless/builds without those headers stay fail-closed.
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     caps |= UI_CAP_A11Y;
 #endif
@@ -2322,6 +2326,22 @@ uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t
 uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out, uint64_t msg_cap) {
     (void)host; (void)msg_out; (void)msg_cap; return 0u;
 }
+#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+static void linux_a11y_action(uint64_t id, void *ctx) {
+    LinuxShell *s = (LinuxShell *)ctx;
+    if (!s) return;
+    HostEvent ev = {
+        .kind = UI_EV_A11Y_ACTION, .mods = UI_A11Y_ACT_PRESS,
+        .a = (int32_t)(uint32_t)id, .b = (int32_t)(uint32_t)(id >> 32), .t_ns = 0u64,
+    };
+    bool ok = false;
+    pthread_mutex_lock(&s->mu);
+    if (!atomic_load_explicit(&s->dead, memory_order_acquire)) ok = push_locked(s, ev);
+    pthread_mutex_unlock(&s->mu);
+    if (ok) signal_wake(s);
+}
+#endif
+
 uint64_t blood_ui_a11y_update(
     uint64_t host,
     const UiA11yNode *nodes, uint64_t node_count,
@@ -2333,7 +2353,10 @@ uint64_t blood_ui_a11y_update(
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
     pthread_mutex_lock(&g_linux_a11y_mu);
-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title);
+    if (!s->a11y) {
+        s->a11y = ui_linux_a11y_create(s->title);
+        if (s->a11y) ui_linux_a11y_set_action_callback(s->a11y, linux_a11y_action, s);
+    }
     uint64_t ok = 0u;
     if (s->a11y) {
         ok = ui_linux_a11y_update(
@@ -2356,7 +2379,10 @@ uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t tex
     BORROW_SHELL(s, host);
     if (!s || s->dead || !text || text_len == 0u) return 0u;
     pthread_mutex_lock(&g_linux_a11y_mu);
-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title);
+    if (!s->a11y) {
+        s->a11y = ui_linux_a11y_create(s->title);
+        if (s->a11y) ui_linux_a11y_set_action_callback(s->a11y, linux_a11y_action, s);
+    }
     uint64_t ok = 0u;
     if (s->a11y) ok = ui_linux_a11y_announce(s->a11y, text, text_len, polite != 0uLL) ? 1u : 0u;
     pthread_mutex_unlock(&g_linux_a11y_mu);

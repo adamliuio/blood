@@ -2,6 +2,7 @@
 #import "BloodApp.h"
 #import "../mac/ui_abi.h"
 #import <QuartzCore/CAMetalLayer.h>
+#include <math.h>
 
 // HostEvent on the wire: points in sixteenths, time in monotonic ns.
 enum { Tick = 1, Resize, Move, Down, Up, Scroll, Key };
@@ -24,6 +25,8 @@ enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4, Dragging = 16 };
 @property(nonatomic, weak) UITouch *finger;
 @property(nonatomic) CGPoint origin, previous;
 @property(nonatomic) BOOL dragging, controlDrag, wantsKeyboard, mirroring, suspended, retry, inFlight;
+@property(nonatomic) BOOL appearanceSent, textScaleSent, lastDark;
+@property(nonatomic) int32_t lastTextScale;
 @property(nonatomic) CGSize size;
 @property(nonatomic) CGFloat scale;
 - (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text;
@@ -275,7 +278,49 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     }
     _size = size;
     _scale = scale;
-    [self send:Resize mods:0 a:fixed(size.width) b:fixed(size.height) text:nil];
+    if ([self send:Resize mods:0 a:fixed(size.width) b:fixed(size.height) text:nil]) [self syncTraits];
+}
+
+- (int32_t)textScaleMilli {
+    CGFloat scale = 1.0;
+    if (@available(iOS 11.0, *)) {
+        UIFont *base = [UIFont systemFontOfSize:13.0];
+        UIFont *scaled = [UIFontMetrics.defaultMetrics scaledFontForFont:base];
+        if (scaled.pointSize > 0.0) scale = scaled.pointSize / 13.0;
+    }
+    if (!isfinite(scale) || scale <= 0.0) scale = 1.0;
+    scale = fmin(fmax(scale, 0.5), 3.0);
+    return (int32_t)lrint(scale * 1000.0);
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    BOOL styleChanged = !previous || previous.userInterfaceStyle != self.traitCollection.userInterfaceStyle;
+    BOOL categoryChanged = !previous || ![previous.preferredContentSizeCategory isEqualToString:self.traitCollection.preferredContentSizeCategory];
+    if (styleChanged || categoryChanged) [self syncTraits];
+}
+#pragma clang diagnostic pop
+
+// Reports system appearance and Dynamic Type at start and on trait changes, once the surface is
+// live. Failed sends stay marked dirty and retry from the next layout pass.
+- (void)syncTraits {
+    if (_suspended || !_renderer || !_handle || _inFlight || !NSThread.isMainThread || _size.width < 1 || _size.height < 1) return;
+    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+    if (!_appearanceSent || _lastDark != dark) {
+        if ([self send:UI_EV_APPEARANCE mods:0 a:(dark ? 1 : 0) b:0 text:nil]) {
+            _appearanceSent = YES;
+            _lastDark = dark;
+        }
+    }
+    int32_t scale = [self textScaleMilli];
+    if (!_textScaleSent || _lastTextScale != scale) {
+        if ([self send:UI_EV_TEXT_SCALE mods:0 a:scale b:0 text:nil]) {
+            _textScaleSent = YES;
+            _lastTextScale = scale;
+        }
+    }
 }
 
 - (void)tick:(CADisplayLink *)link {

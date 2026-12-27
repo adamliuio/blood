@@ -16,6 +16,7 @@ struct MemoEntry<Msg> {
     rtl: bool = false
     width: f32 = 0.0
     height: f32 = 0.0
+    text_scale: f32 = 1.0
     reads_viewport: bool = false
     reads_hover: bool = false
     reads_measure: bool = false
@@ -671,6 +672,7 @@ priv fn View.begin_memo_slot<Msg: std.Clone>(mut v: View<Msg>, parent: u32, i: u
         && v.memo.entries[i].in_overlay == in_ov
         && v.memo.entries[i].window == v.window
         && v.memo.entries[i].width == v.vw && v.memo.entries[i].height == v.vh
+        && v.memo.entries[i].text_scale == v.text_scale
         && (!v.memo.entries[i].reads_hover || v.memo.entries[i].hovered == v.hovered)
         && (!v.memo.entries[i].reads_measure
             || (v.memo.entries[i].measure_font_epoch == v.measure.font_epoch
@@ -711,6 +713,7 @@ priv fn View.begin_memo_slot<Msg: std.Clone>(mut v: View<Msg>, parent: u32, i: u
         v.memo.entries[i].window = v.window
         v.memo.entries[i].width = v.vw
         v.memo.entries[i].height = v.vh
+        v.memo.entries[i].text_scale = v.text_scale
         let start_ord = v.next_ord[v.next_ord.len() - 1]
         v.memo.recording = .Some(ui.engine.Recording { slot: i, start: ui.engine.memo_start(v, start_ord) })
     }

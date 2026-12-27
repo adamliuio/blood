@@ -160,6 +160,8 @@ pub struct Scene<Msg> {
     now_ns: u64
     shown_ns: u64
     frames: u64
+    /// Dynamic Type scale applied to scene fonts in `View.draw` (1.0 = unscaled; 0.5..3.0).
+    text_scale: f32 = 1.0
     quit: bool
     /// True iff the latest `Input.Key` ran a binding, was taken by an `on_input` handler or did
     /// something built in, so a host can leave a key nobody wanted (such as Android's Back) to the system.
@@ -430,6 +432,18 @@ pub fn Scene.invalidate<Msg>(mut w: ui.Scene<Msg>) {
     w.hover_only_paint = false
     w.staged = false
     w.pending = w.pending.join(.Rebuild { cause: .Msg })
+}
+
+/// Sets the scene's Dynamic Type font scale (clamped to 0.5..3.0; non-finite ignored). Returns true
+/// when the value changed, invalidating layout, memoized regions and the next frame. Fonts with
+/// `Font.dynamic_type == false` keep their size.
+pub fn Scene.set_text_scale<Msg>(mut w: ui.Scene<Msg>, scale: f32) -> bool {
+    if !std.f32.is_finite(scale) { return false }
+    let clean = std.num.min<f32>(std.num.max<f32>(scale, 0.5), 3.0)
+    if clean == w.text_scale { return false }
+    w.text_scale = clean
+    w.invalidate()
+    true
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood):
@@ -778,6 +792,7 @@ priv fn prepare_build_view<Msg>(mut w: Scene<Msg>) -> bool {
         && !w.draft.measure_stale() && !(w.draft.springs.moving && w.draft.springs.pref != w.motion.pref) {
         swap_draw_target(mut w)
         w.staged = false
+        w.slab.v.text_scale = w.text_scale
         let need = w.slab.v.decl.len()
         if need > w.slab.shown.ghost_cap { w.ensure_capacity(need) }
         ui.engine.ensure_sidecars(mut w.slab.v.decl, mut w.draft.decl, mut w.slab.shown, mut w.slab.prev, mut w.sidecars)
@@ -796,6 +811,7 @@ priv fn prepare_build_view<Msg>(mut w: Scene<Msg>) -> bool {
         w.slab.v.begin_with_hover(w.eph.hover)
         w.slab.v.window = w.routing.window
         w.slab.v.now_ns = w.now_ns
+        w.slab.v.text_scale = w.text_scale
         true
     }
 }
@@ -855,6 +871,8 @@ fn begin_draft<Msg>(mut w: Scene<Msg>) {
     w.draft.vw = w.slab.v.vw
     w.draft.vh = w.slab.v.vh
     w.draft.now_ns = w.now_ns
+    w.draft.text_scale = w.text_scale
+    w.slab.v.text_scale = w.text_scale
 }
 
 /// Internal to `pkg/ui`: restores a staged live `View` backed up around a scratch probe draw.
@@ -938,6 +956,8 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bo
     w.draft.take_springs(mut w.slab.v)
     w.draft.springs.probing = true
     w.draft.begin()
+    w.draft.text_scale = w.text_scale
+    w.slab.v.text_scale = w.text_scale
     w.draft.is_probe = true
     w.draft.seed_hover(w.slab.v.decl, w.eph.hover)
     let can_prune = !target.is_none()

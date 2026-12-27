@@ -19,6 +19,8 @@ pub const EV_SELECT: u32 = 256u32
 pub struct Surface<Msg> {
     window: ui.Scene<Msg>
     shell: ui.Window
+    /// Latest reported system appearance (true = dark), initialized from the starting theme.
+    appearance_dark: bool = true
     /// Hosts with their own semantic projection can skip the UIKit wire format.
     platform_semantics: bool = true
     priv last_a11y_focus: ui.Id = ui.Id.none()
@@ -36,7 +38,40 @@ pub fn Surface.new<Msg>(capacity: u64, theme: ui.tokens.Theme) -> Surface<Msg> {
     Surface<Msg> {
         window: ui.Scene.open<Msg>(capacity, 1.0, 1.0)
         shell: ui.Window.headless(theme)
+        appearance_dark: match theme {
+            .Dark => true
+            .Light => false
+        }
     }
+}
+
+/// Latest reported system appearance: true for dark, false for light.
+pub fn Surface.is_dark<Msg>(s: Surface<Msg>) -> bool { s.appearance_dark }
+
+/// Current scene Dynamic Type scale (1.0 = default; set by `EV_TEXT_SCALE`).
+pub fn Surface.text_scale<Msg>(s: Surface<Msg>) -> f32 { s.window.text_scale }
+
+/// Routes a host event and applies iOS system trait events first: `EV_APPEARANCE` updates the
+/// surface theme and `is_dark`, and `EV_TEXT_SCALE` updates the scene font scale. Other events
+/// go to [[ui.ios.route]]. Apps opt into both by calling this instead of `ui.ios.route`.
+pub fn Surface.route<A: ui.App<Msg>, Msg: std.Clone>(mut s: Surface<Msg>, mut app: A, ev: ui.engine.HostEvent) {
+    if ev.kind == ui.EV_APPEARANCE {
+        s.appearance_dark = ev.a != 0
+        let changed = match s.shell.core.theme {
+            .Dark => !s.appearance_dark
+            .Light => s.appearance_dark
+        }
+        if changed {
+            s.shell.core.theme = if s.appearance_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+            s.window.invalidate()
+        }
+        return
+    }
+    if ev.kind == ui.EV_TEXT_SCALE {
+        let _ = ui.Scene.set_text_scale(mut s.window, ev.a.to_f32() / 1000.0)
+        return
+    }
+    ui.ios.route(mut s.window, mut app, ev)
 }
 
 /// Clears any active press, drag, or `on_input` pointer capture without invoking callbacks.
@@ -146,6 +181,11 @@ priv fn should_blur_on_tap_up<Msg>(w: ui.Scene<Msg>, ev: ui.engine.HostEvent) ->
 }
 
 pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.engine.HostEvent) {
+    if ev.kind == ui.EV_TEXT_SCALE {
+        let _ = ui.Scene.set_text_scale(mut w, ev.a.to_f32() / 1000.0)
+        return
+    }
+    if ev.kind == ui.EV_APPEARANCE { return }
     if !ui.engine.route_event_tick(ev, mut w, mut app) { return }
     if ev.kind == EV_SELECT { select_utf16(mut w, ev.a, ev.b); return }
     // EV_BLUR decodes to Input.Cancel below; clear_held_touch preserves grip while captured/pressed.
@@ -191,6 +231,11 @@ pub fn route_with<A, Msg: std.Clone + std.Storable>(
     draw: |A, mut ui.View<Msg>| -> () from { draw },
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
 ) {
+    if ev.kind == ui.EV_TEXT_SCALE {
+        let _ = ui.Scene.set_text_scale(mut w, ev.a.to_f32() / 1000.0)
+        return
+    }
+    if ev.kind == ui.EV_APPEARANCE { return }
     if !ui.engine.route_event_tick_with(ev, mut w, mut app, draw, on) { return }
     if ev.kind == EV_SELECT { select_utf16(mut w, ev.a, ev.b); return }
     // EV_BLUR decodes to Input.Cancel below; clear_held_touch preserves grip while captured/pressed.

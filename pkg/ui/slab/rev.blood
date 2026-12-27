@@ -416,7 +416,8 @@ impl ui.Stamp for ui.Font {
         let h = ui.stamp_mix(h, ui.Stamp.stamp(v.tabular_digits))
         let h = ui.stamp_mix(h, ui.Stamp.stamp(v.letter_spacing))
         let h = ui.stamp_mix(h, ui.Stamp.stamp(v.glyph_aa))
-        ui.stamp_mix(h, ui.Stamp.stamp(v.glyph_gamma))
+        let h = ui.stamp_mix(h, ui.Stamp.stamp(v.glyph_gamma))
+        ui.stamp_mix(h, ui.Stamp.stamp(v.dynamic_type))
     }
 }
 

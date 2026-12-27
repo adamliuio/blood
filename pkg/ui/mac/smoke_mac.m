@@ -1071,57 +1071,72 @@ static bool verify_measure_key_face_mask(void) {
     const uint64_t n_len = sizeof(narrow) - 1u;
     const uint64_t s_len = sizeof(sample) - 1u;
     const uint32_t tnum = 512u << 8;
-    const uint32_t all_bits = 0x7ff00u;
+    const uint32_t track160 = 160u << 8;
+    const uint32_t neg160 = (160u | 1024u) << 8;
+    const float track_each = (160.0f / 4096.0f) * 14.0f; // 0.546875 pt at 14 pt
 
-    // Cold-cache measurement with feature bits must select slot 4 (mono), not slot 0 (sans).
-    float w_mono_all = ui_metal_measure_text(m, narrow, n_len, 14.0f, 4u | all_bits, NULL, 0);
-    float w_mono_cached = 0.0f;
-    bool hit_mono = ui_metal_measure_text_cached(m, narrow, n_len, 14.0f, 4u | tnum,
-                                                 &w_mono_cached);
-    float w_prop_miss = 0.0f;
-    bool miss_prop = !ui_metal_measure_text_cached(m, narrow, n_len, 14.0f, 0u | tnum,
-                                                   &w_prop_miss);
+    // Feature bits above the 8-bit face slot select the slot AND apply tracking/tnum in CoreText.
     float w_mono = ui_metal_measure_text(m, narrow, n_len, 14.0f, 4u, NULL, 0);
     float w_prop = ui_metal_measure_text(m, narrow, n_len, 14.0f, 0u, NULL, 0);
+    float w_mono_track = ui_metal_measure_text(m, narrow, n_len, 14.0f, 4u | track160, NULL, 0);
+    float w_mono_neg = ui_metal_measure_text(m, narrow, n_len, 14.0f, 4u | neg160, NULL, 0);
+    float w_mono_tnum = ui_metal_measure_text(m, narrow, n_len, 14.0f, 4u | tnum, NULL, 0);
+
+    // Cache keys include feature bits: the tracked measurement hits its own entry, while a
+    // different feature key is a miss until measured.
+    float w_mono_cached = 0.0f;
+    bool hit_mono = ui_metal_measure_text_cached(m, narrow, n_len, 14.0f, 4u | track160, &w_mono_cached);
+    float w_prop_miss = 0.0f;
+    bool miss_prop = !ui_metal_measure_text_cached(m, narrow, n_len, 14.0f, 0u | track160, &w_prop_miss);
+    float w_prop_track = ui_metal_measure_text(m, narrow, n_len, 14.0f, 0u | track160, NULL, 0);
     float w_prop_cached = 0.0f;
-    bool hit_prop = ui_metal_measure_text_cached(m, narrow, n_len, 14.0f, 0u | 0x100u,
-                                                 &w_prop_cached);
+    bool hit_prop = ui_metal_measure_text_cached(m, narrow, n_len, 14.0f, 0u | track160, &w_prop_cached);
 
-    // Custom family weight clamping and missing-file fallback must also use the masked slot.
+    // Custom family weight clamping and missing-file fallback must also use the masked slot and
+    // apply feature bits (tracking widens; tnum leaves letters unchanged).
     float w_fam_reg = ui_metal_measure_text(m, sample, s_len, 14.0f, 0u, fam, sizeof(fam) - 1u);
-    float w_fam_feat = ui_metal_measure_text(m, sample, s_len, 14.0f, 0u | tnum,
-                                             fam, sizeof(fam) - 1u);
+    float w_fam_track = ui_metal_measure_text(m, sample, s_len, 14.0f, 0u | track160, fam, sizeof(fam) - 1u);
+    float w_fam_tnum = ui_metal_measure_text(m, sample, s_len, 14.0f, 0u | tnum, fam, sizeof(fam) - 1u);
     float w_fam_bold = ui_metal_measure_text(m, sample, s_len, 14.0f, 3u, fam, sizeof(fam) - 1u);
-    float w_miss_mono = ui_metal_measure_text(m, narrow, n_len, 14.0f, 4u | tnum,
-                                              missing, sizeof(missing) - 1u);
+    float w_miss_mono = ui_metal_measure_text(m, narrow, n_len, 14.0f, 4u | tnum, missing, sizeof(missing) - 1u);
 
-    // Field offsets must mask u32 feature bits and reject values above UINT32_MAX.
+    // Field offsets apply tracking/tnum from feature bits while masking them off the face slot.
     static const uint64_t stops[4] = { 0u, 2u, 4u, 8u };
-    float xs_mono[4] = { 0 }, xs_mono_feat[4] = { 0 };
-    float xs_prop[4] = { 0 }, xs_prop_feat[4] = { 0 }, xs_bad[4] = { 0 };
+    float xs_mono[4] = { 0 }, xs_track[4] = { 0 }, xs_tnum[4] = { 0 };
+    float xs_prop[4] = { 0 }, xs_prop_track[4] = { 0 }, xs_bad[4] = { 0 };
     bool fo_ok = ui_metal_field_offsets(m, narrow, n_len, 14.0f, 4u, stops, 4u, xs_mono, 4u) == 4u
-        && ui_metal_field_offsets(m, narrow, n_len, 14.0f, 4u | all_bits, stops, 4u,
-                                  xs_mono_feat, 4u) == 4u
+        && ui_metal_field_offsets(m, narrow, n_len, 14.0f, 4u | track160, stops, 4u,
+                                  xs_track, 4u) == 4u
+        && ui_metal_field_offsets(m, narrow, n_len, 14.0f, 4u | tnum, stops, 4u,
+                                  xs_tnum, 4u) == 4u
         && ui_metal_field_offsets(m, narrow, n_len, 14.0f, 0u, stops, 4u, xs_prop, 4u) == 4u
-        && ui_metal_field_offsets(m, narrow, n_len, 14.0f, 0u | 0x100u, stops, 4u,
-                                  xs_prop_feat, 4u) == 4u
+        && ui_metal_field_offsets(m, narrow, n_len, 14.0f, 0u | track160, stops, 4u,
+                                  xs_prop_track, 4u) == 4u
         && ui_metal_field_offsets(m, narrow, n_len, 14.0f, (uint64_t)UINT32_MAX + 1uLL,
                                   stops, 4u, xs_bad, 4u) == 0u
         && fabsf(xs_mono[3] - xs_prop[3]) > 1.0f;
     for (size_t i = 0; i < 4u && fo_ok; i++) {
-        fo_ok = xs_mono_feat[i] == xs_mono[i] && xs_prop_feat[i] == xs_prop[i];
+        fo_ok = xs_tnum[i] == xs_mono[i]
+             && (i == 0u || xs_track[i] > xs_mono[i])
+             && (i == 0u || xs_prop_track[i] > xs_prop[i]);
     }
 
     bool ok = isfinite(w_mono) && w_mono > 0.0f && fabsf(w_mono - w_prop) > 1.0f
-        && w_mono_all == w_mono && hit_mono && w_mono_cached == w_mono
-        && miss_prop && hit_prop && w_prop_cached == w_prop
+        && fabsf((w_mono_track - w_mono) - 8.0f * track_each) < 0.05f
+        && fabsf((w_mono_neg - w_mono) + 8.0f * track_each) < 0.05f
+        && fabsf(w_mono_tnum - w_mono) < 0.01f
+        && hit_mono && w_mono_cached == w_mono_track
+        && miss_prop && hit_prop && w_prop_cached == w_prop_track
         && isfinite(w_fam_reg) && fabsf(w_fam_bold - w_fam_reg) > 0.5f
-        && w_fam_feat == w_fam_reg && w_miss_mono == w_mono && fo_ok;
+        && w_fam_track > w_fam_reg + 5.0f
+        && isfinite(w_fam_tnum) && w_fam_tnum > 0.0f
+        && fabsf(w_miss_mono - w_mono_tnum) < 0.01f && fo_ok;
     if (!ok) {
-        fprintf(stderr, "measure_key_face_mask failed: mono=%f all=%f cached=%f(%d) prop=%f "
-                "miss=%d hitp=%d(%f) fam=%f/%f/%f miss_mono=%f fo=%d\n",
-                w_mono, w_mono_all, w_mono_cached, hit_mono, w_prop, miss_prop, hit_prop,
-                w_prop_cached, w_fam_reg, w_fam_feat, w_fam_bold, w_miss_mono, fo_ok);
+        fprintf(stderr, "measure_key_face_mask failed: mono=%f track=%f neg=%f tnum=%f cached=%f(%d) "
+                "prop=%f miss=%d hitp=%d(%f) fam=%f/%f/%f/%f miss_mono=%f fo=%d\n",
+                w_mono, w_mono_track, w_mono_neg, w_mono_tnum, w_mono_cached, hit_mono,
+                w_prop, miss_prop, hit_prop, w_prop_cached,
+                w_fam_reg, w_fam_track, w_fam_tnum, w_fam_bold, w_miss_mono, fo_ok);
     }
     ui_metal_destroy(m);
     return ok;
