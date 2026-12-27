@@ -4433,3 +4433,34 @@ test "exposed non-scalar slots stay lazily cleared across opaque diamonds under 
     assert inf_bs.blocks[3].insts[2].op is .BufSlice { bounds: .Proved, .. }
     assert vdw_err(types, inf_bs) is .None
 }
+
+test "infeasible Mode.Check branch does not leak lazy_roots into LoopMask.Slot" {
+    let types = vdw_types()
+    // Slots: 0 s (u64), 1 x (u64), 2 p (u64), 3 cond (bool), 4 sink (u64).
+    let slots: Vec<compiler.BirSlot> = [vdw_slot(0, 3), vdw_slot(1, 3), vdw_slot(2, 3), vdw_slot(3, 1), vdw_slot(4, 3)]
+    let regs: Vec<u32> = [0, 3, 3, 3, 3, 1, 1, 3, 1, 3, 3, 3, 3, 3, 1, 3, 1, 3, 0, 0]
+    let f = vdw_fn(slots, regs, [
+        vdw_blk(0, [
+            vdw_u64(1, 0), vdw_u64(2, 1), vdw_u64(3, 10),
+            vdw_inst(.Call { dst: 0, callee: 99, args: [.ByPlace { place: vdw_place(0), convention: .Inout }] }),
+            vdw_inst(.StorePlace { place: vdw_place(1), src: 1 }),
+            vdw_lc_ld(4, 2), vdw_lc_cmp(5, .Eq, 4, 1),
+        ], vdw_br(5, 1, 9)),
+        vdw_blk(1, [vdw_lc_cmp(6, .Gt, 4, 1)], vdw_br(6, 2, 3)),
+        vdw_blk(2, [vdw_lc_ld(7, 0), vdw_inst(.StorePlace { place: vdw_place(4), src: 7 })], vdw_jmp(3)),
+        vdw_blk(3, [], vdw_jmp(4)),
+        vdw_blk(4, [vdw_lc_ld(8, 3)], vdw_br(8, 5, 6)),
+        vdw_blk(5, [
+            vdw_lc_ld(9, 1), vdw_lc_cmp(10, .BitXor, 9, 2),
+            vdw_lc_ld(11, 0), vdw_lc_cmp(12, .BitAnd, 10, 11),
+            vdw_inst(.StorePlace { place: vdw_place(1), src: 12 }),
+        ], vdw_jmp(4)),
+        vdw_blk(6, [vdw_lc_ld(13, 0), vdw_lc_cmp(14, .Eq, 13, 1)], vdw_br(14, 7, 9)),
+        vdw_blk(7, [vdw_lc_ld(15, 1), vdw_lc_cmp(16, .Gt, 15, 1)], vdw_br(16, 8, 9)),
+        vdw_blk(8, [vdw_lc_cmp(17, .IntDivChecked, 3, 15), vdw_unit(18)], .Return { value: 18, origin: .None }),
+        vdw_blk(9, [vdw_unit(19)], .Return { value: 19, origin: .None }),
+    ])
+    let inf = infer_bir(types, f)
+    assert inf.blocks[8].insts[0].op is .Binary { op: .IntDivNonZero, .. }
+    assert vdw_err(types, inf) is .None
+}

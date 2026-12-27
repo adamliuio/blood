@@ -62,6 +62,7 @@ pub struct BirPool {
     priv allow_wrap_upgrade: bool = true
     priv elem_collect: bool = false
     priv suppress_fail: bool = false
+    priv in_infeasible: bool = false
     priv slot_elem_cand: Vec<ElemCand> = []
     priv elem_acc: Vec<ElemAcc> = []
     priv slot_elem_span: Vec<Option<Span>> = []
@@ -726,7 +727,9 @@ priv fn vb_clear_slot(pool: BirPool, mut env: BirEnv, slot: u32, gen: u32) {
 /// generation. Call only from mode-independent transfer, join, and loop-header paths so
 /// `Mode.Infer` and `Mode.Check` keep identical `slot_val` presence; the one exception is
 /// `vb_wrap_step_safe` (via `vb_head_inv_aff`), which runs only when `checked == false` and is
-/// guarded by `walk_bir_cfg_pass`'s `Mode.Check` replay on wrap upgrades.
+/// guarded by `walk_bir_cfg_pass`'s `Mode.Check` replay on wrap upgrades. Skips inserting into
+/// `pool.lazy_roots` while `pool.in_infeasible` is true so dead `Mode.Check` subtrees cannot leak
+/// memoized roots to feasible blocks.
 @inline
 priv fn vb_ensure_slot(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, slot: u32) {
     let si = slot.to_u64()
@@ -742,7 +745,7 @@ priv fn vb_ensure_slot(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction
         prev
     } else {
         let fresh = vb_mint_slot_root(types, f, mut pool, mut env, si)
-        pool.lazy_roots.insert(key, fresh)
+        if !pool.in_infeasible { pool.lazy_roots.insert(key, fresh) }
         fresh
     }
     // `vb_clear_slot` already cleared `slot_bool` and stamped `slot_ep` at the clear point.

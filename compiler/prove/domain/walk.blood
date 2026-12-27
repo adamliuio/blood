@@ -519,7 +519,7 @@ priv fn vb_finish_join(cfg: BirCfg, at: u64, mut st: BirWalkState) {
 priv fn vb_mark_subtree_dead(cfg: BirCfg, mode: Mode, at: u64, mut st: BirWalkState) {
     let stack: Vec<u64> = [at]
     let nb = cfg.nb.to_u64()
-    if mode is Mode.Infer { compiler.ensure_vec(mut st.dead_block, nb, false) } else { compiler.ensure_vec(mut st.infeasible_block, nb, false) }
+    if mode is .Infer { compiler.ensure_vec(mut st.dead_block, nb, false) } else { compiler.ensure_vec(mut st.infeasible_block, nb, false); st.pool.in_infeasible = true }
     while stack.len() > 0 {
         let cur = stack[stack.len() - 1]; stack.truncate(stack.len() - 1)
         if cur >= nb { continue }
@@ -699,6 +699,7 @@ priv fn vb_walk_block_body(
     mut env: BirEnv,
     mut st: BirWalkState,
 ) -> bool fails { ProofInvalid } {
+    st.pool.in_infeasible = at < st.infeasible_block.len() && st.infeasible_block[at]
     vb_finish_join(cfg, at, mut st)
     vb_sync_ranges(st.pool, mut env)
     if parent is Option.Some { value: p } {
@@ -882,6 +883,7 @@ priv fn vb_walk_joined(
     mut j_env: BirEnv,
     mut st: BirWalkState,
 ) -> bool {
+    st.pool.in_infeasible = child < st.infeasible_block.len() && st.infeasible_block[child]
     let nb = f.blocks.len(); let ns = f.slots.len()
     let dmark = dom_between_with(nb, cfg.pred_off, cfg.pred_from, Option.Some { value: at }, child, mut st.pool.sc)
     let is_cycle = child < nb && st.pool.sc.dom_stamp.get(child) == dmark
