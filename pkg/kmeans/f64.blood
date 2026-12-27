@@ -4,7 +4,7 @@ namespace kmeans
 /// Centroids as the `f64` kernels read them: `rows` row-major for wide rows, plus `cols`
 /// (feature-major, `k` padded to `kp` with `+inf`) when narrow rows compare four centroids per
 /// vector instead.
-pub struct Cent64 {
+priv struct Cent64 {
     priv k: u64
     priv d: u64
     priv rows: Vec<f64>
@@ -19,7 +19,9 @@ pub struct Cent64 {
 /// two-chain column groups: columns win to 24 features, tie at 32).
 priv const NARROW_DIMS_F64: u64 = 24
 
-pub fn Cent64.from(rows: [f64], k: u64, d: u64, metric: Metric, iteration: u64) -> Cent64 fails { Error } {
+priv fn cent64_from(
+    rows: [f64], k: u64, d: u64, metric: Metric, iteration: u64,
+) -> Cent64 fails { Error } {
     let CentLayout { kp, col_len, hist, .. } = check_cent_layout(rows.len(), k, d, metric, NARROW_DIMS_F64)?
     let cols: Vec<f64> = Vec.filled(col_len, std.f64.INFINITY)
     if kp > 0 && d > 0 {
@@ -668,7 +670,7 @@ priv fn minibatch_f64(
 priv struct Plan64 { priv c: Cent64, priv scr: Vec<f64> = [], priv guard: f64 = 0.0 }
 
 priv fn plan_lloyd_f64(rows: [f64], s: Shape, metric: Metric, iteration: u64, try_interiors: bool, screen: bool, bound: f64, prev: f64) -> Plan64 fails { Error } {
-    let c = Cent64.from(rows, s.k, s.d, metric, iteration)?
+    let c = cent64_from(rows, s.k, s.d, metric, iteration)?
     if try_interiors && c.kp == 0 { c.radii = interiors_f64(c, prev, s.n) }
     let (scr, guard): (Vec<f64>, f64) = if screen && c.radii.len() == 0 { build_screen_f64(c.rows.view_of(), c.k, c.d, bound, prev, s.n) } else { ([], 0.0) }
     Plan64 { c, scr, guard }
@@ -693,10 +695,10 @@ priv impl Kernel<Plan64> for f64 {
     }
     @inline fn seed_block_euc(x: [f64], d: u64, cr: [f64], narrow: bool, first: bool, mut b: Block) { seed_block_euc_f64(x, d, cr, narrow, first, mut b) }
     @inline fn make_plan(_z: f64, rows: [f64], k: u64, d: u64, metric: Metric, iteration: u64, _pack_cols: bool) -> Plan64 fails { Error } {
-        Plan64 { c: Cent64.from(rows, k, d, metric, iteration)? }
+        Plan64 { c: cent64_from(rows, k, d, metric, iteration)? }
     }
     @inline fn plan_assign(rows: [f64], x: [f64], s: Shape, metric: Metric, iteration: u64) -> Plan64 fails { Error } {
-        let c = Cent64.from(rows, s.k, s.d, metric, iteration)?
+        let c = cent64_from(rows, s.k, s.d, metric, iteration)?
         let (scr, guard) = init_screen_f64(c, x, s)
         Plan64 { c, scr, guard }
     }

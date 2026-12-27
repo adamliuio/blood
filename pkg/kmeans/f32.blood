@@ -4,7 +4,7 @@ namespace kmeans
 /// Centroids as the `f32` kernels read them, narrowed from the `f64` copy the fit keeps: `rows` row-major for wide rows, plus `cols`
 /// (feature-major, `k` padded to `kp` with `+inf`) when narrow rows compare four centroids per
 /// vector instead.
-pub struct Cent32 {
+priv struct Cent32 {
     priv k: u64
     priv d: u64
     priv rows: Vec<f32>
@@ -17,7 +17,9 @@ pub struct Cent32 {
     priv radii: Vec<f32>
 }
 
-pub fn Cent32.from(rows: [f64], k: u64, d: u64, metric: Metric, iteration: u64) -> Cent32 fails { Error } {
+priv fn cent32_from(
+    rows: [f64], k: u64, d: u64, metric: Metric, iteration: u64,
+) -> Cent32 fails { Error } {
     let CentLayout { expected, kp, col_len, hist } = check_cent_layout(rows.len(), k, d, metric, NARROW_DIMS_F32)?
     let narrowed: Vec<f32> = Vec.with_capacity(expected)
     for v in rows {
@@ -867,7 +869,7 @@ priv fn pack_plan_f32(move c: Cent32, allow_cols8: bool, move scr: Vec<f32>, gua
 }
 
 priv fn plan_lloyd_f32(rows: [f64], s: Shape, metric: Metric, iteration: u64, try_interiors: bool, screen: bool, bound: f64, prev: f64) -> Plan32 fails { Error } {
-    let c = Cent32.from(rows, s.k, s.d, metric, iteration)?
+    let c = cent32_from(rows, s.k, s.d, metric, iteration)?
     if try_interiors && c.kp == 0 { c.radii = interiors(c, prev, s.n) }
     let scr: Vec<f32> = []; let guard: f32 = 0.0
     if screen && c.radii.len() == 0 {
@@ -892,11 +894,11 @@ priv impl Kernel<Plan32> for f32 {
     }
     @inline fn seed_block_euc(x: [f32], d: u64, cr: [f32], narrow: bool, first: bool, mut b: Block) { seed_block_euc_f32(x, d, cr, narrow, first, mut b) }
     @inline fn make_plan(_z: f32, rows: [f64], k: u64, d: u64, metric: Metric, iteration: u64, pack_cols: bool) -> Plan32 fails { Error } {
-        let c = Cent32.from(rows, k, d, metric, iteration)?
+        let c = cent32_from(rows, k, d, metric, iteration)?
         if pack_cols { pack_plan_f32(move c, true, [], 0.0) } else { Plan32 { c } }
     }
     @inline fn plan_assign(rows: [f64], x: [f32], s: Shape, metric: Metric, iteration: u64) -> Plan32 fails { Error } {
-        let c = Cent32.from(rows, s.k, s.d, metric, iteration)?
+        let c = cent32_from(rows, s.k, s.d, metric, iteration)?
         let (scr, guard) = init_screen_f32(c, x, s)
         pack_plan_f32(move c, s.n > 0, move scr, guard)
     }
