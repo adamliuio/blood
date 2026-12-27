@@ -154,7 +154,7 @@ priv fn profile_collect_rss_and_samples(req: ProfileRequest, bin: str, args: Vec
 priv struct ProfOutcome { priv failure: Option<ProfileFailure>, priv exit_code: u8, priv allow_save: bool, priv saved: Option<str>, priv compare: Option<ProfileCompare> }
 
 /// Evaluates run failures, finalizes the exit code, and compares/saves the receipt.
-priv fn profile_finalize_and_save_receipt(req: ProfileRequest, pt: ProfileTarget, summary_opt: Option<ProfileSummary>, ck_opt: Option<u64>, duel_opt: Option<ProfileDuel>, thr_opt: Option<ProfileThreadSweep>, sums_opt: Option<Map<str, u64>>, baseline: Option<ProfileReceipt>, sample_failure: Option<ProfileFailure>, exit_code: u8, sample_lines: bool, want_sample: bool, fmt: blood.diag.RenderFormat, receipt_root: str = "", receipt_entry: str = "") -> Result<ProfOutcome, blood.diag.Rendered> needs { std.os.Libc } {
+priv fn profile_finalize_and_save_receipt(req: ProfileRequest, pt: ProfileTarget, summary_opt: Option<ProfileSummary>, ck_opt: Option<u64>, duel_opt: Option<ProfileDuel>, thr_opt: Option<ProfileThreadSweep>, sums_opt: Option<Map<str, u64>>, baseline: Option<ProfileReceipt>, sample_failure: Option<ProfileFailure>, exit_code: u8, sample_lines: bool, want_sample: bool, fmt: blood.diag.RenderFormat, receipt_root: str = "", save_entry: str = "", compare_entry: str = "") -> Result<ProfOutcome, blood.diag.Rendered> needs { std.os.Libc } {
     let failure: Option<ProfileFailure> = .None
     if summary_opt is .Some(sum) { failure = prof_run_failure_with(sum.run_results, ck_opt, "Blood", req.allow_exit, req.no_checksum) }
     if duel_opt is .Some(dl) && failure is .None && (dl.verdict == "FAILED_RUN" || dl.verdict == "CHECKSUM_MISMATCH") {
@@ -182,13 +182,14 @@ priv fn profile_finalize_and_save_receipt(req: ProfileRequest, pt: ProfileTarget
     let cmp_opt: Option<ProfileCompare> = Option<ProfileCompare>.None
     if summary_opt is .Some(sum) && (req.save is .Some || req.compare is .Some) && !(sample_lines && req.save is .Some) && !(want_sample && req.compare is .Some) {
         let rec = profile_make_receipt(pt, sum, req, run_failure, duel_opt, thr_opt)
-        if receipt_entry != "" { rec.entry = receipt_entry.clone() }
         if req.compare is .Some(tag) && baseline is .Some(base) {
+            if compare_entry != "" { rec.entry = compare_entry.clone() }
             let judged = profile_judge_compare_with(tag, base, rec, req.no_checksum)
             cmp_opt = Option.Some(judged.0)
             if judged.1 > out_exit { out_exit = judged.1 }
         }
         if req.save is .Some(tag) && allow_save {
+            rec.entry = if save_entry != "" { save_entry.clone() } else { pt.entry.clone() }
             let path = profile_resolve_receipt_in(receipt_root, tag)
             let wrote = try { profile_save_receipt_jsonl(path, rec)?; Option<i32>.None } catch { std.os.Errno { code } => Option<i32>.Some(code) }
             if wrote is .Some(ec) { return Result.Err(prof_k2_error("save_failed", "cannot write ${path} (errno $ec)", fmt)) }
@@ -260,6 +261,27 @@ priv fn prof_bin_receipt_entry(proot: str, bin: str) -> str needs { std.os.Libc 
     prof_bin_receipt_entry_in(flavor, proot, std.path.join_in(flavor, phys_parent, leaf))
 }
 
+/// Receipt entry key for one `--bin` `--save` or `--compare` target: preserves an explicit
+/// programmatic `req.entry` label (distinct from `bin_raw`, which `cli_parse` copies into
+/// `req.entry`), otherwise canonicalizes `bin`'s parent via [[prof_bin_receipt_entry]] and strips
+/// `receipt_root` only for bare-tag receipts stored under `<root>/.blood/profile/`.
+priv fn prof_bin_receipt_key(
+    target: Option<str>,
+    receipt_root: Option<str>,
+    req_entry: str,
+    bin_raw: str,
+    bin: str,
+) -> str needs { std.os.Libc } {
+    let .Some(raw) = target else { return "" }
+    if req_entry != "" && req_entry != bin_raw { return req_entry.clone() }
+    let strip_root = if profile_resolve_receipt_path(raw) != raw {
+        match receipt_root { .Some(r) => r.clone(), .None => "" }
+    } else {
+        ""
+    }
+    prof_bin_receipt_entry(strip_root, bin)
+}
+
 /// Standalone `blood profile --bin PATH`: profiles an already-built executable (e.g. built with
 /// `--release --lto=full --pgo=use`) without opening a `.blood` store or rebuilding. Supports
 /// timed runs, `--against`, `--threads`, `--alloc` (via `BLOOD_PROFILE_STATS_FD` + caller-frame
@@ -311,7 +333,9 @@ pub fn profile_bin_standalone(req: ProfileRequest, emit_hash: str, fmt: blood.di
             return prof_k2_error("invalid_request", "--folded cannot overwrite the input --bin executable", fmt)
         }
     }
-    let receipt_root: Option<str> = if !is_samply && (eff_req.save is .Some || eff_req.compare is .Some) {
+    let save_bare = eff_req.save is .Some(t) && profile_resolve_receipt_path(t) != t
+    let cmp_bare = eff_req.compare is .Some(t) && profile_resolve_receipt_path(t) != t
+    let receipt_root: Option<str> = if !is_samply && (save_bare || cmp_bare) {
         let disk = blood.drive_core.system_disk()
         let probe_dir = if cwd != "" { cwd.clone() } else { "." }
         query_v2_cwd_root_from(mut disk, probe_dir)
@@ -319,10 +343,8 @@ pub fn profile_bin_standalone(req: ProfileRequest, emit_hash: str, fmt: blood.di
         .None
     }
     let receipt_base = match receipt_root { .Some(r) => r.clone(), .None => "" }
-    let receipt_entry = match receipt_root {
-        .Some(proot) => prof_bin_receipt_entry(proot, bin)
-        .None => entry_lbl.clone()
-    }
+    let save_entry = if is_samply { "" } else { prof_bin_receipt_key(eff_req.save, receipt_root, req.entry, bin_raw, bin) }
+    let cmp_entry = if is_samply { "" } else { prof_bin_receipt_key(eff_req.compare, receipt_root, req.entry, bin_raw, bin) }
     if is_samply {
         let is_json = fmt is blood.diag.RenderFormat.Json
         let is_tty = !is_json && provide { std.sys.SystemStdio } { std.sys.Stdio.is_tty(1i32) }
@@ -332,7 +354,7 @@ pub fn profile_bin_standalone(req: ProfileRequest, emit_hash: str, fmt: blood.di
             }
         }
     } else if eff_req.save is Option.Some(tag) {
-        let rpath = if profile_resolve_receipt_path(tag) != tag {
+        let rpath = if save_bare {
             let .Some(proot) = receipt_root else {
                 return prof_k2_error("invalid_request", "bare --save tag '$tag' requires a Blood project directory (package.blood or workspace.blood); pass an explicit path (e.g. --save ./${tag}.jsonl)", fmt)
             }
@@ -364,7 +386,7 @@ pub fn profile_bin_standalone(req: ProfileRequest, emit_hash: str, fmt: blood.di
         }
         .None => (ProfBinSizes { binary_bytes: st.len, text_bytes: 0u64, stripped_bytes: 0u64 }, "")
     }
-    let baseline: Option<ProfileReceipt> = match (try prof_pin_baseline(eff_req, target_triple, cpu_name, mode_lbl, receipt_base, receipt_entry)) {
+    let baseline: Option<ProfileReceipt> = match (try prof_pin_baseline(eff_req, target_triple, cpu_name, mode_lbl, receipt_base, cmp_entry)) {
         .Ok(value) => value
         .Err(err) => return prof_pin_error_rendered(err, fmt)
     }
@@ -456,7 +478,7 @@ pub fn profile_bin_standalone(req: ProfileRequest, emit_hash: str, fmt: blood.di
         emit_hash: emit_hash.clone(), cc_digest: "", std_store: "none", std_store_ok: true,
         build_mode: mode_lbl, objects_scanned: 0u64, objdump: Option.None, checksum: ck_opt,
     }
-    let fout = match profile_finalize_and_save_receipt(eff_req, pt, summary_opt, ck_opt, duel_opt, thr_opt, sums_opt, baseline, sample_failure, exit_code, sample_lines, want_sample, fmt, receipt_base, receipt_entry) {
+    let fout = match profile_finalize_and_save_receipt(eff_req, pt, summary_opt, ck_opt, duel_opt, thr_opt, sums_opt, baseline, sample_failure, exit_code, sample_lines, want_sample, fmt, receipt_base, save_entry, cmp_entry) {
         .Ok(value) => value,
         .Err(error) => return error,
     }

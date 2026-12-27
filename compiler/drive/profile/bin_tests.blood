@@ -539,3 +539,75 @@ test "profile --bin resolves symlinked parent directories before folding dotdot"
         assert bench_canonical_dest(.Windows, "", "\\foo.jsonl") is .None
     }
 }
+
+test "profile --bin explicit-path receipts match across symlinked parents and roots without colliding" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-pbt-entry")?
+        defer {
+            let _ = try { provide { PfPosixCwd } { PfPosixCwd.chdir(saved_cwd)? } }
+            std.os.remove_all(dir) ?? ()
+        }
+        let true_bin = if std.os.target_os() == 1u8 { "/usr/bin/true" } else { "/bin/true" }
+        let ws1 = "$dir/ws1"
+        let ws2 = "$dir/ws2"
+        let outside = "$dir/outside"
+        let real_ext = "$dir/real_ext"
+        let sym_ext = "$dir/sym_ext"
+        for d in [ws1.clone(), ws2.clone(), outside.clone(), real_ext.clone()] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        std.sys.Fs.write("$ws1/package.blood", std.bytes.of_str("Package { name: \"ws1\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write("$ws2/package.blood", std.bytes.of_str("Package { name: \"ws2\", version: \"0.1.0\" }\n"))?
+        std.os.symlink(real_ext, sym_ext)?
+        std.os.symlink(true_bin, "$real_ext/app")?
+        std.os.symlink(true_bin, "$ws1/app")?
+        std.os.symlink(true_bin, "$ws2/app")?
+        let phys_ext = checkout_resolve(real_ext) ?? real_ext.clone()
+        let phys_ws1 = checkout_resolve(ws1) ?? ws1.clone()
+        let sym_app = "$sym_ext/app"
+        let ext_rec = "$dir/ext.jsonl"
+        let ws1_rec = "$dir/ws1.jsonl"
+
+        // External binary under a symlinked parent: save inside ws1, compare outside any project.
+        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(ws1)? }
+        let .Some(s_ext) = pbt_bin_req(sym_app, "--save", ext_rec) else { assert false; return }
+        assert profile_bin_standalone(s_ext, "deadbeef", .Json).code == 0
+        assert (std.sys.Fs.read_text(ext_rec) ?? "").contains("\"entry\":\"$phys_ext/app\"")
+
+        // In-workspace binary saved to an explicit path keeps its canonicalized path, not "app".
+        let .Some(s_ws1) = pbt_bin_req("./app", "--save", ws1_rec) else { assert false; return }
+        assert profile_bin_standalone(s_ws1, "deadbeef", .Json).code == 0
+        assert (std.sys.Fs.read_text(ws1_rec) ?? "").contains("\"entry\":\"$phys_ws1/app\"")
+
+        // Mixed bare --save and explicit --compare in one run uses each target's own entry key.
+        let mixed = ProfileRequest { entry: "./app", bin: .Some("./app"), runs: 1, warmup: 0, no_checksum: true, save: .Some("mixed"), compare: .Some(ws1_rec.clone()) }
+        let r_mixed = profile_bin_standalone(mixed, "deadbeef", .Json)
+        assert (r_mixed.code == 0 || r_mixed.code == 2) && r_mixed.text.contains("\"compare\":{")
+        assert (std.sys.Fs.read_text("$ws1/.blood/profile/mixed.jsonl") ?? "").contains("\"entry\":\"app\"")
+
+        // Explicit programmatic entry label distinct from --bin is preserved.
+        let lbl_rec = "$dir/lbl.jsonl"
+        let lbl_req = ProfileRequest { entry: "custom.lbl", bin: .Some("./app"), runs: 1, warmup: 0, no_checksum: true, save: .Some(lbl_rec.clone()) }
+        assert profile_bin_standalone(lbl_req, "deadbeef", .Json).code == 0
+        assert (std.sys.Fs.read_text(lbl_rec) ?? "").contains("\"entry\":\"custom.lbl\"")
+
+        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(outside)? }
+        let .Some(c_ext) = pbt_bin_req(sym_app, "--compare", ext_rec) else { assert false; return }
+        let r_ext = profile_bin_standalone(c_ext, "deadbeef", .Json)
+        assert (r_ext.code == 0 || r_ext.code == 2) && r_ext.text.contains("\"compare\":{")
+        let .Some(c_ws1_out) = pbt_bin_req("$ws1/app", "--compare", ws1_rec) else { assert false; return }
+        let r_ws1_out = profile_bin_standalone(c_ws1_out, "deadbeef", .Json)
+        assert (r_ws1_out.code == 0 || r_ws1_out.code == 2) && r_ws1_out.text.contains("\"compare\":{")
+
+        // From a second workspace: ws1/app still matches, while ws2/app does not collide.
+        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(ws2)? }
+        let .Some(c_ws1_in2) = pbt_bin_req("$ws1/app", "--compare", ws1_rec) else { assert false; return }
+        let r_ws1_in2 = profile_bin_standalone(c_ws1_in2, "deadbeef", .Json)
+        assert (r_ws1_in2.code == 0 || r_ws1_in2.code == 2) && r_ws1_in2.text.contains("\"compare\":{")
+        let .Some(c_ws2) = pbt_bin_req("./app", "--compare", ws1_rec) else { assert false; return }
+        let r_ws2 = profile_bin_standalone(c_ws2, "deadbeef", .Json)
+        assert r_ws2.code == 3 && r_ws2.text.contains("INCOMPATIBLE_BASELINE")
+    }
+}
