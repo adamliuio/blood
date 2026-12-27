@@ -102,6 +102,8 @@ pub struct CfgBuilder {
     unwinds: Vec<UnwindItem> = []
     handlers: Vec<HandlerFrame> = []
     defers: Vec<DeferTemplate> = []
+    /// Shared chained `DeferExit.Unwinding` landing pads keyed by innermost defer and destination.
+    priv unwind_pads: Vec<UnwindPad> = []
     /// The defer action being written, innermost.
     template: Option<DeferId> = Option<DeferId>.None
     ix: blood.cfg.PlaceIndex = blood.cfg.PlaceIndex {}
@@ -219,6 +221,8 @@ pub fn CfgBuilder.rollback_checkpoint(mut b: CfgBuilder, unwinds: u64, handlers:
     if b.handlers.len() > handlers { b.handlers.truncate(handlers) }
     b.cp_min_unwinds = prev_min_unwinds
     b.cp_min_handlers = prev_min_handlers
+    // Drop cached pads created across a rejected expression so its spans are never reused.
+    b.unwind_pads.clear()
 }
 
 priv fn emit_checkpoint_will_overwrite(mut b: CfgBuilder) {

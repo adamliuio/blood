@@ -288,6 +288,95 @@ priv fn emit_route_handlers(env: blood.Sigs, handlers: Vec<HandlerFrame>, want: 
     }
     Option.None
 }
+/// Final exit of a routed `DeferExit.Unwinding` failure once scopes above `depth` have unwound.
+@derive(Eq, Copy)
+priv enum UnwindDest {
+    Raise { row: u64, trace: blood.cfg.Trace }
+    Arm { to: blood.cfg.BlockId, local: blood.LocalId }
+}
+
+/// One shared unwinding landing pad for `defer_id` heading to `dest` with an error of type `ty`.
+/// Because each `DeferId` is pushed once and `UnwindItem.Scope` entries are never mutated in place,
+/// `unwinds[0..=top_d]` and outer handlers (`unwind_depth <= top_d`) are fixed for `defer_id`.
+@derive(Eq, Copy)
+priv struct UnwindPad {
+    priv defer_id: DeferId
+    priv depth: u64
+    priv ty: blood.TyId
+    priv dest: UnwindDest
+    priv entry: blood.cfg.BlockId
+}
+
+priv fn route_unwind_finish(mut b: CfgBuilder, value: blood.cfg.TempId, dest: UnwindDest) fails { blood.Unsupported } {
+    if b.is_dead() { return }
+    match dest {
+        .Raise { row, trace } => b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(row), value, trace })?
+        .Arm { to, local } => {
+            let dst = b.local(local)?
+            let _ = b.emit(blood.cfg.Op.Fill { dst, src: value })?
+            b.end(blood.cfg.Term.Goto { to })?
+        }
+    }
+}
+
+priv fn innermost_defer_from(unwinds: [UnwindItem], depth: u64) -> Option<(u64, DeferId)> {
+    let k = unwinds.len()
+    while k > depth {
+        k -= 1
+        if unwinds[k] is UnwindItem.Defer { id } { return .Some((k, id)) }
+    }
+    .None
+}
+
+/// Unwinds `b.unwinds` down to `depth` on `DeferExit.Unwinding` and finishes at `dest`. In a
+/// top-level body with no block-formal calls (so `OuterLeave` chains stay distinct), each edge
+/// closes its own inner `Scope` and `Region` items above the innermost active `Defer` and then
+/// jumps with a `BlockParam` edge arg into a chained pad shared per `(DeferId, depth, ty, dest)`,
+/// keeping defer copies `O(defers * exits)` instead of `O(defers * sites)`. `lower_joins` runs
+/// after `expand_defers` and moves the join slot out on pad entry, so loops never refill a live
+/// slot; `open_landing` stays separate so `failure_own_landings` keeps exact `from` blocks.
+priv fn route_unwind_to(mut b: CfgBuilder, depth: u64, value: blood.cfg.TempId, dest: UnwindDest) fails { blood.Unsupported } {
+    if b.is_dead() { return }
+    if b.template is .Some || b.nested || b.defers.len() == 0 || b.g.block_calls.len() != 0 {
+        emit_unwind_as(mut b, depth, DeferExit.Unwinding, [])?
+        route_unwind_finish(mut b, value, dest)?
+        return
+    }
+    let ty = b.g.temp_ty(value)
+    let popped: Vec<UnwindItem> = []
+    defer { while popped.len() != 0 { b.unwinds.push(popped.pop() ?? break) } }
+    loop (cur_val: blood.cfg.TempId = value) {
+        if b.is_dead() { break }
+        let .Some((top_d, id)) = innermost_defer_from(b.unwinds.view_of(), depth) else {
+            emit_unwind_as(mut b, depth, DeferExit.Unwinding, [])?
+            route_unwind_finish(mut b, cur_val, dest)?
+            break
+        }
+        emit_unwind_as(mut b, top_d + 1, DeferExit.Unwinding, [])?
+        if b.is_dead() { break }
+        let hit: Option<blood.cfg.BlockId> = for p in b.unwind_pads {
+            if p.defer_id == id && p.depth == depth && p.ty == ty && p.dest == dest { break .Some(p.entry) }
+        } else { .None }
+        if hit is .Some(entry) {
+            let at = b.open()
+            b.blocks[blood.Ordinal.index(at)].edge_args.push(blood.cfg.EdgeArgs { edge: 0, args: [cur_val] })
+            b.end(blood.cfg.Term.Goto { to: entry })?
+            break
+        }
+        let entry = b.new_block()
+        let param = b.temp(ty)
+        b.blocks[blood.Ordinal.index(entry)].params.push(blood.cfg.BlockParam { temp: param })
+        b.unwind_pads.push(UnwindPad { defer_id: id, depth, ty, dest, entry })
+        let at = b.open()
+        b.blocks[blood.Ordinal.index(at)].edge_args.push(blood.cfg.EdgeArgs { edge: 0, args: [cur_val] })
+        b.end(blood.cfg.Term.Goto { to: entry })?
+        while b.unwinds.len() > top_d { popped.push(b.unwinds.pop() ?? break) }
+        b.enter(entry)?
+        b.defer_run(id, DeferExit.Unwinding, [])?
+        continue(param)
+    }
+}
+
 pub fn CfgBuilder.route(mut b: CfgBuilder, env: blood.Sigs, error: blood.SlotPath, value: blood.cfg.TempId, trace: blood.cfg.Trace) fails { blood.Unsupported } {
     let want: Option<blood.Hash> = if b.handlers.len() != 0 && !error.forwarded { blood.def_at(env, error) } else { Option<blood.Hash>.None }
     if b.handlers.len() != 0 && b.open_landing(env, want, error, value, trace)? { return }
@@ -304,20 +393,19 @@ pub fn CfgBuilder.route(mut b: CfgBuilder, env: blood.Sigs, error: blood.SlotPat
             let depth = b.handlers[frame].unwind_depth
             let arm_local = b.handlers[frame].arms[arm].local
             let arm_to = b.handlers[frame].arms[arm].to
-            emit_unwind_as(mut b, depth, DeferExit.Unwinding, [])?
-            if !b.is_dead() {
-                let dst = b.local(arm_local)?
-                let _ = b.emit(blood.cfg.Op.Fill { dst, src: value })?
-                b.end(blood.cfg.Term.Goto { to: arm_to })?
-            }
+            route_unwind_to(mut b, depth, value, .Arm { to: arm_to, local: arm_local })?
         }
         blood.ErrorRoute.Raise { row } if b.template is Option.None => {
-            emit_unwind_as(mut b, 0, DeferExit.Unwinding, [])?
-            if !b.is_dead() { b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(row.to_u64()), value, trace })? }
+            route_unwind_to(mut b, 0, value, .Raise { row: row.to_u64(), trace })?
         }
         blood.ErrorRoute.Forward if b.template is Option.None && !b.nested => {
-            emit_unwind_as(mut b, 0, DeferExit.Unwinding, [])?
-            if !b.is_dead() { b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(b.g.header.fails.len() + 1), value, trace })? }
+            let row = b.g.header.fails.len() + 1
+            if !b.open_fails {
+                route_unwind_to(mut b, 0, value, .Raise { row, trace })?
+            } else {
+                emit_unwind_as(mut b, 0, DeferExit.Unwinding, [])?
+                route_unwind_finish(mut b, value, .Raise { row, trace })?
+            }
         }
         _ => {
             let row: u64 = match b.template {
@@ -329,8 +417,7 @@ pub fn CfgBuilder.route(mut b: CfgBuilder, env: blood.Sigs, error: blood.SlotPat
                     return
                 }
             }
-            emit_unwind_as(mut b, 0, DeferExit.Unwinding, [])?
-            if !b.is_dead() { b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(row), value, trace })? }
+            route_unwind_to(mut b, 0, value, .Raise { row, trace })?
         }
     }
 }
