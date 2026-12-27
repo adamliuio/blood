@@ -1,0 +1,252 @@
+/// Read-only live widget-tree inspector over a stepped `ui.Scene`.
+///
+/// `Scene.inspect_snapshot` walks the last presented frame in pre-order and pairs each declared
+/// node with its layout target, presented bounds, accumulated clip, paint/focus flags, and the
+/// matching accessibility node (name, value and role). `InspectSnapshot.to_json` serializes the
+/// snapshot as stable JSON so a development host, CLI, or remote debugger can inspect the live
+/// frame without changing app state. Reuses `ui.engine.Decl`, `Laid`, `Shown` and `Access`.
+namespace ui
+
+/// `InspectNode.flags` bits.
+pub const INSPECT_HOVER: u8 = 1u8
+pub const INSPECT_PRESS: u8 = 2u8
+pub const INSPECT_FOCUS: u8 = 4u8
+pub const INSPECT_OVERLAY: u8 = 8u8
+pub const INSPECT_CLIPPED: u8 = 16u8
+pub const INSPECT_A11Y: u8 = 32u8
+pub const INSPECT_GHOST: u8 = 64u8
+
+/// JSON-friendly rectangle mirror of `ui.Rect`.
+@derive(Eq, Copy, std.Json)
+pub struct InspectRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub fn InspectRect.from(r: ui.Rect) -> ui.InspectRect {
+    ui.InspectRect { x: r.x, y: r.y, w: r.w, h: r.h }
+}
+
+/// One live node in frame pre-order. `parent` is the parent's index in `InspectSnapshot.nodes`
+/// (`.None` at the root); `label`/`value` come from the accessibility tree when present, falling
+/// back to declared text for unlabeled leaves. `bounds` are the presented logical-point bounds,
+/// `layout` the layout target, and `clip` the accumulated clip (all zero when unclipped).
+@derive(Eq, std.Json)
+pub struct InspectNode {
+    pub order: u64
+    pub parent: Option<u64>
+    pub depth: u32
+    pub id: u64
+    pub kind: str
+    pub label: str
+    pub value: str
+    pub bounds: ui.InspectRect
+    pub layout: ui.InspectRect
+    pub clip: ui.InspectRect
+    pub flags: u8
+    pub role: i32
+    pub scroll_y: f32
+}
+
+/// One frame's read-only inspection snapshot.
+@derive(Eq, std.Json)
+pub struct InspectSnapshot {
+    pub viewport: ui.InspectRect
+    pub focus: u64
+    pub nodes: Vec<ui.InspectNode>
+}
+
+priv fn inspect_kind_slug(k: ui.engine.Kind) -> str {
+    match k {
+        ui.engine.Kind.Row { align: _ } => "row"
+        ui.engine.Kind.Col { align: _ } => "col"
+        ui.engine.Kind.Stack => "stack"
+        ui.engine.Kind.Grid { at: _, cols: _ } => "grid"
+        ui.engine.Kind.Scroll => "scroll"
+        ui.engine.Kind.List { at: _ } => "list"
+        ui.engine.Kind.Text => "text"
+        ui.engine.Kind.Button => "button"
+        ui.engine.Kind.Spacer => "spacer"
+        ui.engine.Kind.Icon => "icon"
+        ui.engine.Kind.Surface { slot: _ } => "surface"
+    }
+}
+
+priv fn inspect_decl_text(d: ui.engine.Decl, i: u64) -> str {
+    let len = d.text_len[i]
+    if len == 0u32 { return "" }
+    let all = d.bytes.view_of()
+    let from = d.text_at[i].to_u64()
+    let end = from + len.to_u64()
+    if end > all.len { return "" }
+    match (try std.bytes.to_str(all[from..end])) {
+        .Ok(value) => value
+        .Err(_) => ""
+    }
+}
+
+priv fn inspect_rect_clipped(area: ui.Rect, clip: ui.Rect) -> bool {
+    if !std.f32.is_finite(area.x) || !std.f32.is_finite(area.y) ||
+        !std.f32.is_finite(area.w) || !std.f32.is_finite(area.h) { return true }
+    if !std.f32.is_finite(clip.x) || !std.f32.is_finite(clip.y) ||
+        !std.f32.is_finite(clip.w) || !std.f32.is_finite(clip.h) { return true }
+    let tol: f32 = 0.5
+    area.x < clip.x - tol || area.y < clip.y - tol ||
+        area.x + area.w > clip.x + clip.w + tol || area.y + area.h > clip.y + clip.h + tol
+}
+
+/// Snapshot the latest presented frame of `w` without mutating it. The returned owned value may
+/// outlive the scene; nodes appear in declaration/pre-order so `parent < index` holds for every
+/// non-root node.
+pub fn Scene.inspect_snapshot<Msg>(w: ui.Scene<Msg>) -> ui.InspectSnapshot {
+    let d = w.slab.v.decl
+    let l = w.slab.laid
+    let s = w.slab.shown
+    let vp = ui.Rect.new(0.0, 0.0, w.slab.v.vw, w.slab.v.vh)
+    let focus = w.eph.focus
+    let live_len = ui.engine.Shown.live_row_len(s)
+    let n = d.len()
+    let nodes = Vec.with_capacity<ui.InspectNode>(n)
+    for i in 0..n {
+        let id = d.id[i]
+        let parent_raw = d.parent[i]
+        let parent: Option<u64> = if parent_raw == ui.NO_NODE { Option<u64>.None } else if parent_raw.to_u64() < i { Option<u64>.Some { value: parent_raw.to_u64() } } else { Option<u64>.None }
+        let depth: u32 = if parent is .Some(p) { 1u32 + inspect_depth(d, p) } else { 0u32 }
+        let bounds = if i < s.presented.len() { ui.engine.a11y_node_rect(d, s, i) } else { ui.Rect.zero() }
+        let layout = if i < l.target.len() { l.target[i] } else { ui.Rect.zero() }
+        let raw_clip = if i < s.clip.len() { s.clip[i] } else { ui.Rect.zero() }
+        let unclipped = ui.engine.is_no_clip(raw_clip)
+        let clip = if unclipped { ui.Rect.zero() } else { raw_clip }
+        let state = if i < s.state.len() { s.state[i] } else { 0u8 }
+        let overlay = if i < s.style.len() { s.style[i].overlay } else { false }
+        let a11y_node = w.a11y.node(id)
+        let flags: u8 = state & (ui.engine.HOVER | ui.engine.PRESS | ui.engine.FOCUS)
+        if id == focus && !id.is_none() { flags = flags | ui.INSPECT_FOCUS }
+        if overlay { flags = flags | ui.INSPECT_OVERLAY }
+        if !unclipped && inspect_rect_clipped(bounds, raw_clip) { flags = flags | ui.INSPECT_CLIPPED }
+        if a11y_node is .Some(_) { flags = flags | ui.INSPECT_A11Y }
+        if i >= live_len { flags = flags | ui.INSPECT_GHOST }
+        let role: i32 = if a11y_node is .Some(sem) { sem.role.raw().to_i32() } else { -1i32 }
+        let label = if id.is_none() { "" } else { ui.engine.Access.label_text(w.a11y, id) }
+        if label.len == 0u64 { label = inspect_decl_text(d, i) }
+        let value = if id.is_none() { "" } else { ui.engine.Access.value_text(w.a11y, id) }
+        if value.len == 0u64 && (d.kind[i] is ui.engine.Kind.Text) { value = "" }
+        let scroll_y = if id.is_none() { 0.0f32 } else { w.eph.scroll_of(id) }
+        nodes.push(ui.InspectNode {
+            order: i,
+            parent,
+            depth,
+            id: if id.is_none() { 0u64 } else { id.bits },
+            kind: inspect_kind_slug(d.kind[i]),
+            label,
+            value,
+            bounds: ui.InspectRect.from(bounds),
+            layout: ui.InspectRect.from(layout),
+            clip: ui.InspectRect.from(clip),
+            flags,
+            role,
+            scroll_y,
+        })
+    }
+    ui.InspectSnapshot {
+        viewport: ui.InspectRect.from(vp),
+        focus: if focus.is_none() { 0u64 } else { focus.bits },
+        nodes: move nodes,
+    }
+}
+
+priv fn inspect_depth(d: ui.engine.Decl, start: u64) -> u32 {
+    let depth: u32 = 0u32
+    let cur = start
+    let guard = 0u64
+    while cur < d.parent.len() && guard < 64u64 {
+        let p = d.parent[cur]
+        if p == ui.NO_NODE { break }
+        let pu = p.to_u64()
+        if pu >= cur { break }
+        depth = depth + 1u32
+        cur = pu
+        guard = guard + 1u64
+    }
+    depth
+}
+
+/// Stable compact JSON for the snapshot (field order matches the declarations).
+pub fn InspectSnapshot.to_json(s: ui.InspectSnapshot) -> str {
+    std.json.encode(s)
+}
+
+/// Human-readable indented tree used by CLI and test diagnostics. Includes every node with its
+/// pre-order index, id, kind, bounds, clip, flags and label; focus nodes are marked with `*`.
+pub fn InspectSnapshot.to_text(s: ui.InspectSnapshot) -> str {
+    let out = ""
+    out.push("viewport ")
+    inspect_push_rect(mut out, s.viewport)
+    out.push(" focus=0x")
+    inspect_push_hex(mut out, s.focus)
+    out.push("\n")
+    for node in s.nodes {
+        let indent: u64 = 0
+        while indent < node.depth.to_u64() { out.push("  "); indent = indent + 1u64 }
+        out.push("#")
+        out.push_u64(node.order)
+        out.push(" 0x")
+        inspect_push_hex(mut out, node.id)
+        out.push(" ")
+        out.push(node.kind)
+        if (node.flags & ui.INSPECT_FOCUS) != 0u8 { out.push("*") }
+        out.push(" bounds=")
+        inspect_push_rect(mut out, node.bounds)
+        if node.flags != 0u8 {
+            out.push(" flags=")
+            out.push_u64(node.flags.to_u64())
+        }
+        if node.role >= 0i32 {
+            out.push(" role=")
+            out.push_u64(node.role.to_u64())
+        }
+        if node.label.len > 0u64 {
+            out.push(" label=")
+            inspect_push_quoted(mut out, node.label)
+        }
+        if node.value.len > 0u64 {
+            out.push(" value=")
+            inspect_push_quoted(mut out, node.value)
+        }
+        if node.scroll_y != 0.0f32 {
+            out.push(" scroll_y=")
+            out.push_f64_trimmed(node.scroll_y.to_f64(), 2u8)
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn inspect_push_rect(mut out: str, r: ui.InspectRect) {
+    out.push_f64_trimmed(r.x.to_f64(), 2u8)
+    out.push(",")
+    out.push_f64_trimmed(r.y.to_f64(), 2u8)
+    out.push(",")
+    out.push_f64_trimmed(r.w.to_f64(), 2u8)
+    out.push(",")
+    out.push_f64_trimmed(r.h.to_f64(), 2u8)
+}
+
+priv fn inspect_push_hex(mut out: str, v: u64) {
+    let started = false
+    let shift: i32 = 60i32
+    while shift >= 0i32 {
+        let nib = ((v >> shift.to_u32()) & 0xFu64).to_u32()
+        if nib != 0u32 || started || shift == 0i32 {
+            out.push_byte(if nib < 10u32 { (48u32 + nib).to_u8() } else { (97u32 + nib - 10u32).to_u8() })
+            if !started { started = true }
+        }
+        shift = shift - 4i32
+    }
+}
+
+priv fn inspect_push_quoted(mut out: str, text: str) {
+    out.push(std.json.encode(text))
+}

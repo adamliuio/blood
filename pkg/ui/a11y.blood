@@ -1509,6 +1509,35 @@ priv fn say_text(mut out: str, bytes: Vec<u8>, at: u32, len: u32) {
     }
 }
 
+/// Decodes bytes `[at, at+len)` of `bytes` as UTF-8, or `""` when empty or out of range.
+priv fn a11y_bytes_text(bytes: Vec<u8>, at: u32, len: u32) -> str {
+    if len == 0u32 { return "" }
+    let all = bytes.view_of()
+    let from = at.to_u64()
+    let end = from + len.to_u64()
+    if end > all.len { return "" }
+    match (try std.bytes.to_str(all[from..end])) {
+        .Ok(value) => value
+        .Err(_) => ""
+    }
+}
+
+/// Accessible name text of `id` (empty when `id` is absent from the committed tree).
+pub fn Access.label_text(a: ui.engine.Access, id: ui.Id) -> str {
+    if a.node(id) is .Some(value) {
+        return a11y_bytes_text(a.curr.bytes, value.label_at, value.label_len)
+    }
+    ""
+}
+
+/// Accessible value text of `id` (empty when absent or unnamed).
+pub fn Access.value_text(a: ui.engine.Access, id: ui.Id) -> str {
+    if a.node(id) is .Some(value) {
+        return a11y_bytes_text(a.curr.bytes, value.value_at, value.value_len)
+    }
+    ""
+}
+
 /// What a screen reader says on reaching `id`, for tests: "Flag, button, checked" or
 /// "row, list item, 3 of 19"; empty when the tree has no such node.
 pub fn Access.speak(a: ui.engine.Access, id: ui.Id) -> str {

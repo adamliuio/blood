@@ -1,0 +1,101 @@
+/// Live widget-tree inspector tests: a clipped scroll view with focusable buttons, resize and
+/// Tab traversal; snapshots track ids, parent/child order, presented bounds, clip, focus and JSON.
+namespace ui.live_inspect_tests
+
+@derive(Copy)
+priv struct InspectApp { clicks: u64 = 0 }
+
+@derive(Eq, Show, Copy)
+priv enum InspectMsg { Alpha, Beta, Gamma }
+
+priv fn inspect_draw(_s: InspectApp, mut v: ui.View<InspectMsg>) {
+    let title_st = v.style(ui.Style { pad: ui.Insets.all(4.0) })
+    let scroll_st = v.style(ui.Style { pad: ui.Insets.all(4.0), border_w: 1.0 })
+    let btn_st = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+    v.col("root", ui.Box { h: ui.Sizing.Fill, gap: 6.0 }, |mut v| {
+        v.text("title", "Live inspector", title_st)
+        v.scroll("scroll", ui.Box { h: ui.Sizing.Fixed { pt: 64.0 }, style: scroll_st }, |mut v| {
+            v.button_styled("a", "Alpha", btn_st, InspectMsg.Alpha)
+            v.button_styled("b", "Beta", btn_st, InspectMsg.Beta)
+            v.button_styled("c", "Gamma", btn_st, InspectMsg.Gamma)
+        })
+    })
+}
+
+priv fn inspect_on(mut s: InspectApp, move msg: InspectMsg, move cmds: ui.Cmds<InspectMsg>) -> ui.Cmds<InspectMsg> {
+    s.clicks = s.clicks + 1u64
+    cmds
+}
+
+priv fn find_node(snap: ui.InspectSnapshot, id: u64) -> Option<ui.InspectNode> {
+    for node in snap.nodes {
+        if node.id == id { return .Some { value: node.clone() } }
+    }
+    .None
+}
+
+priv fn clipped(snap: ui.InspectSnapshot, id: u64) -> bool {
+    match find_node(snap, id) {
+        .Some(node) => (node.flags & ui.INSPECT_CLIPPED) != 0u8
+        .None => false
+    }
+}
+
+test "inspect_snapshot reports node ids, parents, kinds, labels, bounds, clip and focus across resize and Tab" {
+    let app = InspectApp {}
+    let w = ui.Scene.open<InspectMsg>(64u64, 320.0, 220.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, inspect_draw)
+    let root_id = ui.key("root")
+    let scroll_id = root_id.child("scroll")
+    let a_id = scroll_id.child("a")
+    let b_id = scroll_id.child("b")
+    let c_id = scroll_id.child("c")
+
+    let snap0 = w.inspect_snapshot()
+    assert snap0.nodes.len() == w.node_count()
+    let .Some(n_root) = find_node(snap0, root_id.bits) else { assert false; return }
+    let .Some(n_scroll) = find_node(snap0, scroll_id.bits) else { assert false; return }
+    let .Some(n_a0) = find_node(snap0, a_id.bits) else { assert false; return }
+    let .Some(n_b0) = find_node(snap0, b_id.bits) else { assert false; return }
+    assert n_root.parent is .None && n_root.depth == 0u32 && n_root.kind == "col"
+    assert n_scroll.parent == Option.Some { value: n_root.order } && n_scroll.depth == 1u32 && n_scroll.kind == "scroll"
+    assert n_a0.parent == Option.Some { value: n_scroll.order } && n_b0.parent == Option.Some { value: n_scroll.order } && n_a0.depth == 2u32
+    assert n_a0.order < n_b0.order && n_a0.kind == "button" && n_a0.label == "Alpha"
+    assert n_a0.role == ui.engine.Role.Button.raw().to_i32()
+    assert (n_a0.flags & ui.INSPECT_A11Y) != 0u8
+    let .Some(a_rect0) = w.rect_of(a_id) else { assert false; return }
+    assert n_a0.bounds.x == a_rect0.x && n_a0.bounds.y == a_rect0.y && n_a0.bounds.w == a_rect0.w && n_a0.bounds.h == a_rect0.h
+    // Scroll children carry the scroll viewport clip; an overflowing button is marked clipped.
+    assert n_a0.clip.w > 0.0f32 && n_a0.clip.h > 0.0f32
+    assert clipped(snap0, a_id.bits) || clipped(snap0, b_id.bits) || clipped(snap0, c_id.bits)
+
+    // Tab focus moves from a -> b and both the snapshot focus id and node flags track it.
+    let _ = w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Tab }, inspect_draw, inspect_on)
+    let snap1 = w.inspect_snapshot()
+    let .Some(n_a1) = find_node(snap1, a_id.bits) else { assert false; return }
+    assert snap1.focus == a_id.bits
+    assert (n_a1.flags & ui.INSPECT_FOCUS) != 0u8
+    let _ = w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Tab }, inspect_draw, inspect_on)
+    let snap2 = w.inspect_snapshot()
+    let .Some(n_a2) = find_node(snap2, a_id.bits) else { assert false; return }
+    let .Some(n_b2) = find_node(snap2, b_id.bits) else { assert false; return }
+    assert snap2.focus == b_id.bits
+    assert (n_a2.flags & ui.INSPECT_FOCUS) == 0u8 && (n_b2.flags & ui.INSPECT_FOCUS) != 0u8
+
+    // Resize rebuilds layout; snapshot bounds and viewport match the displayed frame.
+    let _ = w.input_with(mut app, ui.Input.Resize { width: 420.0, height: 300.0 }, inspect_draw, inspect_on)
+    let snap3 = w.inspect_snapshot()
+    assert snap3.viewport.w == 420.0f32 && snap3.viewport.h == 300.0f32
+    let .Some(n_a3) = find_node(snap3, a_id.bits) else { assert false; return }
+    let .Some(a_rect3) = w.rect_of(a_id) else { assert false; return }
+    assert n_a3.bounds.w == a_rect3.w && n_a3.bounds.h == a_rect3.h && n_a3.bounds.y == a_rect3.y
+    assert n_a3.bounds.w >= n_a0.bounds.w
+
+    // JSON and text renderings carry the same snapshot.
+    let json = snap3.to_json()
+    assert json.contains("\"viewport\":{") && json.contains("\"kind\":\"button\"") && json.contains("\"label\":\"Alpha\"")
+    assert json.contains("\"focus\":")
+    let text = snap3.to_text()
+    assert text.contains("viewport 0,0,420,300") && text.contains("button") && text.contains("label=\"Alpha\"")
+}
