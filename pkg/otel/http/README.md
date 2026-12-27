@@ -24,7 +24,8 @@ or `logs_url` and returns `.Exact` verbatim.
 
 - `Protocol.Json` is traces-only. `Exporter` and `LogSink.Config.traces` accept `.Protobuf` and
   `.Json`; `LogSink.Config.logs` supports `.Protobuf` only and rejects `.Json` with
-  `Error.UnsupportedProtocol`.
+  `Error.UnsupportedProtocol` (`Config.from_env(.Logs)` parses `http/json` and defers rejection to
+  `LogSink.Config.validate` or log export).
 - `Config.from_env(signal = .Traces)` reads `OTEL_EXPORTER_OTLP_TRACES_*` (for `.Traces`) or
   `OTEL_EXPORTER_OTLP_LOGS_*` (for `.Logs`), falling back to generic `OTEL_EXPORTER_OTLP_*` for
   `ENDPOINT`, `PROTOCOL`, `COMPRESSION`, `HEADERS`, and `TIMEOUT`. It never reads the other
@@ -39,8 +40,9 @@ or `logs_url` and returns `.Exact` verbatim.
 - `Config.validate` rejects non-HTTP(S) schemes, userinfo (including `http://@host`), empty
   hosts, port 0, query strings, fragments, invalid durations (including `timeout <= 0` and
   `max_backoff < initial_backoff`), and invalid header names/values. `from_env` validates eagerly;
-  `Config` literals, `Exporter.new`, and `LogSink` entry points validate once on the first
-  non-empty export per signal.
+  `Exporter` and `run_worker` run `Config.validate` once on the first non-empty export per signal
+  (stateless `drain_once` and `with_worker`'s final drain validate per call; call
+  `LogSink.Config.validate` to check sink-level queue, batch, and interval fields on literals).
 - `traces_url` and `logs_url` trim OWS, strip trailing slashes, and append `/v1/traces` or
   `/v1/logs` unless already present.
 - `Content-Type` and `Content-Encoding` are managed by the transport; caller-supplied headers
@@ -57,7 +59,7 @@ or `logs_url` and returns `.Exact` verbatim.
   `partialSuccess` with rejected items, is terminal and never retried.
 
 `Config.client_fetch_config()` returns an `http.ClientFetchConfig` that enables cleartext HTTP and
-private IPs only when `config.endpoint` is the IPv4 loopback literal `127.0.0.1` (with a valid
+private IPs only when `config.endpoint` is cleartext `http://127.0.0.1` (not `https://`, with a valid
 non-zero port when given, without userinfo, query, or fragment).
 `LogSink.Config.client_fetch_config()` enables them only when **both** `logs.endpoint` and
 `traces.endpoint` are `http://127.0.0.1`, failing closed on mixed loopback and remote

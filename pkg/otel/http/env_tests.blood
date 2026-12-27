@@ -125,6 +125,7 @@ test "otlp http from_env trims endpoint vars and keeps signal overrides exact" {
             ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://logs.example/v1/logs"),
             ("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "gzip"),
             ("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "3200"),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
             ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/protobuf"),
         ])?)
     } {

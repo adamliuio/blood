@@ -616,6 +616,13 @@ test "LogSink isolates per-signal env configs, fetch policy, and JSON trace expo
         assert reqs[1u64].headers.get("Authorization") == .Some("Bearer trace-secret")
         assert reqs[1u64].headers.get("Content-Type") == .Some("application/json")
         assert reqs[1u64].headers.get("Content-Encoding") == .Some("gzip")
+        let trace_gz = sent_body(reqs[1u64].clone())
+        let trace_raw = std.compress.gzip.decompress(trace_gz.view_of(), 65_536u64)?
+        let trace_json: str = std.text.from_utf8_slice(trace_raw.view_of())?
+        let trace_doc: std.json.Doc = std.json.Doc.parse(trace_json)?
+        let _ = trace_doc.root()
+        assert trace_json.contains("\"resourceSpans\"") && trace_json.contains("\"name\":\"op\"")
+        assert trace_json.contains("\"override-svc\"")
     }
 
     // Without LOGS_HEADERS, logs fall back to generic OTLP_HEADERS (never TRACES_HEADERS).

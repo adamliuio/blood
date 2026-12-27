@@ -406,7 +406,7 @@ priv layer CountingOtlpClient(
         http.OpenedResponse.new(st_code, http.ClientHeaders.new(), move handle)
     }
     fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
-        let _ = max_bytes
+        assert max_bytes <= http.CLIENT_READ_CHUNK_BYTES
         let _ = http.BodyHandle.parts(cap, handle)
         let data: Vec<u8> = std.sync.Shared.with_mutex<CountingClientState, Vec<u8>>(state) { mut s =>
             let out: Vec<u8> = Vec.with_capacity_u8(s.body.len())
