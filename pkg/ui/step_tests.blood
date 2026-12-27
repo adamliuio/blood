@@ -1246,6 +1246,7 @@ priv fn assert_shown_eq(fs: ui.engine.Shown, rs: ui.engine.Shown) {
     assert fs.focus_fade_alpha.to_bits() == rs.focus_fade_alpha.to_bits()
     assert fs.focus_visible == rs.focus_visible
     assert fs.has_hover_effects == rs.has_hover_effects
+    assert fs.has_state_opacity == rs.has_state_opacity
     assert fs.cancel_ime == rs.cancel_ime
     assert fs.moving == rs.moving
     assert fs.scrolling == rs.scrolling
@@ -2449,6 +2450,7 @@ test "inherit_hover uses fast-hover path with exact FakeShell and GPU parity" {
     let gw = open_inherit(mode, mut win)
     let gr = open_inherit(mode, mut rwin)
     assert w.slab.shown.has_hover_effects
+    assert !w.slab.shown.has_state_opacity
     assert win.core.fb.icons.len() > 0
 
     let sc = ui.key("sc")
@@ -2579,6 +2581,7 @@ test "inherit_hover falls back for state opacity and layout-changing hover" {
         let rsh = ui.FakeShell {}
         let w = open_inherit(mode, mut sh)
         let r = open_inherit(mode, mut rsh)
+        assert w.slab.shown.has_state_opacity == (mode is .HoverOpacity | .PressedOpacity)
         let sc = ui.key("sc")
         let r0_ix = w.slab.shown.find(sc.index(0)) ?? 0
         let b0_ix = w.slab.shown.find(sc.index(0).child("badge")) ?? 0
@@ -2602,6 +2605,10 @@ test "inherit_hover falls back for state opacity and layout-changing hover" {
             if mode is .RowContainer { assert has_hover_bit(w.slab.shown, r0_ix) }
         }
         assert w.hover_fast_hits == want_hits
+        if mode is .HoverOpacity {
+            w.slab.shown.clear()
+            assert !w.slab.shown.has_state_opacity
+        }
     }
 }
 
