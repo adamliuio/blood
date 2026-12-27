@@ -570,7 +570,7 @@ priv fn k2_map_sigs(mut read: K2Read, hide_std: bool, req: MapRequest, file_filt
 
 priv fn k2_query_map_with(mut read: K2Read, req: MapRequest, want_cc: bool) -> MapReport needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let backed = for d in read.defs { if d.trust is .Std { break true } } else { false }
-    let file_filters = k2_prepare_file_filters(req.files, read.root)
+    let file_filters = read_prepare_file_filters(req.files, read.root, read.package_cache)
     let files_name_std = for f in file_filters { if k2_file_filter_names_std(f) { break true } } else { false }
     let hide_std = q_hides_std_store(backed, req.paths) && !files_name_std && !q_patterns_name_std(req.patterns)
     if k2_map_sig_only(req) {
@@ -800,13 +800,13 @@ priv fn k2_scope_read(read: K2Read, paths: Vec<str>, patterns: Vec<str>, files: 
                 continue
             }
         }
-        scope_in.push(p.clone())
+        scope_in.push(read_store_path(read.package_cache, p) ?? p.clone())
     }
     let scope = k2_scope_paths(read.defs, scope_in)
     for d in move kept_existing_dirs { scope.paths.push(move d) }
     let unknown = k2_scope_unknown(read.root, scope)
     let kept_paths: Vec<str> = if unknown.len() == 0 { scope.paths } else { [p.clone() for p in scope.paths if !unknown.contains(p)] }
-    let file_filters = k2_prepare_file_filters(files, read.root)
+    let file_filters = read_prepare_file_filters(files, read.root, read.package_cache)
     let kept_patterns: Vec<str> = Vec.with_capacity<str>(patterns.len())
     for p in patterns {
         let resolved = k2_resolve_pattern(read, p, kept_paths, file_filters, pat_scope)
@@ -855,6 +855,17 @@ fn k2_prepare_file_filters(files: Vec<str>, root: str) -> Vec<K2NormFileFilter> 
         let c_cwd = k2_norm_file(cli_rel_to_root(cwd, raw))
         let c_raw = k2_norm_file(raw)
         out.push(K2NormFileFilter { c_root, c_cwd, c_raw })
+    }
+    out
+}
+
+priv fn read_prepare_file_filters(files: Vec<str>, root: str, package_cache: Option<str>) -> Vec<K2NormFileFilter> {
+    let out = k2_prepare_file_filters(files, root)
+    if package_cache is .None { return out }
+    for i in 0..files.len() {
+        if read_store_path(package_cache, files[i]) is .Some(virt) {
+            out[i] = K2NormFileFilter { c_root: virt, c_cwd: "", c_raw: "" }
+        }
     }
     out
 }
@@ -943,7 +954,7 @@ priv fn k2_defs_render_groups(groups: Vec<DefGroup>) -> str {
 fn k2_exec_defs(mut read: K2Read, patterns: Vec<str>, paths: Vec<str>, files: Vec<str>, kind: str, format: DefsFormat, all: bool, docs: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } {
     let matched_files = Set.new<str>()
     let matches: Vec<DefMatch> = []
-    let file_filters = k2_prepare_file_filters(files, read.root)
+    let file_filters = read_prepare_file_filters(files, read.root, read.package_cache)
     // Paths and names are index data; a `#hash` pattern and the kind need the decoded row.
     let by_name = k2_patterns_are_names(patterns)
     let cands: Vec<u64> = []

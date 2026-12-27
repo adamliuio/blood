@@ -86,11 +86,13 @@ priv fn read_has_external_paths(defs: [K2Def]) -> bool {
 /// through `package_cache` when the cached file exists on disk; otherwise emit a distinct virtual
 /// label pointing callers to `blood show NAME`.
 priv fn read_display_path(package_cache: Option<str>, path: str, mut memo: Map<str, str>) -> str needs { std.sys.Fs } {
-    let .Some(parsed) = blood.drive_core.pkg_external_split(path) else { return path.clone() }
+    if !blood.pkg_root_holds(blood.host.EXTERNAL_PACKAGE_PREFIX, path) { return path.clone() }
     if memo.get_cloned_str(path) is .Some(hit) { return hit }
+    let .Some(parsed) = blood.drive_core.pkg_external_split(path) else { return path.clone() }
     let out: str = if package_cache is .Some(cache)
         && blood.drive_core.pkg_external_cache_path(cache, parsed) is .Some(real)
-        && ((try std.sys.Fs.exists(real)).ok() ?? false)
+        && (try std.sys.Fs.stat(real)).ok() is .Some(st)
+        && (if parsed.inner is .Some { st.kind is .File } else { st.kind is .Dir })
     {
         real
     } else {
@@ -102,6 +104,20 @@ priv fn read_display_path(package_cache: Option<str>, path: str, mut memo: Map<s
     }
     memo.insert(path.clone(), out.clone())
     out
+}
+
+/// Inverse of [[read_display_path]] for `map` and `show` path inputs: maps an absolute path inside
+/// `package_cache` back to its canonical virtual store key (`.blood/pkgs/<64hex>[/<inner>]`).
+priv fn read_store_path(package_cache: Option<str>, raw: str) -> Option<str> {
+    let .Some(cache) = package_cache else { return .None }
+    let trimmed = raw.trim()
+    if cache == "" || !blood.drive_core.path_is_abs(trimmed) { return .None }
+    let norm_raw = blood.drive_core.path_to_slashes(trimmed)
+    let rel = cli_rel_to_root(cache, trimmed)
+    if rel == "" || rel == norm_raw || blood.drive_core.path_is_abs(rel) { return .None }
+    let rel_clean = if rel.ends_with("/") { rel[0u64..rel.len() - 1u64].clone() } else { rel }
+    let virt = "${blood.host.EXTERNAL_PACKAGE_PREFIX}/$rel_clean"
+    if blood.drive_core.pkg_external_split(virt) is .Some { .Some(virt) } else { .None }
 }
 
 /// Single-path form of [[read_display_path]] for one-off `show` outputs.
