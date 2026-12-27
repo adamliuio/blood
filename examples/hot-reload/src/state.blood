@@ -1,0 +1,8 @@
+namespace hot_reload
+
+/// State shared across plugin generations; the compiler emits a state-ABI sidecar for this layout.
+@repr(C)
+pub struct State {
+    pub count: u64
+    pub stride: u64
+}

@@ -1,0 +1,12 @@
+namespace hot_reload
+
+extern service HostShim {
+    fn run(handle: u64) -> i32 = "hot_run";
+}
+
+fn host_main() -> u8 needs { HostShim } {
+    let handle = std.hot.box_new<State>(State { count: 0u64, stride: 1u64 })
+    let rc = HostShim.run(handle)
+    let _ = std.hot.try_box_into_inner<State>(handle)
+    if rc == 0i32 { 0u8 } else { 1u8 }
+}

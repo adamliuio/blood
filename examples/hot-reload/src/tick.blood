@@ -1,0 +1,18 @@
+namespace hot_reload
+
+/// Generation 1: adds `delta * stride` to the persistent state count each tick.
+@export("hot_tick")
+fn hot_tick(handle: u64, delta: u64) -> u64 {
+    if hot_version() == 0u64 { return 0u64 }
+    match std.hot.try_with_box_mut<State, u64>(handle, |mut s: State| -> u64 {
+        s.count = s.count + delta * s.stride
+        s.count
+    }) {
+        .Some(value) => value
+        .None => 0u64
+    }
+}
+
+/// Plugin generation number printed by the host on each tick and reload.
+@export("hot_version")
+fn hot_version() -> u64 { 1u64 }

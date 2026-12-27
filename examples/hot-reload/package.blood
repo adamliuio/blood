@@ -1,0 +1,15 @@
+/// State-preserving hot-reload example: an exported-runtime host loads reloadable plugin images.
+/// Build host: `blood build hot_reload.host_main --dev --export-rt --state-type hot_reload.State -o out/host`
+/// Build tick: `blood build hot_reload.hot_tick --dev --emit dylib --state-type hot_reload.State -o out/tick.dylib`
+Package {
+    name: "hot_reload"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["hot_*"]
+        common: Link {
+            c_sources: ["host.c"]
+            c_flags: ["-std=c11"]
+        }
+        linux: Link { libs: ["dl"] }
+    }
+}
