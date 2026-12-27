@@ -1126,6 +1126,37 @@ pub fn expand_frame_runs_with(
     mut out: Vec<ui.engine.TextRun>,
     mut frame_bytes: Vec<u8>,
 ) -> bool needs { ui.engine.HostTextProbe } {
+    expand_runs_with(t, runs, bytes, clips, max_run_dp, max_runs, ellipsize, false, mut out, mut frame_bytes)
+}
+
+/// Expands wrapped `TextRun`s into contiguous single-line runs on the layout-measured lines,
+/// sharing `HostText.wrap`'s exact cursor and UAX #29 cluster boundaries, without measuring or
+/// chunking single-line runs. Emitted runs keep offsets into `bytes`. Returns `false` when no
+/// run requires expansion so callers can submit `runs` directly without copying.
+pub fn expand_wrapped_runs_with(
+    t: ui.engine.HostText,
+    runs: [ui.engine.TextRun],
+    bytes: [u8],
+    clips: [ui.engine.ClipRect],
+    max_runs: u64,
+    mut out: Vec<ui.engine.TextRun>,
+) -> bool needs { ui.engine.HostTextProbe } {
+    let unused: Vec<u8> = []
+    expand_runs_with(t, runs, bytes, clips, 1.0e9f32, max_runs, false, true, mut out, mut unused)
+}
+
+priv fn expand_runs_with(
+    t: ui.engine.HostText,
+    runs: [ui.engine.TextRun],
+    bytes: [u8],
+    clips: [ui.engine.ClipRect],
+    max_run_dp: f32,
+    max_runs: u64,
+    ellipsize: bool,
+    wrap_only: bool,
+    mut out: Vec<ui.engine.TextRun>,
+    mut frame_bytes: Vec<u8>,
+) -> bool needs { ui.engine.HostTextProbe } {
     frame_bytes.clear()
     out.clear()
     if !std.f32.is_finite(max_run_dp) || !(max_run_dp > 0.0) || runs.len() == 0u64 { return false }
@@ -1222,6 +1253,7 @@ pub fn expand_frame_runs_with(
             }
             continue
         }
+        if wrap_only && !expanded { continue }
         // With both outer edges kept, even a single line has leading. The atlas
         // centers ink in its box, so hand it the natural box at the requested baseline.
         if (style & 0x80000000u32) != 0u32 && pitch > 0.0 {
@@ -1242,6 +1274,10 @@ pub fn expand_frame_runs_with(
                 tr.rect = std.simd.f32x4.from_array([rc[0], ry0 * zoom_y, rc[2], rh0 * zoom_y])
             }
             if !has_drawable_screen_rect(tr) { continue }
+        }
+        if wrap_only {
+            if expanded { out.push(tr) }
+            continue
         }
         let long = r_len > MAX_TEXT_PROBE_BYTES
         let width = if long { 0.0 } else { host_measure_cached(mc, bytes, r_lo, r_hi, mut cache) }
