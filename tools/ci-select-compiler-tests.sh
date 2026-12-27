@@ -662,6 +662,7 @@ while IFS= read -r f; do
     compiler/drive_core/terminal_text.blood)
       pick "compiler/diag/scalpel_tests.blood"
       pick "compiler/diag/span_tests.blood"
+      pick "compiler/drive_core/snippet_tests.blood"
       pick "compiler/emit/direct/receipt/verify_tests.blood"
       ;;
     compiler/emit/dev/selection.blood|compiler/emit/dev/projection.blood)

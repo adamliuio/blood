@@ -1,6 +1,6 @@
 /// Terminal control sanitization, 4-column tab expansion, and display-column measurement.
 /// Shared by `compiler/diag/` renderers and `compiler/emit/` receipt reporting.
-namespace blood.drive_core;
+namespace blood.drive_core
 
 priv const TERMINAL_TAB_STOP: u64 = 4u64
 
@@ -49,7 +49,7 @@ priv fn non_ascii_hazard_at(s: str, i: u64, lim: u64) -> (u32, u64) {
 
 /// Whether terminal control and hazard scalars are escaped or left raw.
 @derive(Copy)
-pub enum ControlPolicy { Escape, Raw }
+priv enum ControlPolicy { Escape, Raw }
 
 @derive(Copy)
 priv enum TerminalAtomKind { Tab, C0, Hazard, Cluster }
@@ -102,18 +102,11 @@ priv fn next_terminal_atom(s: str, i: u64, lim: u64, expand_tabs: bool, controls
     TerminalAtom { kind: TerminalAtomKind.Cluster, end, width: cl.width }
 }
 
-/// Replace ASCII C0 controls (`0x00..=0x1F`), DEL (`0x7F`), UTF-8 C1 controls
-/// (`U+0080..=U+009F`, including 8-bit CSI `U+009B`), Unicode line/paragraph separators
-/// (`U+2028..=U+2029`), and BiDi controls (`U+061C`, `U+200E..=U+200F`, `U+202A..=U+202E`,
-/// `U+2066..=U+2069`) via `is_term_hazard` with visible ASCII escapes (`\xHH` / `\u{nnnn}`).
-/// When `expand_tabs` is true, `\t` expands to spaces against `start_col` and 4-column tab stops.
-/// `controls` defaults to `.Escape`; `.Raw` skips control and hazard escaping and only expands
-/// tabs when `expand_tabs` is true.
-pub fn sanitize_terminal_text(
+priv fn sanitize_terminal_text_with(
     s: str,
     expand_tabs: bool,
     start_col: u64,
-    controls: ControlPolicy = .Escape,
+    controls: ControlPolicy,
 ) -> str {
     let n = s.len()
     let clean = if controls is ControlPolicy.Raw {
@@ -149,22 +142,34 @@ pub fn sanitize_terminal_text(
     try { out.to_str()? } catch { std.Malformed { .. } => "<invalid-utf8>" }
 }
 
-/// Which edge of a straddled grapheme cluster `display_col_in_line` returns.
-@derive(Copy)
-pub enum ClusterEdge { Floor, Ceil }
+/// Replace ASCII C0 controls (`0x00..=0x1F`), DEL (`0x7F`), UTF-8 C1 controls
+/// (`U+0080..=U+009F`, including 8-bit CSI `U+009B`), Unicode line/paragraph separators
+/// (`U+2028..=U+2029`), and BiDi controls (`U+061C`, `U+200E..=U+200F`, `U+202A..=U+202E`,
+/// `U+2066..=U+2069`) via `is_term_hazard` with visible ASCII escapes (`\n`, `\r`, `\t`, `\0`,
+/// `\xHH`, and `\u{nnnn}`).
+/// When `expand_tabs` is true, `\t` expands to spaces against `start_col` and 4-column tab stops.
+pub fn sanitize_terminal_text(s: str, expand_tabs: bool, start_col: u64) -> str {
+    sanitize_terminal_text_with(s, expand_tabs, start_col, .Escape)
+}
 
-/// Display column (0-based terminal cells) at `target_byte` inside `src[line_lo..line_hi]`,
-/// matching `sanitize_terminal_text(..., true, 0)` cell-for-cell (wide chars, combining marks,
-/// tab stops, and escaped C0/DEL/C1, line/paragraph separator, and BiDi hazards).
-/// `edge` selects `.Floor` (default) or `.Ceil` when `target_byte` falls inside a cluster;
-/// `controls` defaults to `.Escape` and matches `sanitize_terminal_text`.
-pub fn display_col_in_line(
+/// Expand `\t` to spaces against 4-column tab stops from column 0.
+/// Does NOT escape control, separator, or BiDi hazards; TTY callers must use
+/// `sanitize_terminal_text`.
+pub fn expand_terminal_tabs(s: str) -> str {
+    sanitize_terminal_text_with(s, true, 0u64, .Raw)
+}
+
+/// Which edge of a straddled grapheme cluster `display_col_in_line_edge` returns.
+@derive(Copy)
+priv enum ClusterEdge { Floor, Ceil }
+
+priv fn display_col_in_line_edge(
     src: str,
     line_lo: u64,
     line_hi: u64,
     target_byte: u64,
-    edge: ClusterEdge = .Floor,
-    controls: ControlPolicy = .Escape,
+    edge: ClusterEdge,
+    controls: ControlPolicy,
 ) -> u64 {
     if target_byte <= line_lo { return 0u64 }
     let safe_hi = if line_hi > src.len() { src.len() } else { line_hi }
@@ -181,4 +186,29 @@ pub fn display_col_in_line(
         i = atom.end
     }
     col
+}
+
+/// Display column (0-based terminal cells) at `target_byte` inside `src[line_lo..line_hi]`,
+/// matching `sanitize_terminal_text(..., true, 0)` cell-for-cell (wide chars, combining marks,
+/// tab stops, and escaped C0/DEL/C1, line/paragraph separator, and BiDi hazards).
+pub fn display_col_in_line(src: str, line_lo: u64, line_hi: u64, target_byte: u64) -> u64 {
+    display_col_in_line_edge(src, line_lo, line_hi, target_byte, .Floor, .Escape)
+}
+
+/// Return 0-based display-column bounds `(lo_col, hi_col)` for `[span_lo, span_hi)` within
+/// `src[line_lo..line_hi]`, matching `expand_terminal_tabs` cell-for-cell without escaping
+/// controls. Floors `span_lo`, returns `(lo_col, lo_col)` in one pass when `span_hi == span_lo`,
+/// and ceils `span_hi` if and only if `span_hi > span_lo` (otherwise floors).
+pub fn raw_span_cols_in_line(
+    src: str,
+    line_lo: u64,
+    line_hi: u64,
+    span_lo: u64,
+    span_hi: u64,
+) -> (u64, u64) {
+    let lo_col = display_col_in_line_edge(src, line_lo, line_hi, span_lo, .Floor, .Raw)
+    if span_hi == span_lo { return (lo_col, lo_col) }
+    let hi_edge: ClusterEdge = if span_hi > span_lo { .Ceil } else { .Floor }
+    let hi_col = display_col_in_line_edge(src, line_lo, line_hi, span_hi, hi_edge, .Raw)
+    (lo_col, hi_col)
 }
