@@ -6,6 +6,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ui_linux.h"
 #include "../ui_ime.h"
+#include "../ui_clips.h"
 
 // Direct single-pass HarfBuzz/FreeType/Fontconfig measurement whenever those headers are in the
 // include path (every real desktop Linux build), unless -DUI_LINUX_MEASURE_DIRECT_HB=0 is set.
@@ -40,7 +41,6 @@ UI_LINUX_DEP_LIB("wgpu_native");
 
 // C23 embeds shaders.wgsl.inc as the NUL-terminated ui_shaders_wgsl array.
 #include "shaders_wgsl.h"
-#include "../ui_clips.h"
 
 // Instances each buffer starts with; reserve_instances grows it for a larger frame.
 #define INITIAL_QUADS   4096u
