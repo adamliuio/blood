@@ -2845,6 +2845,41 @@ test "DotCall for Vec-only methods on a fixed-size array suggests Vec<T>" {
     assert diag_hint_pres(d_oob, .None) == ""
 }
 
+priv fn rt_dot_ty(member: str, move nodes: Vec<blood.TyNode>, root: u64) -> blood.Diag {
+    let ty = blood.TyTree { types: blood.Types { nodes: move nodes }, root: blood.Ordinal.of(root) }
+    blood.Diag { code: .DotCall, site: .Whole, args: [.Word { text: member.clone() }, .Ty { ty }] }
+}
+
+test "DotCall for identity numeric .to_<T>() hints to remove the call" {
+    let cases: [(str, str, blood.TyNode)] = [
+        ("u64", "to_u64", .Int { signed: false, bits: 64 }),
+        ("u32", "to_u32", .Int { signed: false, bits: 32 }),
+        ("i32", "to_i32", .Int { signed: true, bits: 32 }),
+        ("f16", "to_f16", .Float { bits: 16 }),
+        ("f32", "to_f32", .Float { bits: 32 }),
+        ("f64", "to_f64", .Float { bits: 64 }),
+    ]
+    for (name, member, node) in cases {
+        let hint = diag_hint_pres(rt_dot_ty(member, [node.clone()], 0), .None)
+        assert hint == "this value is already `$name`; remove `.$member()`"
+    }
+    let v_nodes: Vec<blood.TyNode> = [
+        .Int { signed: false, bits: 32 },
+        .View { elem: blood.Ordinal.of(0) },
+    ]
+    let v_hint = diag_hint_pres(rt_dot_ty("to_u32", move v_nodes, 1), .None)
+    assert v_hint == "this value is already `u32`; remove `.to_u32()`"
+    // str and missing receiver type keep the parse hint; bool and shadowed Named do not match.
+    assert diag_hint_pres(rt_dot_ty("to_u64", [.Str], 0), .None).contains("`std.num.parse_u64(s)?`")
+    assert hint_for_word(.DotCall, "to_u64").contains("`std.num.parse_u64(s)?`")
+    assert diag_hint_pres(rt_dot_ty("to_u32", [.Bool], 0), .None) == ""
+    let pres = blood.Presentation { name: "app.f", docs: "", locals: [], slots: ["u64"] }
+    let slot = blood.SlotPath { slots: [0u16] }
+    let named = rt_dot_ty("to_u64", [.Named { slot, args: [] }], 0)
+    assert !diag_hint_pres(named, .Some(pres)).contains("already `u64`")
+    assert diag_hint_pres(rt_dot_ty("to_u32", [], 3), .None) == ""
+}
+
 test "render hint: a forwarding callee never suggests ? or fails" {
     let pres = blood.Presentation { name: "app.fwd", docs: "", locals: [], slots: ["app.callee"] }
     let only_fwd = blood.Diag {
