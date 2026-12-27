@@ -322,14 +322,29 @@ static size_t lit(const Png *p, float x, float y, float w, float h) {
     return n;
 }
 
+// Inverse of glyph_fs's dark-backdrop transfer (#3937): txb_strengthen(cov, white) before the
+// sRGB-blend inverse with the 0.11 dark backdrop. For white ink (k == 0) the strengthen curve is
+// a + a(1-a)(-0.7442a + 1.141), inverted by bisection to recover the original coverage.
+static double txb_strengthen_white(double cov) {
+    double a = cov;
+    return a + a * (1.0 - a) * (-0.7442 * a + 1.141);
+}
+
 static double undo_white_text_cov(double b) {
     if (b <= 0.002) return 0.0;
-    const double bg_srgb = 0.06;
-    const double bg_lin = 0.004776953480693729;
+    const double bg_srgb = 0.11;
+    const double bg_lin = 0.011645430905844125;
     double l = bg_lin + b * (1.0 - bg_lin);
     double s = (l <= 0.0031308) ? (12.92 * l) : (1.055 * pow(l, 1.0 / 2.4) - 0.055);
     double a = (s - bg_srgb) / (1.0 - bg_srgb);
-    return a > 1.0 ? 1.0 : (a > 0.0 ? a : 0.0);
+    if (a <= 0.0) return 0.0;
+    if (a >= 1.0) return 1.0;
+    double lo = 0.0, hi = 1.0;
+    for (int i = 0; i < 32; i++) {
+        double mid = 0.5 * (lo + hi);
+        if (txb_strengthen_white(mid) < a) lo = mid; else hi = mid;
+    }
+    return 0.5 * (lo + hi);
 }
 
 // Where the text in the point rect (x, y, w, h) is: the centre of its coverage in pixels, and how
