@@ -1671,44 +1671,31 @@ fn QueryStd.proof_dir(
     location: Option<str>,
     request: blood.query.QueryRequest,
 ) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
-    if query_std_verify_full() || request.mode is .Cold || request.upstream is .None ||
-        lib.paths.len() == 0
+    if query_std_verify_full() || request.mode is .Cold ||
+        request.upstream != .Some(lib.key) || lib.paths.len() == 0
     {
         return .None
-    }
-    let probe = blood.query.QueryRequest {
-        cache_dir: "",
-        scope: .Roots([]),
-        copy_answers: false,
-        mode: .Incremental,
-        durable: request.durable.clone(),
-        upstream: request.upstream,
-        domains: request.domains,
-        ban: request.ban,
-    }
-    let target_key = blood.query.close_target_key()
-    let target_raw = request.parameters.get_cloned(target_key) ?? return .None
-    probe.parameters.insert(target_key, move target_raw)
-    for pkg in request.durable {
-        let key = blood.query.pkg_meta_key(pkg)
-        probe.parameters.insert(key, request.parameters.get_cloned(key) ?? return .None)
     }
     let sysroot = if lib.dir != "" { std_bundle(lib.dir, lib.key) } else { "" }
     let user_root = match location {
         .Some(loc) => std.path.parent(loc) ?? ""
         .None => ""
     }
-    let packaged: Option<blood.query.StdSource> = if sysroot != "" {
-        blood.query.StdSource.for_request(probe, sysroot)
+    let has_user = user_root != "" && user_root != sysroot
+    let first_root = if sysroot != "" {
+        sysroot.clone()
+    } else if has_user {
+        user_root.clone()
     } else {
-        .None
+        return .None
     }
-    let pkg_has = match packaged {
-        .Some(src) => std_proof_packs_present(src.dir)
-        .None => false
+    let first = blood.query.StdSource.for_prefix(request, first_root) ?? return .None
+    if sysroot == "" {
+        return if std_proof_packs_present(first.dir) { .Some(first.dir) } else { .None }
     }
-    let user: Option<blood.query.StdSource> = if user_root != "" && user_root != sysroot {
-        blood.query.StdSource.for_request(probe, user_root)
+    let pkg_has = std_proof_packs_present(first.dir)
+    let user: Option<blood.query.StdSource> = if has_user {
+        .Some(first.in_root(user_root))
     } else {
         .None
     }
@@ -1717,10 +1704,10 @@ fn QueryStd.proof_dir(
         .None => false
     }
     if pkg_has && user_has {
-        if packaged is .Some(src) && src.ready() { return .Some(src.dir.clone()) }
+        if first.ready() { return .Some(first.dir) }
         if user is .Some(src) { return .Some(src.dir.clone()) }
     }
-    if pkg_has && packaged is .Some(src) { return .Some(src.dir.clone()) }
+    if pkg_has { return .Some(first.dir) }
     if user_has && user is .Some(src) { return .Some(src.dir.clone()) }
     .None
 }
@@ -1820,7 +1807,7 @@ priv fn QueryStd.proofs_at(
         request.proofs = .Some(move packaged)
         return true
     }
-    let source = blood.query.StdSource.for_request(request, dir) ?? return false
+    let source = packaged.in_root(dir)
     let verified = true
     if !read_cache || !source.ready() {
         if lib.frozen { return false }

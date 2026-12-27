@@ -909,10 +909,11 @@ priv fn open_ancestor_cache(mut owner: blood.store_v2.Session, before: blood_cor
     let std_dir: Option<str> = if seal.image.prefix is .Some(_) {
         request_std_proof_dir(request)
     } else { .None }
-    let (pack_dir, ordinals) = (try seal.open_packs(request.cache_dir, std_dir)).ok()
-        ?? return .None
+    let (pack_dir, ordinals, lease) = (try open_leased_packs(seal, request.cache_dir, std_dir))
+        .ok() ?? return .None
     let cache = Cache {
-        pack_dir, std_proof_dir: std_dir, ordinals, library: seal.library, pin: seal.pin,
+        pack_dir, std_proof_dir: std_dir, std_proof_lease: lease, ordinals,
+        library: seal.library, pin: seal.pin,
         mode: request.mode, ancestor: true, ancestor_subset: need_subset, parent: .Some(seal),
         image: .Some(seal.image), cache_cap_bytes: query_cache_cap_from_env()
     }
@@ -970,9 +971,11 @@ priv fn attach_facts(parent: CacheStamp, request: QueryRequest, dir: str, seal: 
     let std_dir: Option<str> = if seal.image.prefix is .Some(_) {
         request_std_proof_dir(request)
     } else { .None }
-    let (pack_dir, ordinals) = (try seal.open_packs(dir, std_dir)).ok() ?? return .None
+    let (pack_dir, ordinals, lease) = (try open_leased_packs(seal, dir, std_dir)).ok()
+        ?? return .None
     .Some(Cache {
-        pack_dir, std_proof_dir: std_dir, ordinals, library: seal.library, pin: parent,
+        pack_dir, std_proof_dir: std_dir, std_proof_lease: lease, ordinals,
+        library: seal.library, pin: parent,
         mode: request.mode, parent: .Some(seal), image: .Some(seal.image),
         cache_cap_bytes: query_cache_cap_from_env()
     })
@@ -1085,6 +1088,15 @@ priv fn selection_parent_ok(
         && base == shared_question(request)
 }
 
+priv fn open_leased_packs(
+    seal: QueryIndex, root: str, std_dir: Option<str>,
+) -> (str, OrdinalInterner, i32) needs { std.sys.Fs } fails { CacheFault } {
+    let lease = std_proof_lease_acquire(std_dir)?
+    errdefer std_proof_lease_release(mut lease)
+    let (pack_dir, ordinals) = seal.open_packs(root, std_dir)?
+    (pack_dir, ordinals, lease)
+}
+
 priv fn engine_attach(pin: CacheStamp, request: QueryRequest, envelope: Option<(QueryIndex, Option<blood_core.ContentDigest>)>) -> Cache needs { std.sys.Fs } fails { CacheFault } {
     let (seal, shared) = envelope ?? fail CacheFault.Missing
     let exact = reusable(seal, pin, request)
@@ -1092,9 +1104,10 @@ priv fn engine_attach(pin: CacheStamp, request: QueryRequest, envelope: Option<(
     let std_dir: Option<str> = if seal.image.prefix is .Some(_) {
         request_std_proof_dir(request)
     } else { .None }
-    let (pack_dir, ordinals) = seal.open_packs(request.cache_dir, std_dir)?
+    let (pack_dir, ordinals, lease) = open_leased_packs(seal, request.cache_dir, std_dir)?
     Cache {
-        pack_dir, std_proof_dir: std_dir, ordinals, library: seal.library, pin, mode: request.mode,
+        pack_dir, std_proof_dir: std_dir, std_proof_lease: lease, ordinals,
+        library: seal.library, pin, mode: request.mode,
         options_changed: !exact, parent: .Some(seal), image: .Some(seal.image),
         cache_cap_bytes: query_cache_cap_from_env()
     }

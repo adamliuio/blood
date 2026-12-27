@@ -170,6 +170,39 @@ test "fresh overlay and complete importer produce identical head and catalog; ov
         let .Some(.Member(id)) = cache.ordinals.resolve(p.intern_len + 1)? else { fail NotFound {} }
         assert id.hi == 7 && cache.ordinals.intern(.Member(id))? == p.intern_len + 1
 
+        // When both packaged sysroot and user cache hold packs and packaged is `ready()`,
+        // `proof_dir` prefers packaged; while a `Cache` is open against a `k2-std` entry,
+        // its shared `proof.lock` lease prevents `hc_remove_item_in` from pruning it.
+        {
+            let pkg_sys = "$dir/pkg-sys"
+            let pkg_root = std_bundle(pkg_sys, fresh.key)
+            let pkg_src = source.in_root(pkg_root)
+            std.sys.Fs.make_dir_all(pkg_src.dir)?
+            for entry in std.sys.Fs.list(source.dir)? {
+                let raw = std.sys.Fs.read("${source.dir}/${entry.name}")?
+                std.sys.Fs.write("${pkg_src.dir}/${entry.name}", raw)?
+            }
+            assert pkg_src.ready()
+            assert std.sys.Fs.exists("${pkg_src.dir}/proof.lock")?
+            let pkg_lib = QueryStd { dir: pkg_sys.clone(), ..fresh.clone() }
+            assert pkg_lib.proof_dir(location, q) == .Some(pkg_src.dir.clone())
+
+            let leased_q = blood.query.QueryRequest {
+                proofs: .None, std_proof_dir: .Some(pkg_src.dir.clone()), ..q.clone()
+            }
+            let leased = blood.query.open_cache(seal.pin, leased_q)?
+            defer leased.close()
+            assert leased.parent == .Some(seal)
+            let k2_fd = std.os.DirFd.open_dir_nofollow("$pkg_sys/k2-std")?
+            defer std.os.DirFd.close_quiet(move k2_fd)
+            let key_hex = std.text.to_hex(blood_core.packed(fresh.key))
+            assert !hc_remove_item_in(k2_fd, key_hex, HostCacheEntryKind.K2Std, true, false)
+            assert std.sys.Fs.exists("${pkg_src.dir}/memo.pack")?
+            leased.close()
+            assert hc_remove_item_in(k2_fd, key_hex, HostCacheEntryKind.K2Std, true, false)
+            assert !(std.sys.Fs.exists(pkg_root) ?? true)
+        }
+
         // `std_backing_intact` rejects deleted or mutated LIBRARY_WRITER rows under a matching
         // backing seal, and `query_std_overlay_with` leaves `memo` empty when rejected.
         let bundle = std_bundle(fresh.dir, fresh.key)
@@ -4566,7 +4599,9 @@ test "QueryStd.proof_dir resolves shared proofs without reading std tables and r
             scope: .Roots([]), copy_answers: false, collect_dependencies: false, ..base.clone()
         }
         let pkg_src = blood.query.StdSource.for_request(probe, sys_root) ?? fail NotFound {}
-        let usr_src = blood.query.StdSource.for_request(probe, user_root) ?? fail NotFound {}
+        let usr_src = pkg_src.in_root(user_root)
+        assert (blood.query.StdSource.for_prefix(base, sys_root) ?? fail NotFound {}).dir ==
+            pkg_src.dir
 
         // Neither directory has packs yet.
         assert lib.proof_dir(location, base) is .None
@@ -4612,6 +4647,9 @@ test "QueryStd.proof_dir resolves shared proofs without reading std tables and r
         assert lib.proof_dir(location, cold) is .None
         let no_up = blood.query.QueryRequest { upstream: .None, ..base.clone() }
         assert lib.proof_dir(location, no_up) is .None
+        let other_key = blood_core.digest("blood.test.qs-proof-dir.v1", b"other")
+        let wrong_up = blood.query.QueryRequest { upstream: .Some(other_key), ..base.clone() }
+        assert lib.proof_dir(location, wrong_up) is .None
         let empty_lib = QueryStd { paths: [], ..lib.clone() }
         assert empty_lib.proof_dir(location, base) is .None
 

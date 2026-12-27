@@ -1912,7 +1912,7 @@ test "intern lazy: verify_packs and repeat_check avoid duplicate base opens and 
         assert !repeat_check(pin, req.clone())
         std.sys.Fs.write_atomic(seal_path(dir, .BranchGreen), head_orig.view_of())?
 
-        // 2. Pinned `std` prefix (`std/intern.pack`, `std/memo.pack` + tail `intern.a`, `memo.a`).
+        // 2. Shared `std` prefix (`std_proof_dir/{intern,memo}.pack` + tail `intern.a`, `memo.a`).
         let key = blood_core.digest("vp.std.key", b"v1")
         let cert_dir = std.path.join(root, "cert")
         let proj_dir = std.path.join(root, "proj")

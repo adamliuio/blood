@@ -202,6 +202,7 @@ priv fn resident_state_put_cache(mut state: ResidentState, move entry: ResidentC
         state.store_dir = item.store_dir.clone()
     }
     cache_unmap_idle(mut item.cache)
+    std_proof_lease_release(mut item.cache.std_proof_lease)
     if state.cache_cap_override is .Some(cap) {
         item.cap_override = .Some(cap)
         item.cache.set_cache_cap_bytes(cap)
@@ -252,6 +253,7 @@ priv fn pinned_query_into_resident(move r: PinnedQuery) -> (Option<blood.store_v
         match retained_seal_of(c, cache_dir, owner.owner()) {
             .Some(seal) => {
                 cache_unmap_idle(mut c)
+                std_proof_lease_release(mut c.std_proof_lease)
                 .Some(ResidentCache { store_dir, cache_dir, index: index_kind, seal, cache: move c })
             }
             .None => {
@@ -267,7 +269,8 @@ priv fn pinned_query_into_resident(move r: PinnedQuery) -> (Option<blood.store_v
 }
 
 /// Closes OS `PackMap` mappings on `cache` without clearing in-memory ordinal hash tables,
-/// rows, blocks, or decoded objects; all readers reopen maps lazily via `pack_map_open`.
+/// rows, blocks, decoded objects, or an active `std_proof_lease`; idle retention and `Cache.close`
+/// release the lease explicitly, and readers reopen maps lazily via `pack_map_open`.
 priv fn cache_unmap_idle(mut cache: Cache) {
     memo_maps_close(mut cache.maps)
     pack_map_close(mut cache.ordinals.base_map)
@@ -386,31 +389,37 @@ priv fn open_or_reuse_cache(pin: CacheStamp, request: QueryRequest, move residen
             let verify_std_dir: Option<str> = if seal.image.prefix is .Some(_) {
                 req_std_dir
             } else { .None }
-            if (try seal.verify_packs(request.cache_dir, verify_std_dir)).ok() is .Some(_) {
-                let cap_override = item.cap_override
-                let cache = move item.cache
-                cache.pin = pin
-                cache.mode = request.mode
-                cache.library = seal.library
-                cache.borrow_base_dir = ""
-                cache.opened = .Some(seal)
-                cache.parent = .Some(seal)
-                cache.options_changed = options_changed
-                cache.instance_changed = false
-                cache.read_only = false
-                cache.foreign = false
-                cache.ancestor = false
-                cache.ancestor_subset = false
-                cache.seed_parent = false
-                cache.certifying = false
-                cache.seed = .None
-                cache.inputs.clear()
-                cache.certified.clear()
-                cache.stats = QueryStats {}
-                cache_unmap_idle(mut cache)
-                cache.set_cache_cap_bytes(cap_override ?? query_cache_cap_from_env())
-                reused = true
-                return cache
+            if (try std_proof_lease_acquire(verify_std_dir)) is .Ok(acquired) {
+                let lease = acquired
+                if (try seal.verify_packs(request.cache_dir, verify_std_dir)).ok() is .Some(_) {
+                    let cap_override = item.cap_override
+                    let cache = move item.cache
+                    cache.pin = pin
+                    cache.mode = request.mode
+                    cache.library = seal.library
+                    cache.borrow_base_dir = ""
+                    cache.opened = .Some(seal)
+                    cache.parent = .Some(seal)
+                    cache.options_changed = options_changed
+                    cache.instance_changed = false
+                    cache.read_only = false
+                    cache.foreign = false
+                    cache.ancestor = false
+                    cache.ancestor_subset = false
+                    cache.seed_parent = false
+                    cache.certifying = false
+                    cache.seed = .None
+                    cache.inputs.clear()
+                    cache.certified.clear()
+                    cache.stats = QueryStats {}
+                    cache_unmap_idle(mut cache)
+                    std_proof_lease_release(mut cache.std_proof_lease)
+                    cache.std_proof_lease = lease
+                    cache.set_cache_cap_bytes(cap_override ?? query_cache_cap_from_env())
+                    reused = true
+                    return cache
+                }
+                std_proof_lease_release(mut lease)
             }
         }
         resident_cache_close(mut item)

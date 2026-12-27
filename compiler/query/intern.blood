@@ -573,11 +573,9 @@ fn pack_map_read_into(m: PackMap, at: u64, size: u64, mut out: std.bytes.Bytes) 
     }
 }
 
-/// Releases all active read-only pack mappings, decoded-page caches, and scratch buffers held by `ix`.
-/// Keeps unflushed suffix state (`from_ord`, `hashes`, `slots`), directory tables (`frames`,
-/// `instances`, `missing`), and file metadata so `staged` or a later lazy remap stays valid.
-pub fn OrdinalInterner.close(mut ix: OrdinalInterner) {
-    pack_map_close(mut ix.base_map)
+/// Releases `ix`'s tail mapping, decoded-page caches, and scratch buffers while keeping
+/// an immutable external `base_map` open across non-base prefixed installs.
+priv fn intern_close_tail(mut ix: OrdinalInterner) {
     pack_map_close(mut ix.tail_map)
     ix.hints = Map.new()
     ix.values = Map.new()
@@ -587,6 +585,14 @@ pub fn OrdinalInterner.close(mut ix: OrdinalInterner) {
     ix.page_buf = std.bytes.Bytes.new()
     ix.page_out = []
     ix.zstd_scratch = std.compress.zstd.DecompressScratch.new()
+}
+
+/// Releases all active read-only pack mappings, decoded-page caches, and scratch buffers on `ix`.
+/// Keeps unflushed suffix state (`from_ord`, `hashes`, `slots`), directory tables (`frames`,
+/// `instances`, `missing`), and file metadata so `staged` or a later lazy remap stays valid.
+pub fn OrdinalInterner.close(mut ix: OrdinalInterner) {
+    pack_map_close(mut ix.base_map)
+    intern_close_tail(mut ix)
 }
 
 priv fn intern_scratch_release(mut ix: OrdinalInterner, peak: u64) {

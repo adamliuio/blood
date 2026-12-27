@@ -60,18 +60,36 @@ priv fn std_target_differs(
         params.contains(close_root_mode_key())
 }
 
-priv fn std_question(request: QueryRequest) -> Option<QueryRequest> {
-    if request.mode is .Cold || request.durable.len() == 0 || request.upstream is .None || request.copy_answers || request.collect_dependencies { return .None }
-    if !seal_domains_ok(request.domains) || !request.ban.permits(request.ban, request.domains.check.space) { return .None }
-    match request.scope {
-        .Default(skip) if skip == request.durable => ()
-        .Roots(_) => ()
-        _ => return .None
+@derive(Copy, Eq)
+priv enum StdQuestionMode { Seed, Prefix }
+
+priv fn std_question_for(
+    request: QueryRequest,
+    mode: StdQuestionMode,
+) -> Option<QueryRequest> {
+    if request.mode is .Cold || request.durable.len() == 0 || request.upstream is .None {
+        return .None
     }
-    for input in request.parameters.keys_view() { if input.kind is .Parameter && !(input.subject is .Group(_)) { return .None } }
+    if !seal_domains_ok(request.domains) ||
+        !request.ban.permits(request.ban, request.domains.check.space)
+    {
+        return .None
+    }
+    if mode is .Seed {
+        if request.copy_answers || request.collect_dependencies { return .None }
+        match request.scope {
+            .Default(skip) if skip == request.durable => ()
+            .Roots(_) => ()
+            _ => return .None
+        }
+        for input in request.parameters.keys_view() {
+            if input.kind is .Parameter && !(input.subject is .Group(_)) { return .None }
+        }
+    }
     let q = QueryRequest {
         cache_dir: "", scope: .Roots([]), copy_answers: false, mode: .Incremental,
-        durable: request.durable.clone(), upstream: request.upstream, domains: request.domains, ban: request.ban
+        durable: request.durable.clone(), upstream: request.upstream,
+        domains: request.domains, ban: request.ban,
     }
     let key = close_target_key()
     let target_raw = request.parameters.get_cloned(key) ?? return .None
@@ -79,13 +97,15 @@ priv fn std_question(request: QueryRequest) -> Option<QueryRequest> {
     // Prebuilt proofs are certified at `dev_image: false`, empty `exports`/`ffi_packages`/
     // `native_callbacks`, `state: .None`, and no `close_root_mode_key()`.
     // Normalize only those so `triple`, `runtime`, and `options` remain bound.
-    // Restrict normalized hits to `.Roots(_)` because `QuerySession.output` skips
+    // Restrict normalized seeding hits to `.Roots(_)` because `QuerySession.output` skips
     // `memo_holds` when `workspace_roots(scope)` is true (`.Default(_)`).
-    if request.parameters.get_view(close_root_mode_key()) is .Some(mode_raw) {
-        let _ = blood_core.unpacked<LinkRootMode>(mode_raw.view_of()) ?? return .None
+    if mode is .Seed {
+        if request.parameters.get_view(close_root_mode_key()) is .Some(mode_raw) {
+            let _ = blood_core.unpacked<LinkRootMode>(mode_raw.view_of()) ?? return .None
+        }
     }
     if std_target_differs(target, request.parameters) {
-        if !(request.scope is .Roots(_)) { return .None }
+        if mode is .Seed && !(request.scope is .Roots(_)) { return .None }
         target.dev_image = false
         target.exports = []
         target.ffi_packages = []
@@ -101,21 +121,51 @@ priv fn std_question(request: QueryRequest) -> Option<QueryRequest> {
     .Some(move q)
 }
 
+priv fn std_question(request: QueryRequest) -> Option<QueryRequest> {
+    std_question_for(request, .Seed)
+}
+
+priv fn std_key_of(request: QueryRequest, q: QueryRequest) -> blood_core.ContentDigest {
+    let raw: Vec<u8> = []
+    bind.Pack.pack(
+        (request.domains.check.space.toolchain, request.upstream, blood_core.CACHE_FORMAT),
+        mut raw.items,
+    )
+    bind.Pack.pack(SEAL_DOMAIN, mut raw.items)
+    bind.Pack.pack((request.domains, request.ban, seal_coverage(q)), mut raw.items)
+    blood_core.digest("b2.query.std-key.v1", raw.view_of())
+}
+
 /// Both cache formats are inputs. Neither a phase wire change nor a new
 /// query seal interpretation can inherit a certificate from an older tool.
 priv fn std_key(request: QueryRequest) -> Option<blood_core.ContentDigest> {
     let q = std_question(request) ?? return .None
-    let raw: Vec<u8> = []
-    bind.Pack.pack((request.domains.check.space.toolchain, request.upstream, blood_core.CACHE_FORMAT), mut raw.items)
-    bind.Pack.pack(SEAL_DOMAIN, mut raw.items)
-    bind.Pack.pack((request.domains, request.ban, seal_coverage(q)), mut raw.items)
-    .Some(blood_core.digest("b2.query.std-key.v1", raw.view_of()))
+    .Some(std_key_of(request, q))
+}
+
+priv fn std_source_at(root: str, key: blood_core.ContentDigest) -> StdSource {
+    let id = std.text.to_hex(blood_core.packed(key))
+    StdSource { dir: "$root/proofs/$id", key }
 }
 
 pub fn StdSource.for_request(request: QueryRequest, root: str) -> Option<StdSource> {
     let key = std_key(request) ?? return .None
-    let id = std.text.to_hex(blood_core.packed(key))
-    .Some(StdSource { dir: "$root/proofs/$id", key })
+    .Some(std_source_at(root, key))
+}
+
+/// Computes the `proofs/<id>` source for an already-prefixed workspace cache.
+/// Shares the normalized key projection with [[StdSource.for_request]] while
+/// skipping seeding-only guards (`copy_answers`, `collect_dependencies`,
+/// non-group parameters, and `.Default` scope restrictions).
+pub fn StdSource.for_prefix(request: QueryRequest, root: str) -> Option<StdSource> {
+    let q = std_question_for(request, .Prefix) ?? return .None
+    .Some(std_source_at(root, std_key_of(request, q)))
+}
+
+/// Returns a `StdSource` pointing at `"$root/proofs/<id>"` for `s`'s existing
+/// proof key without re-hashing. `genesis_dir` and `used` start at their defaults.
+pub fn StdSource.in_root(s: StdSource, root: str) -> StdSource {
+    std_source_at(root, s.key)
 }
 
 /// The cache root that owns `dir = "$root/proofs/$id"` under `flavor`, or `.None`
@@ -597,6 +647,69 @@ priv fn std_verify_backing_table(
     }
 }
 
+/// Sentinel stored in `Cache.std_proof_lease` when no shared `proof.lock` fd is held.
+priv const STD_PROOF_LEASE_NONE: i32 = -1i32
+
+/// Releases a shared `proof.lock` descriptor returned by [[std_proof_lease_acquire]]
+/// (always a real host descriptor verified via `Fs.native_fd`). Safe to call repeatedly.
+priv fn std_proof_lease_release(mut raw: i32) {
+    if raw < 0i32 { return }
+    let fd = std.os.from_raw(raw)
+    raw = STD_PROOF_LEASE_NONE
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.lock(fd, .Unlock) ?? ()
+        std.sys.close_quiet(move fd)
+    }
+}
+
+/// Acquires a non-blocking shared read-only lock on an existing `$dir/proof.lock`
+/// without creating it (safe on read-only packaged sysroots). Returns
+/// [[STD_PROOF_LEASE_NONE]] when `dir` is `.None` or empty, on Wasm, when
+/// `proof.lock` is absent, or when `Fs.native_fd` reports a virtual filesystem
+/// layer. Re-checks `lstat` after locking so a concurrent pruner rename or unlink
+/// fails closed with `CacheFault.Stale`.
+priv fn std_proof_lease_acquire(
+    dir: Option<str>,
+) -> i32 needs { std.sys.Fs } fails { CacheFault } {
+    if std.os.target() is .Wasm { return STD_PROOF_LEASE_NONE }
+    let .Some(root) = dir else { return STD_PROOF_LEASE_NONE }
+    if root.len() == 0 { return STD_PROOF_LEASE_NONE }
+    let path = "$root/proof.lock"
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return STD_PROOF_LEASE_NONE }
+            fail CacheFault.Stale
+        }
+    }
+    let fd_st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(st) if st.kind is .File => st
+        _ => {
+            std.sys.close_quiet(move fd)
+            fail CacheFault.Stale
+        }
+    }
+    if std.sys.Fs.native_fd(fd) is .None {
+        std.sys.close_quiet(move fd)
+        return STD_PROOF_LEASE_NONE
+    }
+    if (try std.sys.Fs.lock(fd, .SharedNonBlocking)) is .Err(_) {
+        std.sys.close_quiet(move fd)
+        fail CacheFault.Stale
+    }
+    let still_same = match (try std.sys.Fs.lstat(path)) {
+        .Ok(path_st) => path_st.kind is .File && path_st.file_id() == fd_st.file_id()
+        .Err(_) => false
+    }
+    if !still_same {
+        std.sys.Fs.lock(fd, .Unlock) ?? ()
+        std.sys.close_quiet(move fd)
+        fail CacheFault.Stale
+    }
+    std.os.into_raw(move fd)
+}
+
 /// K2 derives the difference from the mounted roots. It is not a history
 /// edge, and the conductor still runs a Reconcile at the project's own pin.
 fn seed_std(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryRequest) -> Option<QueryRequest> needs { std.sys.Fs } {
@@ -614,6 +727,8 @@ fn seed_std(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryR
     let options_changed = std_target_differs(target, request.parameters)
     let instance_changed = target.dev_image
     let start = std.rt.monotonic_ns()
+    let lease_guard = (try std_proof_lease_acquire(.Some(source.dir.clone()))).ok() ?? return .None
+    defer std_proof_lease_release(mut lease_guard)
     let proof = source.read_proof() ?? return .None
     let p = proof.prefix
     if proof.hints.len() != (p.intern_len.to_u64() * 2 + 1) * 8 { return .None }
@@ -665,6 +780,8 @@ fn seed_std(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryR
         length: p.memo_size, stamp: 0, root: proof.root, base_root: proof.root
     }
     cache.close()
+    cache.std_proof_lease = lease_guard
+    lease_guard = STD_PROOF_LEASE_NONE
     cache.seed = .Some(p)
     // Match `borrow_workspace_seal_at`: the caller's live wave keeps its own
     // `CloseTarget`, while `std.proof` was certified at `dev_image: false, exports: [], ffi_packages: [], native_callbacks: [], state: .None`.

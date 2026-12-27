@@ -955,6 +955,9 @@ fn cache_ensure_memo_base(mut cache: Cache, image: Image) needs { std.sys.Fs } f
         return
     }
     pack_map_close(mut cache.maps.base)
+    if image.prefix is .Some(_) && cache.std_proof_lease < 0i32 {
+        cache.std_proof_lease = std_proof_lease_acquire(cache.std_proof_dir)?
+    }
     cache.maps.base = try { pack_map_open(path, expect)? } catch {
         fault => { cache.borrow_base_dir = ""; fail fault }
     }
@@ -2482,10 +2485,15 @@ priv fn write_run(
     }
     let root_raw = pack_run(w.run)
     let root = append_maybe_compressed(fd, mut w.end, w.origin, root_raw.view_of(), mut zs)?
-    // Release any active memo mappings before truncating (required on Windows for
+    // Release writable memo mappings before truncating (required on Windows for
     // `ERROR_USER_MAPPED_FILE` and prevents reads past the shrunk tail on POSIX).
+    // A non-base prefixed install writes only its tail, so keep the shared read-only base mapped.
     w.close_frozen()
-    memo_maps_close(mut cache.maps)
+    if keeps_shared_std_base(w.kind, cache) {
+        pack_map_close(mut cache.maps.tail)
+    } else {
+        memo_maps_close(mut cache.maps)
+    }
     std.sys.Fs.truncate(fd, w.end - w.origin) ?? fail CacheFault.Storage
     root
 }
@@ -2494,6 +2502,12 @@ priv fn write_run(
 /// Only a single live segment larger than the change budget needs a new base.
 @derive(Copy)
 enum Install { Base, Append, Fold }
+
+priv fn keeps_shared_std_base(kind: Install, cache: Cache) -> bool {
+    !(kind is .Base) && (
+        cache.seed is .Some(_) || (cache.image is .Some(old) && old.prefix is .Some(_))
+    )
+}
 
 /// Maximum live tail size before compaction, as `base / TAIL_BUDGET_DIVISOR` (50%).
 const TAIL_BUDGET_DIVISOR: u64 = 2
@@ -3316,9 +3330,13 @@ priv fn install_log(
     if !fresh {
         let shared = blood.store_v2.shared_linked_pack_stat(dest) ?? fail .Storage
         if shared is .Some(expected) {
-            // Release active mappings before renaming the detached copy over `dest`.
+            // Release writable mappings before renaming the detached copy over `dest`.
             w.close_frozen()
-            memo_maps_close(mut cache.maps)
+            if prefix is .Some(_) {
+                pack_map_close(mut cache.maps.tail)
+            } else {
+                memo_maps_close(mut cache.maps)
+            }
             detach_shared_pack(dest, expected)?
         }
     }
@@ -3345,11 +3363,17 @@ priv fn install_log(
     // A seeded install must move the resident interner's writable tail path off
     // the shared source directory onto `w.dir` even when this wave interned
     // nothing new, while keeping `base_path` on the read-only `std_proof_dir`.
-    // Release active memo and interner mappings before staging writes/truncates or renaming
-    // over a pack destination (prevents Windows `ERROR_SHARING_VIOLATION` / `ERROR_USER_MAPPED_FILE`).
+    // Release writable memo and interner mappings before staging writes/truncates or renaming
+    // over a pack destination (prevents Windows `ERROR_SHARING_VIOLATION` /
+    // `ERROR_USER_MAPPED_FILE`). Keep the external read-only base mapped on prefixed installs.
     w.close_frozen()
-    memo_maps_close(mut cache.maps)
-    cache.ordinals.close()
+    if prefix is .Some(_) {
+        pack_map_close(mut cache.maps.tail)
+        intern_close_tail(mut cache.ordinals)
+    } else {
+        memo_maps_close(mut cache.maps)
+        cache.ordinals.close()
+    }
     let (borrowed, next_borrow_dir): (Option<BorrowedBase>, str) = if w.kind is .Fold && cache.foreign && prefix is .None {
         let (target_dir, ref_dir) = borrow_plan ?? fail CacheFault.Invariant
         let old = cache.image ?? fail CacheFault.Invariant
@@ -3414,7 +3438,9 @@ priv fn install_log(
         match cache.opened {
             .Some(prior) if prior.image.slot != w.slot => {
                 let old_dir = prior.image.slot.dir(request.cache_dir)
-                if old_dir != w.dir && old_dir != next_borrow_dir {
+                if old_dir != w.dir && old_dir != next_borrow_dir &&
+                    !(next_std_dir is .Some(sd) && sd == old_dir)
+                {
                     .Some((prior.image.slot, move old_dir))
                 } else { .None }
             }
@@ -3435,6 +3461,7 @@ priv fn install_log(
     cache.foreign = false
     cache.pack_dir = move w.dir
     cache.borrow_base_dir = move next_borrow_dir
+    if next_std_dir is .None { std_proof_lease_release(mut cache.std_proof_lease) }
     cache.std_proof_dir = move next_std_dir
     if !(w.kind is .Append) {
         // Old page filters and cached block numbers belong to the discarded run set.
@@ -3465,5 +3492,7 @@ priv fn install_log(
     cache.dirty.clear()
     if retired_dir is .Some((old_slot, old_dir)) { remove_retired_slot(old_slot, old_dir) }
     if retired_tail is .Some(old_tail) { remove_retired_tail(cache.pack_dir, old_tail) }
-    if rotate { remove_std_packs(cache.pack_dir) }
+    if rotate && !(cache.std_proof_dir is .Some(sd) && sd == "${cache.pack_dir}/std") {
+        remove_std_packs(cache.pack_dir)
+    }
 }
