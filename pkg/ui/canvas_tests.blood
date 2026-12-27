@@ -1149,8 +1149,7 @@ priv fn scaled_canvas_draw(s: ScaledCanvasApp, mut v: ui.View<u64>) {
     })
 }
 
-test "scaled keeps normalized stroke trim window and clamps scaled dash period" {
-    let white = ui.Color.srgb(255, 255, 255, 1.0)
+test "scale_stroke keeps normalized stroke trim window and scales dash period" {
     let scales: [f32; 2] = [0.5, 2.0]
     for k in scales {
         let app = ScaledCanvasApp { scale: k }
