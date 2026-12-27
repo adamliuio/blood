@@ -581,7 +581,7 @@ priv fn plan_short_path(mut row_paths: Map<u32, blood.SlotPath>, row: u32, path:
         return existing.to_owned()
     }
     row_paths.insert(row, path.clone())
-    path
+    path.clone()
 }
 
 /// Records `path` in `row_paths` when absent or strictly shorter, without cloning on a non-update.
@@ -979,7 +979,7 @@ priv fn plan_lay_out(
                             }
                             LayFields.Deferred { partial } => {
                                 if !deferred {
-                                    // Collect earlier complete variants' field types only on deferral.
+                                    // Collect earlier variants' field types only on deferral.
                                     for prev in bvars { for f in prev.fields { parts.push(f.ty) } }
                                     bvars.clear()
                                     deferred = true
