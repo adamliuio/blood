@@ -2463,7 +2463,7 @@ fn test_request(verb: str, split: SplitFlags) -> TestRequest fails { CliError } 
     if dev && release {
         fail CliError.BadOperand { verb: verb.clone(), arg: "--dev/--release", want: "either --dev or --release, not both" }
     }
-    if last && (n > 0 || filtered || tag_filtered || exact || fail_fast || all_reaching || list || trace || timed || show_output || update || has_slowest || trials is Option.Some || shrink_probes is Option.Some || dev || release || guard.enabled() || sanitizer.is_enabled() || !(cases is .Default) || !(engine is .Auto)) {
+    if last && (n > 0 || filtered || tag_filtered || exact || fail_fast || all_reaching || list || trace || timed || show_output || update || has_slowest || trials is Option.Some || shrink_probes is Option.Some || dev || release || guard.enabled() || sanitizer.is_enabled() || !(cases is .Default) || !(engine is .Auto) || split.switches.contains("--offline")) {
         fail CliError.BadOperand { verb: verb.clone(), arg: "--last", want: "--last takes no other options (only global flags such as --db or --json)", refusal: true }
     }
     if trials is Option.Some {
