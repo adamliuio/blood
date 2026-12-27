@@ -292,7 +292,7 @@ priv fn plan_ensure_scalar(mut m: compiler.BirModule, scalar: compiler.BirScalar
 }
 
 priv fn plan_arg_is_text(g: blood.cfg.Cfg, ty_map: Vec<u32>, m: compiler.BirModule, arg: blood.cfg.Arg) -> bool {
-    let ty_id = inst_arg_ty(g, arg) ?? return false
+    let ty_id = g.arg_ty(arg) ?? return false
     let idx = blood.Ordinal.index(ty_id)
     if idx >= ty_map.len() { return false }
     let bt = ty_map[idx]

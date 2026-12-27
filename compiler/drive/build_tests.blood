@@ -3032,7 +3032,7 @@ pub fn main() -> u8 {
 @timeout(secs: 180)
 test "drive e2e: @derive(Eq, Ord, std.Hash, Show) supports view fields and refuses constructing derives (#7723)" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        if !(std.os.target() is .Linux | .MacOs) { return }
+        if !(std.os.target() is .Linux | .MacOs) { std.test.skip("requires Linux or macOS host"); return }
         blood.dev_x64.enable_test_host_override()
         let dir = build_scratch()?
         defer { std.os.remove_all(dir) ?? () }
@@ -3050,14 +3050,44 @@ namespace app
 @derive(Eq) pub struct OV8 { pub x: Option<view view view view view view view view u64> }
 @derive(Eq, Ord, std.Hash, Show) pub enum Choice { Empty, Pos(view u64), Text { s: view str } }
 @derive(Eq, Ord, std.Hash, Show) pub struct Gen<T> { pub x: view T }
+@derive(Eq, Ord, std.Hash, Show) pub struct G2<T> { pub x: view view T }
+@derive(Eq) pub struct GV8<T> { pub x: view view view view view view view view T }
+@derive(Eq, Ord, std.Hash, Show) pub struct OptGen<T> { pub o: Option<view T> }
+@derive(Eq, Ord, std.Hash, Show) pub struct ArrGen<T> { pub a: [view T; 2] }
+@derive(Eq, Ord, std.Hash, Show) pub struct TupGen<T> { pub p: (view T, i32) }
 @derive(Eq, Ord, std.Hash, Show) pub enum GenEnum<T> { Empty, One(view T), Named { v: view T } }
 @derive(Eq, Ord, std.Hash, Show) pub struct Node { pub label: view str, pub next: Option<view Node> }
+@derive(Eq) pub struct MapBox { pub m: Map<view str, i32> }
+@derive(Eq) pub struct SetBox { pub s: Set<view i32> }
+pub trait Dep { fn tag(x: Self) -> i32 }
+impl Dep for i32 { fn tag(x: i32) -> i32 { x } }
+pub struct DepBox<T> { pub v: T }
+impl<T: Dep> std.Eq for DepBox<T> { fn eq(a: DepBox<T>, b: DepBox<T>) -> bool { Dep.tag(a.v) == Dep.tag(b.v) } }
+@derive(Eq) pub struct UseDep { pub d: DepBox<view i32> }
 @derive(std.Name) pub enum InnerName { Leaf }
 @derive(std.Name) pub enum OuterName { Wrap(view InnerName) }
+@derive(std.Name) pub enum GenName<T> { Wrap(view T) }
 pub type NonEmpty = str where self.len() > 0
 impl std.Eq for NonEmpty { fn eq(a: NonEmpty, b: NonEmpty) -> bool { std.Eq.eq<str>(a, b) } }
 @derive(Default) pub struct OptDef { pub o: Option<view u64> }
 @derive(Copy) pub struct CopyView { pub n: view u64 }
+
+@inline priv fn check_eq<T: Eq>(a: view T, b: view T, f: bool -> bool) -> bool { f(std.Eq.eq<T>(a, b)) }
+@inline priv fn check_eq_inferred<T: Eq>(a: view T, b: view T, f: bool -> bool) -> bool { f(std.Eq.eq(a, b)) }
+@inline priv fn apply_bool(v: bool, f: bool -> bool) -> bool { f(v) }
+@inline priv fn check_eq_eager<T: Eq>(a: view T, b: view T, f: bool -> bool) -> bool {
+    let side: u64 = 0
+    let r = std.Eq.eq<T>(a, { side += 1; b })
+    assert side == 1
+    f(r)
+}
+priv fn eager_eq_expanded(move x: view view u64, y: view view u64) -> bool {
+    let hits: u64 = 0
+    let r = apply_bool(std.Eq.eq<view view u64>(x, { hits += 1; y })) { ok => { hits += 1; ok } }
+    assert hits == 2
+    r
+}
+priv fn name_of_view<T: std.Name>(x: view T) -> str { x.name() }
 
 test "derived Eq Ord Hash Show run on view fields" {
     let (a, b): (u64, u64) = (1, 2)
@@ -3185,6 +3215,69 @@ test "derived Eq Ord Hash Show run on view fields" {
     let vleaf: view InnerName = leaf
     let wrapped: OuterName = .Wrap(vleaf)
     assert wrapped.name() == "wrap: leaf"
+    let gwrapped: GenName<InnerName> = .Wrap(vleaf)
+    assert gwrapped.name() == "wrap: leaf"
+    assert name_of_view(vleaf) == "leaf"
+    // Generic view^2 T, view^8 T, Option<view T>, [view T; 2], and (view T, i32).
+    assert G2 { x: vva } != G2 { x: vvb }
+    assert G2 { x: vvs1 } == G2 { x: vvs1 }
+    assert G2 { x: vvs1 } != G2 { x: vvs2 }
+    assert std.Ord.cmp(G2 { x: vvs1 }, G2 { x: vvs2 }) is .Less
+    assert std.Hash.hash(G2 { x: vvs1 }) != std.Hash.hash(G2 { x: vvs2 })
+    assert std.text.show(G2 { x: vvs1 }) == "G2 { x: alpha }"
+    assert G2 { x: vva1 } != G2 { x: vva2 }
+    assert G2 { x: vvsl1 } != G2 { x: vvsl2 }
+    assert GV8 { x: x8 } == GV8 { x: x8 }
+    assert OptGen<u64> { o: .Some(va) } != OptGen<u64> { o: .Some(vb) }
+    assert std.Ord.cmp(OptGen<str> { o: .Some(vs1) }, OptGen<str> { o: .Some(vs2) }) is .Less
+    assert std.Hash.hash(OptGen<str> { o: .Some(vs1) }) != std.Hash.hash(OptGen<str> { o: .Some(vs2) })
+    assert std.text.show(OptGen<str> { o: .Some(vs1) }) == "OptGen { o: Option.Some { value: alpha } }"
+    let (og1, og2): (OptGen<view str>, OptGen<view str>) = (OptGen { o: .Some(vvs1) }, OptGen { o: .Some(vvs2) })
+    assert og1 == og1
+    assert og1 != og2
+    assert ArrGen { a: [vs1, vs2] } != ArrGen { a: [vs2, vs1] }
+    assert std.Ord.cmp(ArrGen { a: [va, vb] }, ArrGen { a: [vb, va] }) is .Less
+    assert ArrGen<view str> { a: [vvs1, vvs2] } != ArrGen<view str> { a: [vvs2, vvs1] }
+    assert TupGen<str> { p: (vs1, 1) } != TupGen<str> { p: (vs2, 1) }
+    // Dependent non-generic trait bounds (std.Hash via Map/Set, and user Dep).
+    let m1 = Map.new<view str, i32>()
+    m1.insert(move vs1, 10)
+    let m2 = Map.new<view str, i32>()
+    m2.insert(move vs1, 10)
+    let m3 = Map.new<view str, i32>()
+    m3.insert(move vs2, 10)
+    let mb2 = MapBox { m: m2 }
+    assert MapBox { m: m1 } == mb2
+    assert mb2 != MapBox { m: m3 }
+    let (k1, k2): (i32, i32) = (3, 4)
+    let (vk1, vk2): (view i32, view i32) = (k1, k2)
+    let st1 = Set.new<view i32>()
+    let _ = st1.insert(move vk1)
+    let st2 = Set.new<view i32>()
+    let _ = st2.insert(move vk2)
+    assert SetBox { s: st1 } != SetBox { s: st2 }
+    assert UseDep { d: DepBox<view i32> { v: vk1 } } == UseDep { d: DepBox<view i32> { v: vk1 } }
+    assert UseDep { d: DepBox<view i32> { v: vk1 } } != UseDep { d: DepBox<view i32> { v: vk2 } }
+    // Spliced generic block-taking calls (mutating `hits` forces the `expand_cfg` path).
+    let hits: u64 = 0
+    assert check_eq<view [u8; 2]>(vva1, vva1) { ok => { hits += 1; ok } }
+    assert !check_eq<view [u8; 2]>(vva1, vva2) { ok => { hits += 1; ok } }
+    assert check_eq<view str>(vvs1, vvs1) { ok => { hits += 1; ok } }
+    assert !check_eq<view str>(vvs1, vvs2) { ok => { hits += 1; ok } }
+    assert !check_eq<view [u8]>(vvsl1, vvsl2) { ok => { hits += 1; ok } }
+    assert check_eq<view view view view view view view view u64>(x9, x9) { ok => { hits += 1; ok } }
+    assert !check_eq_inferred<view str>(vvs1, vvs2) { ok => { hits += 1; ok } }
+    assert !check_eq_inferred<view [u8; 2]>(vva1, vva2) { ok => { hits += 1; ok } }
+    assert hits == 8
+    // Eagerly acquired `Op.Read` operands across a side-effecting second argument in expanded
+    // graphs (including `peel_op_self_views` feeding `lower_array_eq_calls`).
+    assert !eager_eq_expanded(move vva, vvb)
+    assert eager_eq_expanded(move vva, vva)
+    assert check_eq_eager<view [u8; 2]>(vva1, vva1) { ok => { hits += 1; ok } }
+    assert !check_eq_eager<view [u8; 2]>(vva1, vva2) { ok => { hits += 1; ok } }
+    assert check_eq_eager<view str>(vvs1, vvs1) { ok => { hits += 1; ok } }
+    assert !check_eq_eager<view str>(vvs1, vvs2) { ok => { hits += 1; ok } }
+    assert hits == 12
     let od: OptDef = std.Default.default()
     let cv = CopyView { n: va }
     let cv2 = cv
@@ -3212,9 +3305,11 @@ namespace app
 @derive(Default) pub struct BadDef { pub n: view u64 }
 @derive(Default) pub struct BadGenDef<T> { pub x: view T }
 @derive(std.Json) pub struct BadJson { pub n: view u64 }
+@derive(std.Json) pub struct BadGenJson<T> { pub x: view T }
 @derive(std.Json) pub struct BadOptJson { pub o: Option<view u64> }
 @derive(std.Draw) pub struct BadDraw { pub n: view u64 }
-@derive(Eq) pub struct BadOptGen<T> { pub o: Option<view T> }
+@derive(Eq) pub struct BadGV9<T> { pub x: view view view view view view view view view T }
+@derive(Eq) pub struct BadOptGV9<T> { pub o: Option<view view view view view view view view view T> }
 @derive(Eq) pub struct BadVVStr { pub s: view view str }
 @derive(Eq) pub struct BadVVSlice { pub bs: view view [u8] }
 @derive(Eq) pub struct BadVVArr { pub a: view view [u8; 2] }
@@ -3227,19 +3322,48 @@ namespace app
         let rep = tgt_run_with_std(bad_inv, dir, mut lib, id)?
         assert rep.code == 1
         let wants = [
-            "(Default_for_BadDef)", "(Default_for_BadGenDef)", "(Json_for_BadJson)", "(Json_for_BadOptJson)",
-            "(Draw_for_BadDraw)", "(Eq_for_BadOptGen)", "(Eq_for_BadVVStr)", "(Eq_for_BadVVSlice)",
-            "(Eq_for_BadVVArr)", "(Eq_for_BadVVRef)", "(Eq_for_BadV9)", "(Eq_for_BadOV9)",
-            "(Ord_for_BadSlice)", "(Show_for_BadSlice)",
+            "(Default_for_BadDef)", "(Default_for_BadGenDef)", "(Json_for_BadJson)", "(Json_for_BadGenJson)",
+            "(Json_for_BadOptJson)", "(Draw_for_BadDraw)", "(Eq_for_BadGV9)", "(Eq_for_BadOptGV9)",
+            "(Eq_for_BadVVStr)", "(Eq_for_BadVVSlice)", "(Eq_for_BadVVArr)", "(Eq_for_BadVVRef)",
+            "(Eq_for_BadV9)", "(Eq_for_BadOV9)", "(Ord_for_BadSlice)", "(Show_for_BadSlice)",
         ]
-        for want in wants {
-            assert rep.text.contains(want)
+        let rep_lines = std.text.lines(rep.text)
+        let derive_refusals: u64 = 0
+        for line in rep_lines {
+            if line.starts_with("[expand] rejected derive_attr:") { derive_refusals += 1 }
         }
-        assert rep.text.contains("error: 14 definition(s) refused")
-        assert rep.text.contains("derive_attr")
+        assert derive_refusals == wants.len()
+        for want in wants {
+            let matched = for line in rep_lines {
+                if line.starts_with("[expand] rejected derive_attr:") && line.contains(want) { break true }
+            } else { false }
+            assert matched
+        }
+        assert rep.text.contains("error: 16 definition(s) refused")
         assert !rep.text.contains("invalid BIR")
         assert !rep.text.contains("[check]")
         assert !rep.text.contains("[access]")
         assert !rep.text.contains("[lower]")
+        tgt_write("$dir/app/bad_hint.blood", """
+namespace app
+pub fn miss_eq<T>(x: view T) -> bool { std.Eq.eq(x, x) }
+pub fn miss_def<T: Default>() -> view T { std.Default.default<view T>() }
+pub fn miss_v9<T: Eq>(x: view view view view view view view view view T) -> bool { std.Eq.eq(x, x) }
+@inline priv fn apply_hint(v: bool, f: bool -> bool) -> bool { f(v) }
+pub fn rebind_eq_expanded(move x: view view u64, y: view view u64) -> bool {
+    let hits: u64 = 0
+    apply_hint(std.Eq.eq<view view u64>(x, { x = y; y })) { ok => { hits += 1; ok } }
+}
+""")?
+        let hint_inv = CliInvocation { errors: .All, ..tgt_inv(db, .Check { names: ["app/bad_hint.blood"] }) }
+        let hrep = tgt_run_with_std(hint_inv, dir, mut lib, id)?
+        assert hrep.code == 1
+        assert hrep.text.contains("add a `T: std.Eq` bound on the type parameter")
+        assert hrep.text.contains("a bound on `T` doesn't cover `view T`")
+        assert hrep.text.contains("a bound on `T` doesn't cover `view view view view view view view view view T`")
+        let rebind_refused = for line in std.text.lines(hrep.text) {
+            if line.starts_with("[access] rejected live_view:") && line.contains("app.rebind_eq_expanded") { break true }
+        } else { false }
+        assert rebind_refused
     }
 }
