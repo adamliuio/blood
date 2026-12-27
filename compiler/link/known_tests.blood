@@ -113,6 +113,18 @@ priv fn KnownFixture.deep() -> compiler.BirFunction {
     osk_fn([], 0, [0], 0, [osk_block(0, [osk_unit(0)], osk_ret(0))])
 }
 
+/// Unrelated prunable root (`if false { () } else { () }`) appended as a
+/// positive control so negative opening tests prove the pass did not abort.
+priv fn KnownFixture.ctrl(id: u64) -> LinkUnit fails { std.Malformed } {
+    let f = osk_fn([], 0, [2, 0, 0], 0, [
+        osk_block(0, [osk_op(.Const { dst: 0, value: .Bool { value: false } })],
+            osk_branch(0, 1, 2)),
+        osk_block(1, [osk_unit(1)], osk_ret(1)),
+        osk_block(2, [osk_unit(2)], osk_ret(2)),
+    ])
+    KnownFixture.lu(id, f, [])?
+}
+
 priv fn KnownFixture.pass(r: u32) -> compiler.BirInst {
     osk_op(.Call { dst: 1, callee: 2, args: [.ByValue { reg: r, convention: .Read }] })
 }
@@ -387,8 +399,10 @@ test "prune_dead_branches opens types on Deref, Index, UnionField writes and Uni
             KnownFixture.lu(1, KnownFixture.show(), [2])?,
             KnownFixture.lu(2, KnownFixture.deep(), [])?,
             KnownFixture.lu_ext(3, main, [1, 79], [slot_ty])?,
+            KnownFixture.ctrl(99)?,
         ]
-        assert prune_dead_branches(mut units, roots.view_of(), consts.view_of(), noms).is_empty()
+        let rc: Vec<u64> = [2, 3]
+        assert prune_dead_branches(mut units, rc.view_of(), consts.view_of(), noms) == [3]
     }
     // A `repr: .Union` nominal containing `Pick` opens `Pick` even without a direct write.
     let unoms = KnownFixture.noms(); KnownFixture.add_box(mut unoms, 80, .Union, false)
@@ -396,8 +410,10 @@ test "prune_dead_branches opens types on Deref, Index, UnionField writes and Uni
         KnownFixture.lu(1, KnownFixture.show(), [2])?,
         KnownFixture.lu(2, KnownFixture.deep(), [])?,
         KnownFixture.lu(3, ctrl_main, [1])?,
+        KnownFixture.ctrl(99)?,
     ]
-    assert prune_dead_branches(mut uu, roots.view_of(), consts.view_of(), unoms).is_empty()
+    let ur: Vec<u64> = [2, 3]
+    assert prune_dead_branches(mut uu, ur.view_of(), consts.view_of(), unoms) == [3]
 }
 
 test "prune_dead_branches never turns empty made on a live switch or tag branch into a trap" {
@@ -441,7 +457,7 @@ test "prune_dead_branches never turns empty made on a live switch or tag branch 
 }
 
 test "prune_dead_branches opens RtCellAddr, MakeFn, MakeStackFn, CCall callbacks, and escaping fn" {
-    let roots: Vec<u64> = [2]; let consts: Vec<KnownConst> = []
+    let consts: Vec<KnownConst> = []
     let fp = compiler.BirFnParam { ty: KNOWN_PICK, convention: .Read }
     let fn_ty = compiler.BirTypeNode.Fn { params: [fp], ret: 0 }
     let cl_ty = compiler.BirTypeNode.Closure { params: [fp], ret: 0 }
@@ -473,10 +489,12 @@ test "prune_dead_branches opens RtCellAddr, MakeFn, MakeStackFn, CCall callbacks
             KnownFixture.lu(2, KnownFixture.deep(), [])?,
             KnownFixture.lu_ext(3, main, [1, 4], [fn_ty.clone(), cl_ty.clone()])?,
             KnownFixture.lu(4, sink, [])?,
+            KnownFixture.ctrl(99)?,
         ]
+        let rc: Vec<u64> = [2, 4]
         assert prune_dead_branches(
-            mut units, roots.view_of(), consts.view_of(), KnownFixture.noms(),
-        ).is_empty()
+            mut units, rc.view_of(), consts.view_of(), KnownFixture.noms(),
+        ) == [4]
     }
     // Root returning `fn(Pick) -> ()` opens `Pick` via contravariant return escape.
     let esc = osk_fn([], 0, [KNOWN_PICK, 0, 7, KNOWN_PICK], 7, [
@@ -486,11 +504,12 @@ test "prune_dead_branches opens RtCellAddr, MakeFn, MakeStackFn, CCall callbacks
     ])
     let eu: Vec<LinkUnit> = [
         KnownFixture.lu(1, KnownFixture.show(), [2])?, KnownFixture.lu(2, KnownFixture.deep(), [])?,
-        KnownFixture.lu_ext(3, esc, [1], [fn_ty])?,
+        KnownFixture.lu_ext(3, esc, [1], [fn_ty])?, KnownFixture.ctrl(99)?,
     ]
+    let er: Vec<u64> = [2, 3]
     assert prune_dead_branches(
-        mut eu, roots.view_of(), consts.view_of(), KnownFixture.noms(),
-    ).is_empty()
+        mut eu, er.view_of(), consts.view_of(), KnownFixture.noms(),
+    ) == [3]
 }
 
 test "prune_dead_branches derives BufPushWithinCap variants from enum def" {
@@ -507,10 +526,11 @@ test "prune_dead_branches derives BufPushWithinCap variants from enum def" {
         KnownFixture.lu_ext(1, KnownFixture.show_tri(), [2, 78], [.Enum { def: 3 }])?,
         KnownFixture.lu(2, KnownFixture.deep(), [])?,
         KnownFixture.lu_ext(3, main, [1, 78], [.Enum { def: 3 }, .Buf { elem: 2 }])?,
+        KnownFixture.ctrl(99)?,
     ]
-    let roots: Vec<u64> = [2]; let consts: Vec<KnownConst> = []
-    // Variant 2 (`C`) must be kept, not just `0..2`.
-    assert prune_dead_branches(mut units, roots.view_of(), consts.view_of(), noms).is_empty()
+    let roots: Vec<u64> = [2, 3]; let consts: Vec<KnownConst> = []
+    // Variant 2 (`C`) must be kept, not just `0..2`, while `ctrl` still prunes.
+    assert prune_dead_branches(mut units, roots.view_of(), consts.view_of(), noms) == [3]
 }
 
 test "prune_dead_branches handles baked consts, Inout writeback, OOB roots, and malformed inputs" {
@@ -519,26 +539,34 @@ test "prune_dead_branches handles baked consts, Inout writeback, OOB roots, and 
         KnownFixture.off(0), osk_op(.LoadConstDef { dst: 2, def_hash: 3 }),
         KnownFixture.opaque(3, 0), KnownFixture.pass(3),
     ], osk_ret(1))])
-    // `On(true)` in a baked const, OOB const root, and `FnSummary` all prevent pruning.
+    // `On(true)` and mismatched field name keep `Pick` (sibling still prunes);
+    // OOB const root and reached `FnSummary` abort the entire call (`[]`).
     let on_nodes: Vec<compiler.BirConstNode> = [
         .Bool { value: true },
         .Enum { def: 0, variant: "On", fields: [compiler.BirConstField { name: "0", value: 0 }] },
     ]
-    let cases: Vec<KnownConst> = [
-        KnownFixture.const_pick(90, move on_nodes, 1),
-        KnownFixture.const_pick(90, [], 5),
-        KnownFixture.const_pick(90, [.FnSummary], 0),
+    let bad_name: Vec<compiler.BirConstNode> = [
+        .Bool { value: true },
+        .Enum { def: 0, variant: "On", fields: [compiler.BirConstField { name: "x", value: 0 }] },
     ]
-    for kc in move cases {
+    let cases: Vec<(KnownConst, Vec<u64>)> = [
+        (KnownFixture.const_pick(90, move on_nodes, 1), [3]),
+        (KnownFixture.const_pick(90, move bad_name, 1), [3]),
+        (KnownFixture.const_pick(90, [], 5), []),
+        (KnownFixture.const_pick(90, [.FnSummary], 0), []),
+    ]
+    let rc: Vec<u64> = [2, 3]
+    for (kc, want) in move cases {
         let us: Vec<LinkUnit> = [
             KnownFixture.lu(1, KnownFixture.show(), [2])?,
             KnownFixture.lu(2, KnownFixture.deep(), [])?,
             KnownFixture.lu(3, load_main, [1, 90])?,
+            KnownFixture.ctrl(99)?,
         ]
         let cs: Vec<KnownConst> = [kc]
         assert prune_dead_branches(
-            mut us, roots.view_of(), cs.view_of(), KnownFixture.noms(),
-        ).is_empty()
+            mut us, rc.view_of(), cs.view_of(), KnownFixture.noms(),
+        ) == want
     }
     // `Off` in a baked const still allows pruning `On`.
     let off_c: Vec<KnownConst> = [
@@ -616,4 +644,243 @@ test "prune_dead_branches handles baked consts, Inout writeback, OOB roots, and 
     assert prune_dead_branches(
         mut cu, roots.view_of(), empty_c.view_of(), KnownFixture.noms(),
     ).is_empty()
+}
+
+test "prune_dead_branches keeps default trap and tag checks on opened repr enums" {
+    let consts: Vec<KnownConst> = []
+    let color_id = layout_id_content(osk_h(81))
+    let only_id = layout_id_content(osk_h(82))
+    let union_id = layout_id_content(osk_h(83))
+    let u8_repr = compiler.BirRepr.Tag { tag: .U8 }
+    let noms = KnownFixture.noms()
+    noms.insert(color_id, .Enum {
+        id: color_id, repr: u8_repr, copy: true,
+        variants: [
+            compiler.BirVariantDef { name: "Red", fields: [], field_ranges: [] },
+            compiler.BirVariantDef { name: "Green", fields: [], field_ranges: [] },
+            compiler.BirVariantDef { name: "Blue", fields: [], field_ranges: [] },
+        ],
+        group: [], types: [.Enum { def: 0 }], defs: [color_id],
+    })
+    noms.insert(only_id, .Enum {
+        id: only_id, repr: u8_repr, copy: true,
+        variants: [compiler.BirVariantDef { name: "A", fields: [], field_ranges: [] }],
+        group: [], types: [.Enum { def: 0 }], defs: [only_id],
+    })
+    // Exhaustive 3-case switch with a trap `default_bb` (matching `emit_bir`).
+    let trap = compiler.BirTerminator.Trap { kind: .AssertionFailed, origin: .None }
+    let show_c = osk_fn([(.ParamValue, 7)], 1, [7, 4, 0, 0, 0], 0, [
+        osk_block(0, [
+            osk_copy(0, 0), osk_op(.ExtractEnumTag { dst: 1, enum_hash: 3, src: 0 }),
+        ], .Switch {
+            discr: 1, discr_ty: .U64,
+            cases: [
+                compiler.BirSwitchCase { case: 0, block: 1 },
+                compiler.BirSwitchCase { case: 1, block: 2 },
+                compiler.BirSwitchCase { case: 2, block: 3 },
+            ],
+            default_bb: 4,
+        }),
+        osk_block(1, [osk_unit(2)], osk_ret(2)),
+        osk_block(2, [osk_call(3, 2, [])], osk_ret(3)),
+        osk_block(3, [osk_call(4, 2, [])], osk_ret(4)),
+        osk_block(4, [], trap.clone()),
+    ])
+    let cmp_c = osk_fn([(.ParamValue, 7)], 1, [7, 4, 4, 2, 0, 0], 0, [
+        osk_block(0, [
+            osk_copy(0, 0),
+            osk_op(.ExtractEnumTag { dst: 1, enum_hash: 3, src: 0 }),
+            osk_op(.Const { dst: 2, value: .Scalar { scalar: .U64, bits: 99 } }),
+            osk_op(.Binary { dst: 3, operand_ty: 4, op: .Eq, lhs: 1, rhs: 2 }),
+        ], osk_branch(3, 1, 2)),
+        osk_block(1, [osk_call(4, 2, [])], osk_ret(4)),
+        osk_block(2, [osk_unit(5)], osk_ret(5)),
+    ])
+    let show_only = osk_fn([(.ParamValue, 7)], 1, [7, 4, 0], 0, [
+        osk_block(0, [
+            osk_copy(0, 0), osk_op(.ExtractEnumTag { dst: 1, enum_hash: 3, src: 0 }),
+        ], .Switch {
+            discr: 1, discr_ty: .U64,
+            cases: [compiler.BirSwitchCase { case: 0, block: 1 }],
+            default_bb: 2,
+        }),
+        osk_block(1, [osk_unit(2)], osk_ret(2)),
+        osk_block(2, [], trap),
+    ])
+    let main = osk_fn([], 0, [7, 0, 7, 0, 8, 8, 0], 0, [osk_block(0, [
+        osk_op(.MakeEnum { dst: 0, enum_hash: 3, variant_idx: 0, fields: [] }),
+        osk_op(.BlackBox { dst: 2, ty: 7, src: 0 }),
+        KnownFixture.pass(2),
+        osk_op(.Call { dst: 3, callee: 4, args: [.ByValue { reg: 2, convention: .Read }] }),
+        osk_op(.MakeEnum { dst: 4, enum_hash: 5, variant_idx: 0, fields: [] }),
+        osk_op(.BlackBox { dst: 5, ty: 8, src: 4 }),
+        osk_op(.Call { dst: 6, callee: 6, args: [.ByValue { reg: 5, convention: .Read }] }),
+    ], osk_ret(1))])
+    let main_refs: Vec<u64> = [1, 81, 4, 82, 5]
+    let main_tys: Vec<compiler.BirTypeNode> = [.Enum { def: 3 }, .Enum { def: 5 }]
+    // Closed `Color` (only `Red` made) and `Only`: `show_c`, `cmp_c`, and `show_only` all prune.
+    let cu: Vec<LinkUnit> = [
+        KnownFixture.lu_ext(1, show_c, [2, 81], [.Enum { def: 3 }])?,
+        KnownFixture.lu(2, KnownFixture.deep(), [])?,
+        KnownFixture.lu_ext(3, main, main_refs, main_tys)?,
+        KnownFixture.lu_ext(4, cmp_c, [2, 81], [.Enum { def: 3 }])?,
+        KnownFixture.lu_ext(5, show_only, [2, 82], [.Enum { def: 3 }])?,
+    ]
+    let cr: Vec<u64> = [2]
+    assert prune_dead_branches(mut cu, cr.view_of(), consts.view_of(), noms) == [0, 3, 4]
+
+    // Opening `Color` via a union (and `Only` via a root param) preserves `default_bb` and `== 99`.
+    noms.insert(union_id, .Struct {
+        id: union_id, repr: .Union,
+        fields: [compiler.BirField { name: "e", ty: 1 }], field_ranges: [.None],
+        types: [.Struct { def: 0 }, .Enum { def: 1 }], defs: [union_id, color_id],
+    })
+    let ou: Vec<LinkUnit> = [
+        KnownFixture.lu_ext(1, show_c, [2, 81], [.Enum { def: 3 }])?,
+        KnownFixture.lu(2, KnownFixture.deep(), [])?,
+        KnownFixture.lu_ext(3, main, main_refs, main_tys)?,
+        KnownFixture.lu_ext(4, cmp_c, [2, 81], [.Enum { def: 3 }])?,
+        KnownFixture.lu_ext(5, show_only, [2, 82], [.Enum { def: 3 }])?,
+        KnownFixture.ctrl(99)?,
+    ]
+    let or_: Vec<u64> = [2, 4, 5]
+    assert prune_dead_branches(mut ou, or_.view_of(), consts.view_of(), noms) == [5]
+}
+
+test "prune_dead_branches registers ResultOf and aborts on unresolved opened nominal" {
+    let consts: Vec<KnownConst> = []
+    let f_ok = compiler.BirField { name: "0", ty: KNOWN_PICK }
+    let f_err = compiler.BirField { name: "0", ty: 0 }
+    let fails_def = compiler.BirEnumDef {
+        def: 2, group: [],
+        variants: [
+            compiler.BirVariantDef { name: "Ok", fields: [f_ok], field_ranges: [.None] },
+            compiler.BirVariantDef { name: "Err", fields: [f_err], field_ranges: [.None] },
+        ],
+    }
+    // `cb` only returns `Err(())`, never constructing `Ok(Pick)`.
+    let cb_f = osk_fn([], 0, [0, 7], 7, [osk_block(0, [
+        osk_unit(0),
+        osk_op(.MakeEnum { dst: 1, enum_hash: 2, variant_idx: 1, fields: [0] }),
+    ], osk_ret(1))])
+    cb_f.fails = .Some(fails_def.clone())
+    let cb_lu = KnownFixture.lu_ext(4, cb_f, [88], [.Enum { def: 2 }])?
+    cb_lu.unit.refs[2] = .ResultOf { owner: 0 }
+
+    let csig = compiler.CSignature {
+        symbol: "ext_res", kind: .Plain, params: [], ret: .Int { scalar: .U8 },
+        errno: false, variadic_from: .None, callbacks: [],
+    }
+    let ccall_main = osk_fn([], 0, [KNOWN_PICK, 0, 7, KNOWN_PICK], 0, [osk_block(0, [
+        KnownFixture.off(0),
+        osk_op(.CCall { dst: 2, errno: .None, sig: csig, args: [] }),
+        KnownFixture.opaque(3, 0),
+        KnownFixture.pass(3),
+    ], osk_ret(1))])
+    // `CCall` returning `ResultOf(cb)` (88) opens `Ok(Pick)` while `ctrl` still prunes.
+    let u1: Vec<LinkUnit> = [
+        KnownFixture.lu(1, KnownFixture.show(), [2])?,
+        KnownFixture.lu(2, KnownFixture.deep(), [])?,
+        KnownFixture.lu_ext(3, ccall_main, [1, 88], [.Enum { def: 3 }])?,
+        cb_lu,
+        KnownFixture.ctrl(99)?,
+    ]
+    let r1: Vec<u64> = [2, 4]
+    assert prune_dead_branches(mut u1, r1.view_of(), consts.view_of(), KnownFixture.noms()) == [4]
+
+    // Normal fallible `Call` returning `Ok(Pick.Off)` keeps `Pick` closed and prunes `show`.
+    let ok_f = osk_fn([], 0, [KNOWN_PICK, 7], 7, [osk_block(0, [
+        KnownFixture.off(0),
+        osk_op(.MakeEnum { dst: 1, enum_hash: 2, variant_idx: 0, fields: [0] }),
+    ], osk_ret(1))])
+    ok_f.fails = .Some(fails_def)
+    let ok_lu = KnownFixture.lu_ext(4, ok_f, [88], [.Enum { def: 2 }])?
+    ok_lu.unit.refs[2] = .ResultOf { owner: 0 }
+    let call_main = osk_fn([], 0, [KNOWN_PICK, 0, 7, KNOWN_PICK], 0, [osk_block(0, [
+        osk_call(2, 4, []),
+        KnownFixture.off(0), KnownFixture.opaque(3, 0), KnownFixture.pass(3),
+    ], osk_ret(1))])
+    let u2: Vec<LinkUnit> = [
+        KnownFixture.lu(1, KnownFixture.show(), [2])?,
+        KnownFixture.lu(2, KnownFixture.deep(), [])?,
+        KnownFixture.lu_ext(3, call_main, [1, 88, 4], [.Enum { def: 3 }])?,
+        ok_lu,
+        KnownFixture.ctrl(99)?,
+    ]
+    assert prune_dead_branches(
+        mut u2, r1.view_of(), consts.view_of(), KnownFixture.noms(),
+    ) == [0, 4]
+
+    // Unresolved nominal (89, absent from `nominals` and `f.fails`) aborts the whole call.
+    let u3: Vec<LinkUnit> = [
+        KnownFixture.lu(1, KnownFixture.show(), [2])?,
+        KnownFixture.lu(2, KnownFixture.deep(), [])?,
+        KnownFixture.lu_ext(3, ccall_main, [1, 89], [.Enum { def: 3 }])?,
+        KnownFixture.ctrl(99)?,
+    ]
+    let r3: Vec<u64> = [2, 3]
+    assert prune_dead_branches(
+        mut u3, r3.view_of(), consts.view_of(), KnownFixture.noms(),
+    ).is_empty()
+}
+
+test "prune_dead_branches sets needs_zero on surviving dead_on_entry and propagates call chains" {
+    let consts: Vec<KnownConst> = []
+    // `r1` (owned `str`) is used only in `bb1`; cutting `bb0 -> bb1` leaves `r1`
+    // in `bb2.dead_on_entry` without being live-out of `bb0`, so `needs_zero` must flip true.
+    let f = osk_fn([(.ParamSink, 2), osk_pb()], 2, [2, 1, 1], 1, [
+        osk_block(0, [osk_copy(0, 0), osk_copy(1, 1)], osk_branch(0, 1, 2)),
+        osk_block(1, [], osk_ret(1)),
+        osk_block(2, [osk_copy(2, 1)], osk_ret(2)),
+    ])
+    let c = f.counted.take() ?? fail std.Malformed { at: 0 }
+    c.blocks[2].dead_on_entry = [1]
+    assert !c.regs[1].needs_zero
+    f.counted = .Some(move c)
+    let call = osk_op(.Call { dst: 1, callee: 2, args: [
+        .ByValue { reg: 0, convention: .Move },
+        .ByPlace { place: compiler.BirPlace { root: 0, projections: [] }, convention: .Read },
+    ] })
+    let main = osk_fn([osk_pb()], 1, [2, 1], 1, [
+        osk_block(0, [osk_op(.Const { dst: 0, value: .Bool { value: false } }), call], osk_ret(1)),
+    ])
+    let du: Vec<LinkUnit> = [KnownFixture.lu(1, f, [])?, KnownFixture.lu(2, main, [1])?]
+    let dr: Vec<u64> = [1]
+    assert prune_dead_branches(mut du, dr.view_of(), consts.view_of(), KnownFixture.noms()) == [0]
+    let dd = osk_decode(du[0]) ?? fail std.Malformed { at: 1 }
+    let dc = dd.function.counted ?? fail std.Malformed { at: 2 }
+    assert dd.function.blocks[0].term is .Jump { target: 2 }
+    assert dc.regs[1].needs_zero
+
+    // Forwarding return chain `f_0 -> f_1 -> ... -> f_63` in both unit orders.
+    let len: u64 = 64
+    for rev in [false, true] {
+        let chain: Vec<LinkUnit> = Vec.with_capacity(len)
+        for pos in 0..len {
+            let i = if rev { len - 1 - pos } else { pos }
+            let id = 200 + i
+            let lu = if i == 0 {
+                let top = osk_fn([], 0, [2, 0, 0], 0, [
+                    osk_block(0, [osk_call(0, 2, [])], osk_branch(0, 1, 2)),
+                    osk_block(1, [osk_unit(1)], osk_ret(1)),
+                    osk_block(2, [osk_unit(2)], osk_ret(2)),
+                ])
+                KnownFixture.lu(id, top, [id + 1])?
+            } else if i + 1 < len {
+                let mid = osk_fn([], 0, [2], 2, [osk_block(0, [osk_call(0, 2, [])], osk_ret(0))])
+                KnownFixture.lu(id, mid, [id + 1])?
+            } else {
+                let leaf = osk_fn([], 0, [2], 2, [osk_block(0, [
+                    osk_op(.Const { dst: 0, value: .Bool { value: false } }),
+                ], osk_ret(0))])
+                KnownFixture.lu(id, leaf, [])?
+            }
+            chain.push(move lu)
+        }
+        let top_idx = if rev { len - 1 } else { 0 }
+        let cr: Vec<u64> = [top_idx]
+        assert prune_dead_branches(
+            mut chain, cr.view_of(), consts.view_of(), KnownFixture.noms(),
+        ) == [top_idx]
+    }
 }
