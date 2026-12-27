@@ -1691,13 +1691,13 @@ cat > "$repo/pkg/dotis_zero/a.blood" <<'BLOOD'
 fn dotis_ok(a: bool, x: u64, foo: u64) {
     if a.is && quote { Bytes } is _ { }
     if a. is && quote { Bytes } is _ { }
-    a.
-    foo
+    let s = "x".
+    len()
     quote { Bytes }
 }
 BLOOD
 cat > "$repo/pkg/dotis_one/a.blood" <<'BLOOD'
-fn dotis_one(a: bool) {
+fn dotis_one(a: bool, quote: bool) {
     if a.is && quote { 1 } is quote { Bytes } { }
     if a. is && quote { 1 } is quote { Bytes } { }
     if a.
@@ -1705,10 +1705,17 @@ fn dotis_one(a: bool) {
     if a. /* c */ is && quote { 1 } is quote { Bytes } { }
     if a. // c
     is && quote { 1 } is quote { Bytes } { }
+    let s = "x".
+    len()
+    if quote { let b: Bytes = 0 }
+    let y = a.
+    // comment preserves prev_dot
+    quote { v: Bytes }
 }
 BLOOD
+printf 'fn dotis_vt(a: bool) {\n    let y = a.\013\n    quote { v: Bytes }\n    let z = a.\014// c\n    quote { v: Bytes }\n}\n' > "$repo/pkg/dotis_one/vt.blood"
 cat > "$repo/pkg/dotis_bad/copy_bad.blood" <<'BLOOD'
-fn dotis_bad(a: bool, b: bool, x: u64, y: u64) {
+fn dotis_bad(a: bool, b: bool, x: u64, y: u64, quote: bool) {
     if a.is && quote { 1 } is quote { x.copy() } { }
     if a. is && quote { 1 } is quote { x.copy() } { }
     if a.
@@ -1723,14 +1730,22 @@ fn dotis_bad(a: bool, b: bool, x: u64, y: u64) {
     if a. is is _ && quote { x.copy() } is _ { }
     if a..is && quote { x.copy() } is _ { }
     if a.. is && quote { x.copy() } is _ { }
+    if a...is && quote { x.copy() } is _ { }
+    let s = "x".
+    len()
+    quote { x.copy() }
+    let s2 = "x".
+    len()
+    if quote { x.copy() }
     a.
     // comment preserves prev_dot
     quote { x.copy() }
 }
 BLOOD
+printf 'fn dotis_bad_vt(a: bool, x: u64) {\n    let y = a.\013\n    quote { v: x.copy() }\n    let z = a.\014// c\n    quote { v: x.copy() }\n}\n' > "$repo/pkg/dotis_bad/vt_bad.blood"
 cat > "$repo/tools/symbol-ratchet.tsv" <<'TSV'
 Bytes	pkg/dotis_bad	0
-Bytes	pkg/dotis_one	4
+Bytes	pkg/dotis_one	8
 Bytes	pkg/dotis_zero	0
 TSV
 git -C "$repo" add pkg/dotis_zero pkg/dotis_one pkg/dotis_bad tools/symbol-ratchet.tsv
@@ -1738,13 +1753,17 @@ if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
     no "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases"
 else
     dotis_hits=$(grep -c '^  pkg/dotis_bad/copy_bad\.blood:' "$out" || true)
-    if [ "$dotis_hits" = 13 ] \
+    dotis_vt_hits=$(grep -c '^  pkg/dotis_bad/vt_bad\.blood:' "$out" || true)
+    if [ "$dotis_hits" = 15 ] \
+        && [ "$dotis_vt_hits" = 2 ] \
+        && ! grep -qF "pkg/dotis_bad/copy_bad.blood:19:" "$out" \
+        && grep -qF "pkg/dotis_bad/copy_bad.blood:22:" "$out" \
         && ! grep -qF "Bytes	pkg/dotis_zero:" "$out" \
         && ! grep -qF "Bytes	pkg/dotis_bad:" "$out" \
-        && grep -qF "Bytes	pkg/dotis_one: 5 (cap 4, +1)" "$out"; then
+        && grep -qF "Bytes	pkg/dotis_one: 9 (cap 8, +1)" "$out"; then
         ok "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases"
     else
-        no "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases (hits=$dotis_hits)"
+        no "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases (hits=$dotis_hits vt=$dotis_vt_hits)"
     fi
 fi
 git -C "$repo" rm -qrf pkg/dotis_zero pkg/dotis_one pkg/dotis_bad

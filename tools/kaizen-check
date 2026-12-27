@@ -746,7 +746,7 @@ function strip_slice(seg, lno, raw, at_sol, at_eol,    n, out, i, c, d, j, k, ws
                 delete imode[id]; delete ibrace[id]; delete iqdepth[id]
                 delete inest[id]; delete ihsp[id]; delete imbcnt[id]; delete iimplcnt[id]
                 delete ipdecl[id]; delete ipprov[id]; delete ipcatch[id]; delete ivalend[id]
-                delete ibarectrl[id]; delete ilastgt[id]; delete ibdepth[id]; delete ipdepth[id]; delete ideclpos[id]; delete iinattr[id]
+                delete ibarectrl[id]; delete ilastgt[id]; delete ipdot[id]; delete ibdepth[id]; delete ipdepth[id]; delete ideclpos[id]; delete iinattr[id]
                 id--; no_if_head = 0; in_ns = 0
                 if (emit) out = out " "
                 i++; continue
@@ -897,8 +897,14 @@ function strip_slice(seg, lno, raw, at_sol, at_eol,    n, out, i, c, d, j, k, ws
             bare_ctrl = 0; no_if_head = 0; last_gt = 0; prev_dot = 0; val_end = 0; decl_pos = 0; in_ns = 0
             if (in_attr != 3) in_attr = 0
             if (top_kind > 0) h_ispat[hsp] = 0
-            if (emit) out = out ".."
-            i += 2; continue
+            if (i + 2 <= n && substr(seg, i + 2, 1) == ".") {
+                if (emit) out = out "..."
+                i += 3
+            } else {
+                if (emit) out = out ".."
+                i += 2
+            }
+            continue
         }
         if (c == "." || c == "#") {
             prev_decl = 0; prev_prov = 0; prev_catch = 0
@@ -1091,12 +1097,13 @@ FNR == 1 {
         if (str_mode == "str" && index(line, "\"") == 0 && index(line, "${") == 0) next
         if (str_mode == "plain" && index(line, "\"") == 0) next
         if (!inblk && qdepth == 0 && !qpend && id == 0 && hsp == 0 && mb_cnt == 0 && impl_cnt == 0 \
-            && !prev_decl && !prev_catch && !prev_dot && str_mode == "" && line !~ /\.[ \t\015]*($|\/\/)/ \
+            && !prev_decl && !prev_catch && !prev_dot && str_mode == "" \
             && index(line, "/*") == 0 && index(line, "quote") == 0 \
             && index(line, "unsafe") == 0 && index(line, ".copy") == 0 \
             && index(line, "\"") == 0 && index(line, "\047") == 0 \
             && index(line, "->") == 0 \
             && index(line, "{") == 0 && index(line, "}") == 0 \
+            && line !~ /\.[ \t\013\014\015]*($|\/\/)/ \
             && (bdepth > 0 || (pdepth > 0 && index(line, "(") == 0 && index(line, ")") == 0 && index(line, "[") == 0 && index(line, "]") == 0) || line ~ /^[ \t]*($|\/\/)/) \
             && line !~ /(^|[^A-Za-z0-9_])(if|while|for|match|requires|ensures|catch|struct|enum|trait|service|impl|layer)([^A-Za-z0-9_]|$)/) next
     }
@@ -2755,11 +2762,12 @@ n_act_row == 0 { next }
         if (str_mode == "str" && index(line, "\"") == 0 && index(line, "${") == 0) next
         if (str_mode == "plain" && index(line, "\"") == 0) next
         if (!inblk && qdepth == 0 && !qpend && id == 0 && hsp == 0 && mb_cnt == 0 && impl_cnt == 0 \
-            && !prev_decl && !prev_catch && !prev_dot && str_mode == "" && line !~ /\.[ \t\015]*($|\/\/)/ \
+            && !prev_decl && !prev_catch && !prev_dot && str_mode == "" \
             && index(line, "/*") == 0 && index(line, "quote") == 0 \
             && index(line, "\"") == 0 && index(line, "\047") == 0 \
             && index(line, "->") == 0 \
             && index(line, "{") == 0 && index(line, "}") == 0 \
+            && line !~ /\.[ \t\013\014\015]*($|\/\/)/ \
             && (bdepth > 0 || (pdepth > 0 && index(line, "(") == 0 && index(line, ")") == 0 && index(line, "[") == 0 && index(line, "]") == 0) || line ~ /^[ \t]*($|\/\/)/) \
             && line !~ /(^|[^A-Za-z0-9_])(if|while|for|match|requires|ensures|catch|struct|enum|trait|service|impl|layer)([^A-Za-z0-9_]|$)/) {
             hit = 0

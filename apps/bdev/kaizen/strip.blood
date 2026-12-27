@@ -626,10 +626,11 @@ priv fn kz_strip_slice(
             continue
         }
         if c == '.' && d == '.' {
+            let is_ell: bool = i + 2u64 < n && b[i + 2u64] == '.'
             kz_reset_tok(mut st)
             if top_kind != 0u8 { kz_set_top_ispat(mut st, 0u8) }
-            if emit { code.push_str("..") }
-            i += 2u64
+            if emit { code.push_str(if is_ell { "..." } else { ".." }) }
+            i += if is_ell { 3u64 } else { 2u64 }
             continue
         }
         if c == '.' || c == '#' {

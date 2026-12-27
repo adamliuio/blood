@@ -1690,8 +1690,16 @@ const Q = quote { Bytes }
     assert kaizen_count_symbols_in_text("if (x.is) && quote { Bytes } is _ { }\n", ["Bytes"])[0u64] == 0u64
     assert kaizen_count_symbols_in_text("if x.r#is && quote { Bytes } is _ { }\n", ["Bytes"])[0u64] == 0u64
     assert kaizen_blood_bad_lines("r5.blood", "if is && quote { x${cp} } is _ { }\n").len() == 1u64
-    assert kaizen_count_symbols_in_text("fn f() {\n  a.\n  foo\n  quote { Bytes }\n}\n", ["Bytes"])[0u64] == 0u64
+    assert kaizen_blood_bad_lines("r5.blood", "if a...is && quote { x${cp} } is _ { }\n").len() == 1u64
+    assert kaizen_count_symbols_in_text("fn f() {\n  let s = \"x\".\n  len()\n  quote { Bytes }\n}\n", ["Bytes"])[0u64] == 0u64
+    assert kaizen_count_symbols_in_text("fn f(quote: bool) {\n  let s = \"x\".\n  len()\n  if quote { let b: Bytes = 0 }\n}\n", ["Bytes"])[0u64] == 1u64
+    assert kaizen_count_symbols_in_text("fn f() {\n  let x = a.\n  quote { v: Bytes }\n}\n", ["Bytes"])[0u64] == 1u64
+    assert kaizen_count_symbols_in_text("fn f() {\n  let x = a.\x0b\n  quote { v: Bytes }\n}\n", ["Bytes"])[0u64] == 1u64
+    assert kaizen_count_symbols_in_text("fn f() {\n  let x = a.\x0c// c\n  quote { v: Bytes }\n}\n", ["Bytes"])[0u64] == 1u64
+    assert kaizen_blood_bad_lines("r5.blood", "fn f() {\n  let s = \"x\".\n  len()\n  quote { x${cp} }\n}\n").len() == 0u64
+    assert kaizen_blood_bad_lines("r5.blood", "fn f(quote: bool) {\n  let s = \"x\".\n  len()\n  if quote { x${cp} }\n}\n").len() == 1u64
     assert kaizen_blood_bad_lines("r5.blood", "fn f() {\n  a.\n  // c\n  quote { x${cp} }\n}\n").len() == 1u64
+    assert kaizen_blood_bad_lines("r5.blood", "fn f() {\n  let x = a.\x0b\n  quote { v: x${cp} }\n}\n").len() == 1u64
 
     // Braced `is` patterns followed by `&&`, `||`, or `{` keep the enclosing header.
     assert kaizen_blood_bad_lines("r5.blood", "if a is Foo { x } && quote { x${cp} } { }\n").len() == 1u64
