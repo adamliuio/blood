@@ -2752,88 +2752,103 @@ priv fn count_lit_ops(g: blood.cfg.Cfg, bits: u64) -> u64 {
     n
 }
 
-test "emit shares chained unwinding defer pads across fallible sites and separates trace and open handlers" {
+test "emit shares chained unwinding defer pads across fallible sites and skips reservation exits" {
     let err_slot = blood.SlotPath { slots: [1] }
     let err_ty: blood.TyId = blood.Ordinal.of(14)
-    for caught in [false, true] {
-        let sigs = em_error_sigs()
-        let b = em_builder(2)
-        b.g.types.nodes.push(blood.TyNode.Named { slot: err_slot.clone(), args: [] })
-        b.g.header.fails = [err_slot.clone()]
-        let error_local = em_local(mut b, 14, false)
-        let arms: Vec<blood.cfg.BlockId> = if caught {
-            [arm.to for arm in b.handler([err_slot.clone()], [error_local], false)?.arms]
-        } else { [] }
-        let outer_depth = b.unwinds.len()
-        let _ = em_defer(mut b, sigs, 555)?
-        // Two fallible calls under outer defer, separated by an inner local scope.
-        let _ = b.call(blood.Ordinal.of(2), blood.Callee.Slot { slot: 0 }, [], [], [], [])?
-        b.fallible(sigs, [err_slot.clone()], [err_ty])?
-        let l1 = em_local(mut b, 2, false)
-        let sc1 = b.open_scope([l1])
-        let _ = b.call(blood.Ordinal.of(2), blood.Callee.Slot { slot: 0 }, [], [], [], [])?
-        b.fallible(sigs, [err_slot.clone()], [err_ty])?
-        // Nested inner defer + region with two more fallible calls; chains into the outer pad.
-        let inner_depth = b.unwinds.len()
-        let _ = em_defer(mut b, sigs, 777)?
-        let _ = b.call(blood.Ordinal.of(2), blood.Callee.Slot { slot: 0 }, [], [], [], [])?
-        b.fallible(sigs, [err_slot.clone()], [err_ty])?
-        let _ = b.begin_region()?
-        let _ = b.call(blood.Ordinal.of(2), blood.Callee.Slot { slot: 0 }, [], [], [], [])?
-        b.fallible(sigs, [err_slot.clone()], [err_ty])?
-        b.pop_scope(inner_depth)?
-        b.close_scope(sc1)?
-        // Open handler keeps distinct per-call landings.
-        let oh = b.open_handler()
-        let _ = b.call(blood.Ordinal.of(2), blood.Callee.Slot { slot: 0 }, [], [], [], [])?
-        b.fallible(sigs, [err_slot.clone()], [err_ty])?
-        let _ = b.call(blood.Ordinal.of(2), blood.Callee.Slot { slot: 0 }, [], [], [], [])?
-        b.fallible(sigs, [err_slot.clone()], [err_ty])?
-        let landed = b.landings(oh)?
-        assert landed.len() == 2 && landed[0].from != landed[1].from
-        b.pop_handler()?
-        let ok_bb = b.open()
-        for arm in landed {
-            b.at = .None
-            b.enter(arm.to)?
-            let p = b.local(arm.local)?
-            let v = b.read(p, blood.cfg.Use.Move)?
-            b.route(sigs, arm.error, v, arm.trace)?
-        }
+    let sigs = em_error_sigs()
+    let b = em_builder(2)
+    b.g.types.nodes.push(blood.TyNode.Named { slot: err_slot.clone(), args: [] })
+    b.g.header.fails = [err_slot.clone()]
+    let outer_depth = b.unwinds.len()
+    let _ = em_defer(mut b, sigs, 555)?
+    // First fallible call creates the outer PassOn pad.
+    let _ = b.call(blood.Ordinal.of(2), blood.Callee.Slot { slot: 0 }, [], [], [], [])?
+    b.fallible(sigs, [err_slot.clone()], [err_ty])?
+    // Second fallible call sits inside an inner local scope after a reserved operand read;
+    // reservation_exits must NOT inject an Op.Read onto the jump to the earlier outer pad.
+    let l1 = em_local(mut b, 2, false)
+    let l1_place = b.local(l1)?
+    let z = b.pure(blood.Ordinal.of(2), blood.cfg.Scalar.Lit { bits: 0 }, [])?
+    let _ = b.emit(blood.cfg.Op.Fill { dst: l1_place, src: z })?
+    let sc1 = b.open_scope([l1])
+    let fb1 = b.blocks.len()
+    let fo1 = b.g.ops.rows.len()
+    let r1 = b.read(l1_place, blood.cfg.Use.View)?
+    let s1 = b.read_site(r1) ?? fail emit_malformed()
+    let _ = b.call(blood.Ordinal.of(2), blood.Callee.Slot { slot: 0 }, [], [], [], [])?
+    b.fallible(sigs, [err_slot.clone()], [err_ty])?
+    let ops_before_1 = b.g.ops.rows.len()
+    b.reservation_exits([s1], fb1, fo1, [])?
+    assert b.g.ops.rows.len() == ops_before_1
+    // Nested inner defer + region: the new inner pad chains into the earlier outer pad, and
+    // reservation_exits must NOT inject an Op.Read into the inner pad's continuation either.
+    let inner_depth = b.unwinds.len()
+    let _ = em_defer(mut b, sigs, 777)?
+    let fb2 = b.blocks.len()
+    let fo2 = b.g.ops.rows.len()
+    let r2 = b.read(l1_place, blood.cfg.Use.View)?
+    let s2 = b.read_site(r2) ?? fail emit_malformed()
+    let _ = b.call(blood.Ordinal.of(2), blood.Callee.Slot { slot: 0 }, [], [], [], [])?
+    b.fallible(sigs, [err_slot.clone()], [err_ty])?
+    let ops_before_2 = b.g.ops.rows.len()
+    b.reservation_exits([s2], fb2, fo2, [])?
+    assert b.g.ops.rows.len() == ops_before_2
+    let _ = b.begin_region()?
+    let _ = b.call(blood.Ordinal.of(2), blood.Callee.Slot { slot: 0 }, [], [], [], [])?
+    b.fallible(sigs, [err_slot.clone()], [err_ty])?
+    b.pop_scope(inner_depth)?
+    b.close_scope(sc1)?
+    // Open handler keeps distinct per-call landings; re-routing them reuses the outer pad.
+    let oh = b.open_handler()
+    let _ = b.call(blood.Ordinal.of(2), blood.Callee.Slot { slot: 0 }, [], [], [], [])?
+    b.fallible(sigs, [err_slot.clone()], [err_ty])?
+    let _ = b.call(blood.Ordinal.of(2), blood.Callee.Slot { slot: 0 }, [], [], [], [])?
+    b.fallible(sigs, [err_slot.clone()], [err_ty])?
+    let landed = b.landings(oh)?
+    assert landed.len() == 2 && landed[0].from != landed[1].from
+    b.pop_handler()?
+    let ok_bb = b.open()
+    for arm in landed {
         b.at = .None
-        b.enter(ok_bb)?
-        if !caught {
-            // A Trace.New raise gets its own pad instead of reusing the Trace.PassOn pad.
-            let cond = b.pure(blood.Ordinal.of(1), blood.cfg.Scalar.Lit { bits: 0 }, [])?
-            let fail_bb = b.new_block()
-            let ret_bb = b.new_block()
-            b.end(blood.cfg.Term.Branch { cond, yes: fail_bb, no: ret_bb })?
-            b.enter(fail_bb)?
-            let e = b.temp(err_ty)
-            let _ = b.emit(blood.cfg.Op.Make { dst: e, shape: blood.cfg.Shape.Struct, parts: [] })?
-            b.route(sigs, err_slot, e, blood.cfg.Trace.New)?
-            b.enter(ret_bb)?
-        }
-        // Checkpoint rollback clears cached pads without breaking already-emitted jumps.
-        let (pmu, pmh) = b.begin_checkpoint()
-        let uw_n = b.unwinds.len()
-        let hd_n = b.handlers.len()
-        assert b.unwind_pads.len() >= 2
-        b.rollback_checkpoint(uw_n, hd_n, pmu, pmh)
-        assert b.unwind_pads.len() == 0
-        return_literal(mut b, 7)?
-        b.pop_scope(outer_depth)?
-        if caught { finish_error_handler(mut b, arms[0])? }
-        let g = b.finish(sigs)?
-        // Outer defer: 1 normal return + 1 shared PassOn/Arm pad (+ 1 Trace.New pad when uncaught).
-        assert count_lit_ops(g, 555) == if caught { 2 } else { 3 }
-        // Inner defer: 1 normal pop_scope + 1 shared unwinding pad (across 2 fallible calls).
-        assert count_lit_ops(g, 777) == 2
-        // compact renumbers BlockIds; the region enters once and leaves on both exit edges.
-        let enters = [a for op in g.ops.rows if op is blood.cfg.Op.Enter { arena: a }]
-        assert enters.len() == 1
-        let leaves = [a for op in g.ops.rows if op is blood.cfg.Op.Leave { arena: a } && a == enters[0]]
-        assert leaves.len() == 2
-        em_judge_with(g, sigs, em_error_facts())?
+        b.enter(arm.to)?
+        let p = b.local(arm.local)?
+        let v = b.read(p, blood.cfg.Use.Move)?
+        b.route(sigs, arm.error, v, arm.trace)?
     }
+    b.at = .None
+    b.enter(ok_bb)?
+    // A Trace.New raise gets its own pad instead of reusing the Trace.PassOn pad.
+    let cond = b.pure(blood.Ordinal.of(1), blood.cfg.Scalar.Lit { bits: 0 }, [])?
+    let fail_bb = b.new_block()
+    let ret_bb = b.new_block()
+    b.end(blood.cfg.Term.Branch { cond, yes: fail_bb, no: ret_bb })?
+    b.enter(fail_bb)?
+    let e = b.temp(err_ty)
+    let _ = b.emit(blood.cfg.Op.Make { dst: e, shape: blood.cfg.Shape.Struct, parts: [] })?
+    b.route(sigs, err_slot, e, blood.cfg.Trace.New)?
+    b.enter(ret_bb)?
+    // Checkpoint rollback retires pads from reuse while keeping them skipped by reservation_exits.
+    let (pmu, pmh) = b.begin_checkpoint()
+    let uw_n = b.unwinds.len()
+    let hd_n = b.handlers.len()
+    let pad_n = b.unwind_pads.len()
+    assert pad_n == 3
+    b.rollback_checkpoint(uw_n, hd_n, pmu, pmh)
+    assert b.unwind_pad_floor == pad_n
+    let ops_before_3 = b.g.ops.rows.len()
+    b.reservation_exits([s1], fb1, fo1, [])?
+    assert b.g.ops.rows.len() == ops_before_3
+    return_literal(mut b, 7)?
+    b.pop_scope(outer_depth)?
+    let g = b.finish(sigs)?
+    // Outer defer: 1 normal return + 1 shared PassOn pad + 1 Trace.New pad.
+    assert count_lit_ops(g, 555) == 3
+    // Inner defer: 1 normal pop_scope + 1 shared unwinding pad (across 2 fallible calls).
+    assert count_lit_ops(g, 777) == 2
+    // compact renumbers BlockIds; the region enters once and leaves on both exit edges.
+    let enters = [a for op in g.ops.rows if op is blood.cfg.Op.Enter { arena: a }]
+    assert enters.len() == 1
+    let leaves = [a for op in g.ops.rows if op is blood.cfg.Op.Leave { arena: a } && a == enters[0]]
+    assert leaves.len() == 2
+    em_judge_with(g, sigs, em_error_facts())?
 }

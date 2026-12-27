@@ -288,58 +288,53 @@ priv fn emit_route_handlers(env: blood.Sigs, handlers: Vec<HandlerFrame>, want: 
     }
     Option.None
 }
-/// Final exit of a routed `DeferExit.Unwinding` failure once scopes above `depth` have unwound.
-@derive(Eq, Copy)
-priv enum UnwindDest {
-    Raise { row: u64, trace: blood.cfg.Trace }
-    Arm { to: blood.cfg.BlockId, local: blood.LocalId }
-}
-
-/// One shared unwinding landing pad for `defer_id` heading to `dest` with an error of type `ty`.
+/// One shared unwinding landing pad for `defer_id` raising `(row, trace)` with error type `ty`.
 /// Because each `DeferId` is pushed once and `UnwindItem.Scope` entries are never mutated in place,
 /// `unwinds[0..=top_d]` and outer handlers (`unwind_depth <= top_d`) are fixed for `defer_id`.
+/// Every pad terminates in `Term.Raise` (never back in the enclosing body), so `reservation_exits`
+/// treats a jump to `entry` like an inline `Term.Raise`.
 @derive(Eq, Copy)
 priv struct UnwindPad {
     priv defer_id: DeferId
-    priv depth: u64
+    priv row: u64
+    priv trace: blood.cfg.Trace
     priv ty: blood.TyId
-    priv dest: UnwindDest
     priv entry: blood.cfg.BlockId
 }
 
-priv fn route_unwind_finish(mut b: CfgBuilder, value: blood.cfg.TempId, dest: UnwindDest) fails { blood.Unsupported } {
-    if b.is_dead() { return }
-    match dest {
-        .Raise { row, trace } => b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(row), value, trace })?
-        .Arm { to, local } => {
-            let dst = b.local(local)?
-            let _ = b.emit(blood.cfg.Op.Fill { dst, src: value })?
-            b.end(blood.cfg.Term.Goto { to })?
-        }
-    }
-}
-
-priv fn innermost_defer_from(unwinds: [UnwindItem], depth: u64) -> Option<(u64, DeferId)> {
+priv fn innermost_defer(unwinds: [UnwindItem]) -> Option<(u64, DeferId)> {
     let k = unwinds.len()
-    while k > depth {
+    while k > 0 {
         k -= 1
         if unwinds[k] is UnwindItem.Defer { id } { return .Some((k, id)) }
     }
     .None
 }
 
-/// Unwinds `b.unwinds` down to `depth` on `DeferExit.Unwinding` and finishes at `dest`. In a
-/// top-level body with no block-formal calls (so `OuterLeave` chains stay distinct), each edge
-/// closes its own inner `Scope` and `Region` items above the innermost active `Defer` and then
-/// jumps with a `BlockParam` edge arg into a chained pad shared per `(DeferId, depth, ty, dest)`,
+priv fn find_unwind_pad(b: CfgBuilder, defer_id: DeferId, row: u64, trace: blood.cfg.Trace, ty: blood.TyId) -> Option<blood.cfg.BlockId> {
+    for i in b.unwind_pad_floor..b.unwind_pads.len() {
+        let p = b.unwind_pads[i]
+        if p.defer_id == defer_id && p.row == row && p.trace == trace && p.ty == ty { return .Some(p.entry) }
+    }
+    .None
+}
+
+priv fn is_unwind_pad(b: CfgBuilder, bb: blood.cfg.BlockId) -> bool {
+    b.unwind_pads.len() != 0 && b.unwind_pads.any(|p| p.entry == bb)
+}
+
+/// Unwinds `b.unwinds` on `DeferExit.Unwinding` and ends in `Term.Raise { row, value, trace }`.
+/// In a top-level body with no block-formal calls (so `OuterLeave` chains stay distinct), each
+/// edge closes its own inner `Scope` and `Region` items above the innermost active `Defer` and
+/// jumps with a `BlockParam` edge arg into a chained pad shared per `(DeferId, row, trace, ty)`,
 /// keeping defer copies `O(defers * exits)` instead of `O(defers * sites)`. `lower_joins` runs
-/// after `expand_defers` and moves the join slot out on pad entry, so loops never refill a live
-/// slot; `open_landing` stays separate so `failure_own_landings` keeps exact `from` blocks.
-priv fn route_unwind_to(mut b: CfgBuilder, depth: u64, value: blood.cfg.TempId, dest: UnwindDest) fails { blood.Unsupported } {
+/// after `expand_defers` and moves the join slot out on pad entry; handler arms and `open_landing`
+/// stay unshared so `reservation_exits` and `failure_own_landings` keep exact per-edge blocks.
+priv fn route_raise_unwind(mut b: CfgBuilder, row: u64, value: blood.cfg.TempId, trace: blood.cfg.Trace) fails { blood.Unsupported } {
     if b.is_dead() { return }
     if b.template is .Some || b.nested || b.defers.len() == 0 || b.g.block_calls.len() != 0 {
-        emit_unwind_as(mut b, depth, DeferExit.Unwinding, [])?
-        route_unwind_finish(mut b, value, dest)?
+        emit_unwind_as(mut b, 0, DeferExit.Unwinding, [])?
+        if !b.is_dead() { b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(row), value, trace })? }
         return
     }
     let ty = b.g.temp_ty(value)
@@ -347,17 +342,14 @@ priv fn route_unwind_to(mut b: CfgBuilder, depth: u64, value: blood.cfg.TempId, 
     defer { while popped.len() != 0 { b.unwinds.push(popped.pop() ?? break) } }
     loop (cur_val: blood.cfg.TempId = value) {
         if b.is_dead() { break }
-        let .Some((top_d, id)) = innermost_defer_from(b.unwinds.view_of(), depth) else {
-            emit_unwind_as(mut b, depth, DeferExit.Unwinding, [])?
-            route_unwind_finish(mut b, cur_val, dest)?
+        let .Some((top_d, id)) = innermost_defer(b.unwinds.view_of()) else {
+            emit_unwind_as(mut b, 0, DeferExit.Unwinding, [])?
+            if !b.is_dead() { b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(row), value: cur_val, trace })? }
             break
         }
         emit_unwind_as(mut b, top_d + 1, DeferExit.Unwinding, [])?
         if b.is_dead() { break }
-        let hit: Option<blood.cfg.BlockId> = for p in b.unwind_pads {
-            if p.defer_id == id && p.depth == depth && p.ty == ty && p.dest == dest { break .Some(p.entry) }
-        } else { .None }
-        if hit is .Some(entry) {
+        if find_unwind_pad(b, id, row, trace, ty) is .Some(entry) {
             let at = b.open()
             b.blocks[blood.Ordinal.index(at)].edge_args.push(blood.cfg.EdgeArgs { edge: 0, args: [cur_val] })
             b.end(blood.cfg.Term.Goto { to: entry })?
@@ -366,7 +358,7 @@ priv fn route_unwind_to(mut b: CfgBuilder, depth: u64, value: blood.cfg.TempId, 
         let entry = b.new_block()
         let param = b.temp(ty)
         b.blocks[blood.Ordinal.index(entry)].params.push(blood.cfg.BlockParam { temp: param })
-        b.unwind_pads.push(UnwindPad { defer_id: id, depth, ty, dest, entry })
+        b.unwind_pads.push(UnwindPad { defer_id: id, row, trace, ty, entry })
         let at = b.open()
         b.blocks[blood.Ordinal.index(at)].edge_args.push(blood.cfg.EdgeArgs { edge: 0, args: [cur_val] })
         b.end(blood.cfg.Term.Goto { to: entry })?
@@ -393,18 +385,23 @@ pub fn CfgBuilder.route(mut b: CfgBuilder, env: blood.Sigs, error: blood.SlotPat
             let depth = b.handlers[frame].unwind_depth
             let arm_local = b.handlers[frame].arms[arm].local
             let arm_to = b.handlers[frame].arms[arm].to
-            route_unwind_to(mut b, depth, value, .Arm { to: arm_to, local: arm_local })?
+            emit_unwind_as(mut b, depth, DeferExit.Unwinding, [])?
+            if !b.is_dead() {
+                let dst = b.local(arm_local)?
+                let _ = b.emit(blood.cfg.Op.Fill { dst, src: value })?
+                b.end(blood.cfg.Term.Goto { to: arm_to })?
+            }
         }
         blood.ErrorRoute.Raise { row } if b.template is Option.None => {
-            route_unwind_to(mut b, 0, value, .Raise { row: row.to_u64(), trace })?
+            route_raise_unwind(mut b, row.to_u64(), value, trace)?
         }
         blood.ErrorRoute.Forward if b.template is Option.None && !b.nested => {
             let row = b.g.header.fails.len() + 1
             if !b.open_fails {
-                route_unwind_to(mut b, 0, value, .Raise { row, trace })?
+                route_raise_unwind(mut b, row, value, trace)?
             } else {
                 emit_unwind_as(mut b, 0, DeferExit.Unwinding, [])?
-                route_unwind_finish(mut b, value, .Raise { row, trace })?
+                if !b.is_dead() { b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(row), value, trace })? }
             }
         }
         _ => {
@@ -417,7 +414,7 @@ pub fn CfgBuilder.route(mut b: CfgBuilder, env: blood.Sigs, error: blood.SlotPat
                     return
                 }
             }
-            route_unwind_to(mut b, 0, value, .Raise { row, trace })?
+            route_raise_unwind(mut b, row, value, trace)?
         }
     }
 }
@@ -656,6 +653,9 @@ pub fn CfgBuilder.reservation_reaches(b: CfgBuilder, site: blood.cfg.UseId, targ
 priv fn CfgBuilder.reservation_exit_block(mut b: CfgBuilder, bi: u64, sites: Vec<blood.cfg.UseId>, first_block: u64, first_op: u64, outer_exits: Vec<blood.cfg.BlockId>, require_new_op: bool) fails { blood.Unsupported } {
     let blood.cfg.Term.Goto { to } = b.blocks[bi].term else { return }
     if blood.Ordinal.index(to) >= first_block && !outer_exits.contains(to) { return }
+    // Shared unwinding pads always leave via `Term.Raise`, so never append a reservation-exit
+    // `Op.Read` after an edge's `ScopeEnd`s or inside a chained pad after an inner `defer` ran.
+    if is_unwind_pad(b, to) { return }
     if require_new_op && !b.blocks[bi].ops.any(|op| blood.Ordinal.index(op) >= first_op) { return }
     let bb: blood.cfg.BlockId = blood.Ordinal.of(bi)
     for site in sites {
