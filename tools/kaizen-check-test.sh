@@ -1552,14 +1552,14 @@ if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
     no "Check #2 and #12 handle R5 scanner cases"
 else
     r5_hits=$(grep -c '^  pkg/r5_bad/copy_bad\.blood:' "$out" || true)
-    if [ "$r5_hits" = 16 ] \
+    if [ "$r5_hits" = 15 ] \
         && ! grep -qF "pkg/r5_bad/copy_bad.blood:2:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:4:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:6:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:7:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:8:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:9:" "$out" \
-        && grep -qF "pkg/r5_bad/copy_bad.blood:10:" "$out" \
+        && ! grep -qF "pkg/r5_bad/copy_bad.blood:10:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:11:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:12:" "$out" \
         && grep -qF "pkg/r5_bad/copy_bad.blood:13:" "$out" \
@@ -1661,7 +1661,7 @@ if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
     no "Check #2 and #12 handle R6 scanner cases"
 else
     r6_hits=$(grep -c '^  pkg/r6_bad/copy_bad\.blood:' "$out" || true)
-    if [ "$r6_hits" = 10 ] \
+    if [ "$r6_hits" = 9 ] \
         && ! grep -qF "pkg/r6_bad/copy_bad.blood:2:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:3:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:4:" "$out" \
@@ -1670,7 +1670,7 @@ else
         && grep -qF "pkg/r6_bad/copy_bad.blood:7:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:8:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:9:" "$out" \
-        && grep -qF "pkg/r6_bad/copy_bad.blood:10:" "$out" \
+        && ! grep -qF "pkg/r6_bad/copy_bad.blood:10:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:11:" "$out" \
         && grep -qF "pkg/r6_bad/copy_bad.blood:12:" "$out" \
         && ! grep -qF "Bytes	pkg/r6_zero:" "$out" \
@@ -1682,6 +1682,72 @@ else
     fi
 fi
 git -C "$repo" rm -qrf pkg/r6_zero pkg/r6_one pkg/r6_bad
+
+# Dotted `.is` (including trivia-separated `. is`) does not end `if` constructor lookahead, so
+# a following `is quote { ... }` pattern stays flagged in Checks #2 and #12 while `a.is && quote { ... } is _`
+# is stripped; `..is`, real second `is`, and fast-skip lines after `a.` remain accurate.
+mkdir -p "$repo/pkg/dotis_zero" "$repo/pkg/dotis_one" "$repo/pkg/dotis_bad"
+cat > "$repo/pkg/dotis_zero/a.blood" <<'BLOOD'
+fn dotis_ok(a: bool, x: u64, foo: u64) {
+    if a.is && quote { Bytes } is _ { }
+    if a. is && quote { Bytes } is _ { }
+    a.
+    foo
+    quote { Bytes }
+}
+BLOOD
+cat > "$repo/pkg/dotis_one/a.blood" <<'BLOOD'
+fn dotis_one(a: bool) {
+    if a.is && quote { 1 } is quote { Bytes } { }
+    if a. is && quote { 1 } is quote { Bytes } { }
+    if a.
+    is && quote { 1 } is quote { Bytes } { }
+    if a. /* c */ is && quote { 1 } is quote { Bytes } { }
+    if a. // c
+    is && quote { 1 } is quote { Bytes } { }
+}
+BLOOD
+cat > "$repo/pkg/dotis_bad/copy_bad.blood" <<'BLOOD'
+fn dotis_bad(a: bool, b: bool, x: u64, y: u64) {
+    if a.is && quote { 1 } is quote { x.copy() } { }
+    if a. is && quote { 1 } is quote { x.copy() } { }
+    if a.
+    is && quote { 1 } is quote { x.copy() } { }
+    if a. /* c */ is && quote { 1 } is quote { x.copy() } { }
+    if a. // c
+    is && quote { 1 } is quote { x.copy() } { }
+    if match a.is { _ => b } is quote { x } | quote { y.copy() } { }
+    if match a. is { _ => b } is quote { x } | quote { y.copy() } { }
+    if match a.is { _ => b } is quote { x: quote { x.copy() } } | _ { }
+    if a.is is _ && quote { x.copy() } is _ { }
+    if a. is is _ && quote { x.copy() } is _ { }
+    if a..is && quote { x.copy() } is _ { }
+    if a.. is && quote { x.copy() } is _ { }
+    a.
+    // comment preserves prev_dot
+    quote { x.copy() }
+}
+BLOOD
+cat > "$repo/tools/symbol-ratchet.tsv" <<'TSV'
+Bytes	pkg/dotis_bad	0
+Bytes	pkg/dotis_one	4
+Bytes	pkg/dotis_zero	0
+TSV
+git -C "$repo" add pkg/dotis_zero pkg/dotis_one pkg/dotis_bad tools/symbol-ratchet.tsv
+if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
+    no "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases"
+else
+    dotis_hits=$(grep -c '^  pkg/dotis_bad/copy_bad\.blood:' "$out" || true)
+    if [ "$dotis_hits" = 13 ] \
+        && ! grep -qF "Bytes	pkg/dotis_zero:" "$out" \
+        && ! grep -qF "Bytes	pkg/dotis_bad:" "$out" \
+        && grep -qF "Bytes	pkg/dotis_one: 5 (cap 4, +1)" "$out"; then
+        ok "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases"
+    else
+        no "Check #2 and #12 handle dotted-is (incl. trivia) scanner cases (hits=$dotis_hits)"
+    fi
+fi
+git -C "$repo" rm -qrf pkg/dotis_zero pkg/dotis_one pkg/dotis_bad
 
 # R7 scanner parity regressions (continued match-arm expressions vs new arm patterns,
 # constructor-enabled `is quote` patterns, and decimal/range literals in `if` `cannot_head`).
