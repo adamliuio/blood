@@ -3418,3 +3418,45 @@ test "run_seq_dir and par_parity_ok follow stop_on_match for quiet summary modes
         assert par_parity_ok(root, ["--no-ignore", "-q", "--json", "needle"])?
     }
 }
+
+test "case-folded character-class set ops and nested negations keep all matches" {
+    let ab = "a\nA\nb\nB\n"
+    for pat in [
+        "[ab&&Ab]",
+        "[ab--[^Ab]]",
+        "[[a-b]&&[Ab]]",
+        "[^[^ab][^Ab]]",
+        "[^[^aB]\\P{Lu}]",
+        "[^[^aB][:^upper:]]",
+        "([ab&&Ab])",
+        "[ab&&Ab]+",
+    ] {
+        assert whole_out(ab, argv_opts(["-I", "-N", "-i", pat.clone()])?)? == ab
+        assert whole_out(ab, argv_opts(["-I", "-N", "(?i)$pat"])?)? == ab
+    }
+    assert whole_out("a\n", argv_opts(["-I", "-N", "-i", "[ab&&Ab]"])?)? == "a\n"
+    assert whole_out(ab, argv_opts(["-I", "-N", "-i", "--no-unicode", "[ab&&Ab]"])?)? == ab
+    assert whole_out(ab, argv_opts(["-I", "-N", "-i", "-x", "[ab&&Ab]"])?)? == ab
+    assert whole_out(ab, argv_opts(["-I", "-N", "-i", "-w", "[ab&&Ab]"])?)? == ab
+    assert whole_out(ab, argv_opts(["-I", "-N", "-i", "-c", "[ab&&Ab]"])?)? == "4\n"
+    assert whole_out(ab, argv_opts(["-I", "-N", "-i", "-v", "[ab&&Ab]"])?)? == ""
+    assert whole_out(ab, argv_opts(["-I", "-N", "-i", "(?-i)[ab&&Ab]"])?)? == "b\n"
+    assert whole_out(ab, argv_opts(["-I", "-N", "(?i:[ab&&Ab])"])?)? == ab
+    assert whole_out(ab, argv_opts(["-I", "-N", "-i", "[ab~~Ab]"])?)? == ""
+    assert whole_out(ab, argv_opts(["-I", "-N", "-i", "[^a&&A]"])?)? == "b\nB\n"
+    assert whole_out(ab, argv_opts(["-I", "-N", "-i", "[a-z--A]"])?)? == "b\nB\n"
+    assert whole_out("a\nA\nb\nB\nc\nC\n", argv_opts(["-I", "-N", "-i", "-e", "[ab&&Ab]", "-e", "c"])?)? == "a\nA\nb\nB\nc\nC\n"
+    assert whole_out("fooa\nfoob\n", argv_opts(["-I", "-N", "-i", "foo[ab&&Ab]"])?)? == "fooa\nfoob\n"
+    assert whole_out("123a\n123b\n", argv_opts(["-I", "-N", "-i", "123[ab&&Ab]"])?)? == "123a\n123b\n"
+    assert whole_out("aa\nab\nbb\n", argv_opts(["-I", "-N", "-i", "[ab&&Ab]{2}"])?)? == "aa\nab\nbb\n"
+    assert whole_out("a\nb\n", argv_opts(["-I", "-N", "-i", "[^[^a\\n][^A\\n]]"])?)? == "a\n"
+    // Unicode simple case-fold twins (Kelvin sign U+212A, long s U+017F) on ASCII and Unicode input.
+    let kelvin = std.text.from_scalar(0x212au32)
+    let long_s = std.text.from_scalar(0x017fu32)
+    assert whole_out("k\n", argv_opts(["-I", "-N", "-i", "[kb&&${kelvin}b]"])?)? == "k\n"
+    assert whole_out("s\n", argv_opts(["-I", "-N", "-i", "[sb&&${long_s}b]"])?)? == "s\n"
+    assert whole_out("k\nK\n${kelvin}\nb\n", argv_opts(["-I", "-N", "-i", "[kb&&${kelvin}b]"])?)? == "k\nK\n${kelvin}\nb\n"
+    // --null-data must check NUL-only classes under the effective -i flag.
+    let o_nul = argv_opts(["-i", "--null-data", "[a\\x00&&A\\x00]"])?
+    let _ = Engine.new(o_nul)?
+}
