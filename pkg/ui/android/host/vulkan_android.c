@@ -2322,7 +2322,7 @@ static void vk_glass_blur_params(float blur_pt, float scale, uint32_t *iters_out
         return;
     }
     uint32_t iters = 1u;
-    while (iters < BLOOD_VK_MAX_BLUR_ITERS && sigma_half > 4.0f * (float)iters) iters++;
+    while (iters < BLOOD_VK_MAX_BLUR_ITERS && sigma_half > 8.0f * (float)iters) iters++;
     float sigma_pass = sigma_half / sqrtf((float)iters);
     if (!(sigma_pass > 0.0001f)) sigma_pass = 0.0001f;
     float step = sigma_pass * 3.0f / 8.0f;
@@ -2618,23 +2618,14 @@ static void vk_pt_to_target(float x, float y, float vp_w, float vp_h, uint32_t r
     *py = (ry * 0.5f + 0.5f) * (float)ext.height;
 }
 
-// Capture margin (points) one glass quad can reach: its largest refraction displacement
-// (paraxial/crystal bend or the lens clamp) plus blur tap reach and resampling slack.
+// Capture margin (points) around a glass quad: the blur tap reach plus resampling slack. The
+// shader's refraction displacement (crystal bend, paraxial, exact Snell and the 2.5 pt rim
+// hairline) always samples inside the quad or its rim, so only the blur neighbourhood extends
+// past the geometry.
 static float vk_glass_margin_pt(const VkQuadGpu *g, const float opt[7][4]) {
-    float half_min = 0.5f * fminf(g->rect[2], g->rect[3]);
-    if (!(half_min > 0.0f)) half_min = 0.0f;
+    (void)g;
     float blur = opt[0][0] > 0.0f ? opt[0][0] : 0.0f;
-    float thickness = opt[0][1] > 0.0f ? opt[0][1] : 0.5f;
-    float ior = opt[0][2] > 1.0f ? opt[0][2] : 1.0f;
-    float crystal = opt[4][0];
-    int modes = (int)(opt[6][0] + (opt[6][0] >= 0.0f ? 0.5f : -0.5f));
-    bool paraxial = (modes & 2) != 0;
-    float disp = half_min;
-    if (crystal > 0.001f || paraxial) {
-        float bound = (ior - 1.0f) * 8.0f * thickness;
-        if (bound < disp) disp = bound;
-    }
-    return disp + blur * 2.0f + 8.0f;
+    return blur * 2.0f + 8.0f;
 }
 
 // Union of the glass quads in one draw band, expanded by the capture margin, mapped to
