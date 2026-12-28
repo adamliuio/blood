@@ -1302,7 +1302,10 @@ fragment GlassFOut fs_glass(
     float bgLuma = glass_luma(bgRgb);
     float3 saturatedBg = mix(float3(bgLuma), bgRgb, saturation);
     float vertCoord = local.y / max(size.y, 1.0f);
-    float ambientDarken = clamp((ambientStrength * 0.25f + 0.08f) + vertCoord * 0.04f, 0.0f, 0.8f);
+    // The standard tier always applies 8% ambient darkening; the crystal material (premium path)
+    // has no fixed darkening and relies on its bevel shading instead.
+    float ambientBase = crystal > 0.001f ? 0.0f : 0.08f;
+    float ambientDarken = clamp((ambientStrength * 0.25f + ambientBase) + vertCoord * 0.04f, 0.0f, 0.8f);
     float3 bodyColor = glass_tint_mix(saturatedBg * (1.0f - ambientDarken), glassColor, clearMode);
     if (whiten > 0.001f) {
         float gate = smoothstep(0.40f, 0.80f, glass_luma(bodyColor));
@@ -1393,13 +1396,14 @@ fragment GlassFOut fs_glass(
         finalColor *= 1.0f - bodyShade * shadeL * shadeL;
     }
     finalColor = clamp(finalColor + float3(fresnel), float3(0.0f), float3(1.0f));
-    if (edgeAbsorb > 0.001f && distFromEdge < 10.0f) {
-        float t = clamp(distFromEdge / 10.0f, 0.0f, 1.0f);
-        float lensTh = sqrt(max(0.0f, 1.0f - t * t));
-        float litness = dot(specNormal, lightDir);
+    if (edgeAbsorb > 0.001f && normalizedHeight < 0.999f) {
+        // Beer-Lambert meniscus: rim thickness from the hemisphere profile, weaker on the lit side.
+        float rRim = clamp(1.0f - normalizedHeight, 0.0f, 1.0f);
+        float lensThickness = sqrt(max(0.0f, 1.0f - rRim * rRim));
+        float rimThickness = 1.0f - lensThickness;
+        float litness = dot(rimDir, lightDir);
         float dirScale = mix(1.4f, 0.6f, litness * 0.5f + 0.5f);
-        float absorb = max(0.0f, 1.0f - lensTh * edgeAbsorb * dirScale) * mix(0.55f, 0.28f, backdropLuma);
-        finalColor *= 1.0f - absorb;
+        finalColor *= max(0.0f, 1.0f - sqrt(rimThickness) * edgeAbsorb * dirScale);
     }
     finalColor = clamp(finalColor + float3(nativeRimLight), float3(0.0f), float3(1.0f));
     finalColor = max(finalColor - float3(nativeRimShade), float3(0.0f));
