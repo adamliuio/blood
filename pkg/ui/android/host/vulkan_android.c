@@ -88,8 +88,10 @@
 #define UI_KIND_GLASS_INDICATOR             8u
 #define UI_KIND_PAGE_PARAMS                 9u
 #define UI_KIND_PAGE_GATHER                 10u
+#define UI_KIND_PAGE_WAVE                   11u
 #define UI_FLAG_GLASS_MATERIAL              128u
 #define UI_PAGE_GATHER_MIPS                 5u
+#define UI_WAVE_BLOCKS                      3u
 #define BLOOD_VK_MAX_BLUR_ITERS             4u
 
 typedef struct VkQuadGpu {
@@ -184,6 +186,29 @@ typedef struct VkGatherPushConstants {
 } VkGatherPushConstants;
 _Static_assert(sizeof(VkGatherPushConstants) == 128u, "VkGatherPushConstants must be 128 bytes");
 _Static_assert(offsetof(VkGatherPushConstants, p) == 16u, "VkGatherPushConstants.p offset");
+
+// Parsed 1..3 consecutive QUAD_PAGE_PARAMS (kind 9) blocks for one QUAD_PAGE_WAVE (kind 11) draw.
+typedef struct VkWaveItem {
+    uint32_t quad;
+    float p[UI_WAVE_BLOCKS][7][4];
+} VkWaveItem;
+
+// Live-page wave UBO: up to three 28-lane kind-9 blocks, bound at wave descriptor-set binding 0
+// (dynamic UBO; one dynamic-aligned slot per wave item per frame). 336 bytes, 16-byte aligned.
+typedef struct VkWaveUbo {
+    float p[UI_WAVE_BLOCKS][7][4];
+} VkWaveUbo;
+_Static_assert(sizeof(VkWaveUbo) == 336u, "VkWaveUbo must be 336 bytes");
+_Static_assert(offsetof(VkWaveUbo, p) == 0u, "VkWaveUbo.p offset");
+
+// Wave push constants: 16-byte header (viewport_dp, dpr, rotation/encoded flags). The three
+// kind-9 blocks travel in VkWaveUbo at binding 0 because 84 floats exceed the 128-byte limit.
+typedef struct VkWavePushConstants {
+    float viewport_dp[2];
+    float dpr;
+    uint32_t flags;
+} VkWavePushConstants;
+_Static_assert(sizeof(VkWavePushConstants) == 16u, "VkWavePushConstants must be 16 bytes");
 
 typedef struct VkMipPushConstants {
     float texel[2];
@@ -363,13 +388,19 @@ typedef struct Glass {
 
 typedef struct PageFx {
     VkSampler sampler;
-    VkDescriptorSetLayout gather_dsl, mip_dsl;
+    VkDescriptorSetLayout gather_dsl, mip_dsl, wave_dsl;
     VkDescriptorPool pool;
-    VkPipelineLayout gather_layout, mip_layout;
-    VkPipeline gather_pipeline, mip_pipeline;
+    VkPipelineLayout gather_layout, mip_layout, wave_layout;
+    VkPipeline gather_pipeline, mip_pipeline, wave_pipeline;
     VkRenderPass mip_pass;
     VkDescriptorSet gather_set;
     VkDescriptorSet mip_sets[UI_PAGE_GATHER_MIPS];
+    VkDescriptorSet wave_sets[BLOOD_VK_FRAMES];
+    VkBuffer wave_buf[BLOOD_VK_FRAMES];
+    VkDeviceMemory wave_mem[BLOOD_VK_FRAMES];
+    VkWaveUbo *wave_mapped[BLOOD_VK_FRAMES];
+    uint32_t wave_cap[BLOOD_VK_FRAMES];
+    uint32_t wave_stride;
     VkImage capture_image;
     VkDeviceMemory capture_memory;
     VkImageView capture_view;
@@ -426,6 +457,8 @@ struct BloodAndroidRenderer {
     uint32_t glass_scratch_cap;
     VkGatherItem *gather_scratch;
     uint32_t gather_scratch_cap;
+    VkWaveItem *wave_scratch;
+    uint32_t wave_scratch_cap;
     TextRun *text_run_scratch;
     uint8_t *text_byte_scratch;
     ClipRect *text_clip_scratch;
@@ -747,7 +780,9 @@ static uint32_t vk_unpack_quads_ex(
     VkGlassItem *glass, uint32_t glass_cap, uint32_t *glass_n,
     uint8_t glass_bands[BLOOD_VK_TEXT_BUCKETS], float glass_blur[BLOOD_VK_TEXT_BUCKETS],
     VkGatherItem *gather, uint32_t gather_cap, uint32_t *gather_n,
-    uint8_t gather_bands[BLOOD_VK_TEXT_BUCKETS]) {
+    uint8_t gather_bands[BLOOD_VK_TEXT_BUCKETS],
+    VkWaveItem *wave, uint32_t wave_cap, uint32_t *wave_n,
+    uint8_t wave_bands[BLOOD_VK_TEXT_BUCKETS]) {
     static const float k_hidden_clip[4] = { -1.0f, -1.0f, 0.0f, 0.0f };
     static const float k_zero_radii[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     uint32_t out_n = 0u;
@@ -758,9 +793,10 @@ static uint32_t vk_unpack_quads_ex(
     VkGlassShape pending_shapes[4];
     memset(pending_shapes, 0, sizeof(pending_shapes));
     uint32_t pending_shape_n = 0u;
-    float pending_page_lanes[7][4];
-    vk_page_gather_defaults(pending_page_lanes);
-    bool has_page_params = false;
+    float pending_page[UI_WAVE_BLOCKS][7][4];
+    memset(pending_page, 0, sizeof(pending_page));
+    vk_page_gather_defaults(pending_page[0]);
+    uint32_t pending_page_count = 0u;
     for (uint32_t i = 0u; i < nq; i++) {
         uint32_t kind = q[i].kind;
         if (kind == VK_CARD_ROTATE || kind == VK_CARD_STRETCH) {
@@ -784,8 +820,11 @@ static uint32_t vk_unpack_quads_ex(
             continue;
         }
         if (kind == UI_KIND_PAGE_PARAMS) {
-            vk_unpack_page_params(&q[i], pending_page_lanes);
-            has_page_params = true;
+            // Up to three consecutive blocks precede a wave; block 0 also feeds kind 10 gather.
+            if (pending_page_count < UI_WAVE_BLOCKS) {
+                vk_unpack_page_params(&q[i], pending_page[pending_page_count]);
+                pending_page_count++;
+            }
             continue;
         }
         if (kind == UI_KIND_GLASS_SHAPE) {
@@ -805,8 +844,8 @@ static uint32_t vk_unpack_quads_ex(
             has_companion = true;
             continue;
         }
-        bool use_page_params = has_page_params;
-        has_page_params = false;
+        uint32_t page_block_count = pending_page_count;
+        pending_page_count = 0u;
         bool pending_companion = has_companion;
         has_companion = false;
         bool pending_indicator = has_indicator;
@@ -887,8 +926,8 @@ static uint32_t vk_unpack_quads_ex(
             uint32_t gi = *gather_n;
             if (gi < gather_cap) {
                 gather[gi].quad = out_n - 1u;
-                if (use_page_params) {
-                    memcpy(gather[gi].p, pending_page_lanes, sizeof(gather[gi].p));
+                if (page_block_count > 0u) {
+                    memcpy(gather[gi].p, pending_page[0], sizeof(gather[gi].p));
                 } else {
                     vk_page_gather_defaults(gather[gi].p);
                 }
@@ -897,6 +936,23 @@ static uint32_t vk_unpack_quads_ex(
                 if (gather_bands != NULL) {
                     uint32_t bucket = ((flags & UI_FLAG_OVERLAY) ? 256u : 0u) | ui_draw_band(flags);
                     gather_bands[bucket] = 1u;
+                }
+            }
+        }
+        if (kind == UI_KIND_PAGE_WAVE && wave != NULL && wave_n != NULL) {
+            uint32_t wi = *wave_n;
+            if (wi < wave_cap) {
+                memset(&wave[wi], 0, sizeof(wave[wi]));
+                wave[wi].quad = out_n - 1u;
+                uint32_t blocks = page_block_count < UI_WAVE_BLOCKS ? page_block_count : UI_WAVE_BLOCKS;
+                for (uint32_t b = 0u; b < blocks; b++) {
+                    memcpy(wave[wi].p[b], pending_page[b], sizeof(wave[wi].p[b]));
+                }
+                *wave_n = wi + 1u;
+                g->pad[0] = wi + 1u;
+                if (wave_bands != NULL) {
+                    uint32_t bucket = ((flags & UI_FLAG_OVERLAY) ? 256u : 0u) | ui_draw_band(flags);
+                    wave_bands[bucket] = 1u;
                 }
             }
         }
@@ -915,7 +971,7 @@ static uint32_t vk_unpack_quads(
     VkGlassItem *glass, uint32_t glass_cap, uint32_t *glass_n,
     uint8_t glass_bands[BLOOD_VK_TEXT_BUCKETS], float glass_blur[BLOOD_VK_TEXT_BUCKETS]) {
     return vk_unpack_quads_ex(dst, q, nq, clips, fb_cn, quad_band_counts, markers,
-        glass, glass_cap, glass_n, glass_bands, glass_blur, NULL, 0u, NULL, NULL);
+        glass, glass_cap, glass_n, glass_bands, glass_blur, NULL, 0u, NULL, NULL, NULL, 0u, NULL, NULL);
 }
 #endif
 
@@ -1627,34 +1683,59 @@ static void vk_pagefx_destroy_textures(BloodAndroidRenderer *r) {
     p->textures_ready = false;
 }
 
+static void vk_pagefx_destroy_wave_buf(BloodAndroidRenderer *r, uint32_t slot) {
+    PageFx *p = &r->pagefx;
+    if (p->wave_mem[slot] != VK_NULL_HANDLE) {
+        if (p->wave_mapped[slot] != NULL && r->vk.UnmapMemory != NULL)
+            r->vk.UnmapMemory(r->device, p->wave_mem[slot]);
+        if (r->vk.FreeMemory != NULL) r->vk.FreeMemory(r->device, p->wave_mem[slot], NULL);
+        p->wave_mem[slot] = VK_NULL_HANDLE;
+    }
+    p->wave_mapped[slot] = NULL;
+    if (p->wave_buf[slot] != VK_NULL_HANDLE) {
+        if (r->vk.DestroyBuffer != NULL) r->vk.DestroyBuffer(r->device, p->wave_buf[slot], NULL);
+        p->wave_buf[slot] = VK_NULL_HANDLE;
+    }
+    p->wave_cap[slot] = 0u;
+}
+
 static void vk_pagefx_destroy_pipeline(BloodAndroidRenderer *r) {
     PageFx *p = &r->pagefx;
+    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) vk_pagefx_destroy_wave_buf(r, i);
+    p->wave_stride = 0u;
     if (p->gather_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL)
         r->vk.DestroyPipeline(r->device, p->gather_pipeline, NULL);
     if (p->mip_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL)
         r->vk.DestroyPipeline(r->device, p->mip_pipeline, NULL);
+    if (p->wave_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL)
+        r->vk.DestroyPipeline(r->device, p->wave_pipeline, NULL);
     if (p->gather_layout != VK_NULL_HANDLE && r->vk.DestroyPipelineLayout != NULL)
         r->vk.DestroyPipelineLayout(r->device, p->gather_layout, NULL);
     if (p->mip_layout != VK_NULL_HANDLE && r->vk.DestroyPipelineLayout != NULL)
         r->vk.DestroyPipelineLayout(r->device, p->mip_layout, NULL);
+    if (p->wave_layout != VK_NULL_HANDLE && r->vk.DestroyPipelineLayout != NULL)
+        r->vk.DestroyPipelineLayout(r->device, p->wave_layout, NULL);
     if (p->pool != VK_NULL_HANDLE && r->vk.DestroyDescriptorPool != NULL)
         r->vk.DestroyDescriptorPool(r->device, p->pool, NULL);
     if (p->gather_dsl != VK_NULL_HANDLE && r->vk.DestroyDescriptorSetLayout != NULL)
         r->vk.DestroyDescriptorSetLayout(r->device, p->gather_dsl, NULL);
     if (p->mip_dsl != VK_NULL_HANDLE && r->vk.DestroyDescriptorSetLayout != NULL)
         r->vk.DestroyDescriptorSetLayout(r->device, p->mip_dsl, NULL);
+    if (p->wave_dsl != VK_NULL_HANDLE && r->vk.DestroyDescriptorSetLayout != NULL)
+        r->vk.DestroyDescriptorSetLayout(r->device, p->wave_dsl, NULL);
     if (p->sampler != VK_NULL_HANDLE && r->vk.DestroySampler != NULL)
         r->vk.DestroySampler(r->device, p->sampler, NULL);
     if (p->mip_pass != VK_NULL_HANDLE && r->vk.DestroyRenderPass != NULL)
         r->vk.DestroyRenderPass(r->device, p->mip_pass, NULL);
-    p->gather_pipeline = p->mip_pipeline = VK_NULL_HANDLE;
-    p->gather_layout = p->mip_layout = VK_NULL_HANDLE;
+    p->gather_pipeline = p->mip_pipeline = p->wave_pipeline = VK_NULL_HANDLE;
+    p->gather_layout = p->mip_layout = p->wave_layout = VK_NULL_HANDLE;
     p->pool = VK_NULL_HANDLE;
-    p->gather_dsl = p->mip_dsl = VK_NULL_HANDLE;
+    p->gather_dsl = p->mip_dsl = p->wave_dsl = VK_NULL_HANDLE;
     p->sampler = VK_NULL_HANDLE;
     p->mip_pass = VK_NULL_HANDLE;
     p->gather_set = VK_NULL_HANDLE;
     for (uint32_t i = 0u; i < UI_PAGE_GATHER_MIPS; i++) p->mip_sets[i] = VK_NULL_HANDLE;
+    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) p->wave_sets[i] = VK_NULL_HANDLE;
     p->pipeline_ready = false;
 }
 
@@ -2015,6 +2096,21 @@ static bool vk_ensure_gather_scratch(BloodAndroidRenderer *r, uint32_t needed) {
     return true;
 }
 
+static bool vk_ensure_wave_scratch(BloodAndroidRenderer *r, uint32_t needed) {
+    if (needed == 0u || needed <= r->wave_scratch_cap) return true;
+    if (needed > BLOOD_VK_MAX_QUADS) return false;
+    uint32_t cap = r->wave_scratch_cap == 0u ? BLOOD_VK_INITIAL_QUADS : r->wave_scratch_cap;
+    while (cap < needed) cap = cap > BLOOD_VK_MAX_QUADS / 2u ? BLOOD_VK_MAX_QUADS : cap * 2u;
+    if ((size_t)cap > SIZE_MAX / sizeof(VkWaveItem)) return false;
+    size_t align = _Alignof(VkWaveItem) < sizeof(void *) ? sizeof(void *) : _Alignof(VkWaveItem);
+    void *mem = NULL;
+    if (posix_memalign(&mem, align, (size_t)cap * sizeof(VkWaveItem)) != 0 || mem == NULL) return false;
+    free(r->wave_scratch);
+    r->wave_scratch = (VkWaveItem *)mem;
+    r->wave_scratch_cap = cap;
+    return true;
+}
+
 static void vk_destroy_vb(const BloodAndroidRenderer *r, BloodVkFrame *f) {
     if (f->vb_mem != VK_NULL_HANDLE) {
         if (f->vb_mapped != NULL) { r->vk.UnmapMemory(r->device, f->vb_mem); f->vb_mapped = NULL; }
@@ -2210,6 +2306,83 @@ static void vk_pack_glass_shapes(const VkGlassItem *item, VkGlassShapesUbo *out)
     }
 }
 
+static uint32_t vk_pagefx_wave_stride(const BloodAndroidRenderer *r) {
+    return vk_glass_dyn_stride(r, (uint32_t)sizeof(VkWaveUbo));
+}
+
+// Ensures the current frame slot's mapped wave UBO can hold `needed` dynamic-aligned slots and
+// (re)writes binding 0 of that frame's wave descriptor set after any grow.
+static bool vk_pagefx_ensure_wave_buf(BloodAndroidRenderer *r, uint32_t slot, uint32_t needed) {
+    if (slot >= BLOOD_VK_FRAMES) return false;
+    PageFx *p = &r->pagefx;
+    if (needed == 0u) needed = 1u;
+    if (needed > BLOOD_VK_MAX_QUADS) return false;
+    uint32_t stride = vk_pagefx_wave_stride(r);
+    if (p->wave_buf[slot] != VK_NULL_HANDLE && p->wave_mapped[slot] != NULL &&
+        needed <= p->wave_cap[slot] && p->wave_stride == stride) {
+        return true;
+    }
+    uint32_t cap = p->wave_cap[slot] == 0u ? 16u : p->wave_cap[slot];
+    while (cap < needed) cap = cap > BLOOD_VK_MAX_QUADS / 2u ? BLOOD_VK_MAX_QUADS : cap * 2u;
+    if (cap < needed || (size_t)cap > SIZE_MAX / (size_t)stride) return false;
+    VkDeviceSize size = (VkDeviceSize)cap * (VkDeviceSize)stride;
+
+    const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkBuffer buf_tmp = VK_NULL_HANDLE;
+    VkResult rc = r->vk.CreateBuffer(r->device, &bci, NULL, &buf_tmp);
+    if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+    VkBuffer buf = buf_tmp;
+
+    VkMemoryRequirements req;
+    r->vk.GetBufferMemoryRequirements(r->device, buf, &req);
+    uint32_t mt = vk_pick_vb_memory_type(&r->mem_props, req.memoryTypeBits);
+    if (mt == UINT32_MAX) { r->vk.DestroyBuffer(r->device, buf, NULL); return false; }
+
+    const VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = mt };
+    VkDeviceMemory mem_tmp = VK_NULL_HANDLE;
+    rc = r->vk.AllocateMemory(r->device, &mai, NULL, &mem_tmp);
+    if (rc != VK_SUCCESS) {
+        vk_note_err(r, rc);
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        return false;
+    }
+    VkDeviceMemory mem = mem_tmp;
+
+    rc = r->vk.BindBufferMemory(r->device, buf, mem, 0u);
+    if (rc != VK_SUCCESS) {
+        vk_note_err(r, rc);
+        r->vk.FreeMemory(r->device, mem, NULL);
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        return false;
+    }
+    void *mapped_tmp = NULL;
+    rc = r->vk.MapMemory(r->device, mem, 0u, req.size, 0u, &mapped_tmp);
+    if (rc != VK_SUCCESS || mapped_tmp == NULL) {
+        if (rc == VK_SUCCESS && r->vk.UnmapMemory != NULL) r->vk.UnmapMemory(r->device, mem);
+        else if (rc != VK_SUCCESS) vk_note_err(r, rc);
+        r->vk.FreeMemory(r->device, mem, NULL);
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        return false;
+    }
+    memset(mapped_tmp, 0, (size_t)req.size);
+
+    vk_pagefx_destroy_wave_buf(r, slot);
+    p->wave_buf[slot] = buf;
+    p->wave_mem[slot] = mem;
+    p->wave_mapped[slot] = (VkWaveUbo *)mapped_tmp;
+    p->wave_cap[slot] = cap;
+    p->wave_stride = stride;
+
+    VkDescriptorBufferInfo info = { .buffer = buf, .offset = 0u, .range = (VkDeviceSize)sizeof(VkWaveUbo) };
+    VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = p->wave_sets[slot], .dstBinding = 0u, .descriptorCount = 1u,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &info };
+    r->vk.UpdateDescriptorSets(r->device, 1u, &write, 0u, NULL);
+    return true;
+}
+
 static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t needed) {
     uint32_t pixels = r->images ? r->images->bytes : 0;
     if (needed == 0 || (needed <= f->vb_capacity && pixels <= f->pixel_capacity)) return true;
@@ -2287,6 +2460,9 @@ typedef struct VkDraws {
     uint8_t gather_band[BLOOD_VK_TEXT_BUCKETS];
     VkGatherItem *gather;
     uint32_t gather_count;
+    uint8_t wave_band[BLOOD_VK_TEXT_BUCKETS];
+    VkWaveItem *wave;
+    uint32_t wave_count;
 } VkDraws;
 
 // Additional kinds use the existing instance layout. Only the vertex shader
@@ -2311,9 +2487,13 @@ static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws 
     draws->gather = r->gather_scratch;
     draws->gather_count = 0u;
     memset(draws->gather_band, 0, sizeof(draws->gather_band));
+    draws->wave = r->wave_scratch;
+    draws->wave_count = 0u;
+    memset(draws->wave_band, 0, sizeof(draws->wave_band));
     uint32_t n = vk_unpack_quads_ex(dst, scratch, base + ov, clips, nc, draws->counts[RECT], &draws->cards,
         draws->glass, r->glass_scratch_cap, &draws->glass_count, draws->glass_band, draws->glass_blur,
-        draws->gather, r->gather_scratch_cap, &draws->gather_count, draws->gather_band);
+        draws->gather, r->gather_scratch_cap, &draws->gather_count, draws->gather_band,
+        draws->wave, r->wave_scratch_cap, &draws->wave_count, draws->wave_band);
     for (uint32_t mi = 0u; mi < draws->cards.count; mi++) {
         const QuadInst *mk = &draws->cards.items[mi];
         if (mk->kind == VK_CARD_STRETCH && (mk->flags & UI_FLAG_CLIP_INDEX) != 0u) {
@@ -3223,10 +3403,21 @@ static bool vk_pagefx_ensure_pipeline(BloodAndroidRenderer *r) {
             .bindingCount = 1u, .pBindings = &binding };
         PAGEFX_CREATE(CreateDescriptorSetLayout, dsl, mip_dsl);
     }
+    if (p->wave_dsl == VK_NULL_HANDLE) {
+        VkDescriptorSetLayoutBinding binding = { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u,
+            VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+        VkDescriptorSetLayoutCreateInfo dsl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1u, .pBindings = &binding };
+        PAGEFX_CREATE(CreateDescriptorSetLayout, dsl, wave_dsl);
+    }
     if (p->pool == VK_NULL_HANDLE) {
-        VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6u + UI_PAGE_GATHER_MIPS };
+        VkDescriptorPoolSize sizes[2] = {
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6u + UI_PAGE_GATHER_MIPS },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, BLOOD_VK_FRAMES },
+        };
         VkDescriptorPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = 1u + UI_PAGE_GATHER_MIPS, .poolSizeCount = 1u, .pPoolSizes = &size };
+            .maxSets = 1u + UI_PAGE_GATHER_MIPS + BLOOD_VK_FRAMES,
+            .poolSizeCount = 2u, .pPoolSizes = sizes };
         PAGEFX_CREATE(CreateDescriptorPool, pool, pool);
         VkDescriptorSetAllocateInfo sets = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = p->pool, .descriptorSetCount = 1u, .pSetLayouts = &p->gather_dsl };
@@ -3236,6 +3427,11 @@ static bool vk_pagefx_ensure_pipeline(BloodAndroidRenderer *r) {
         for (uint32_t i = 0u; i < UI_PAGE_GATHER_MIPS; i++) {
             rc = r->vk.AllocateDescriptorSets(r->device, &sets, &p->mip_sets[i]);
             if (rc != VK_SUCCESS) { p->mip_sets[i] = VK_NULL_HANDLE; goto fail; }
+        }
+        sets.pSetLayouts = &p->wave_dsl;
+        for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
+            rc = r->vk.AllocateDescriptorSets(r->device, &sets, &p->wave_sets[i]);
+            if (rc != VK_SUCCESS) { p->wave_sets[i] = VK_NULL_HANDLE; goto fail; }
         }
     }
     if (p->gather_layout == VK_NULL_HANDLE) {
@@ -3252,6 +3448,13 @@ static bool vk_pagefx_ensure_pipeline(BloodAndroidRenderer *r) {
             .pushConstantRangeCount = 1u, .pPushConstantRanges = &range };
         PAGEFX_CREATE(CreatePipelineLayout, layout, mip_layout);
     }
+    if (p->wave_layout == VK_NULL_HANDLE) {
+        VkPushConstantRange range = { VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(VkWavePushConstants) };
+        VkPipelineLayoutCreateInfo layout = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1u, .pSetLayouts = &p->wave_dsl,
+            .pushConstantRangeCount = 1u, .pPushConstantRanges = &range };
+        PAGEFX_CREATE(CreatePipelineLayout, layout, wave_layout);
+    }
     if (p->gather_pipeline == VK_NULL_HANDLE) {
         if (!vk_create_material_pipeline(r,
                 k_blood_android_pagefx_gather_vert_spv, sizeof(k_blood_android_pagefx_gather_vert_spv),
@@ -3267,6 +3470,17 @@ static bool vk_pagefx_ensure_pipeline(BloodAndroidRenderer *r) {
                 p->mip_layout, p->mip_pass, false, false, &p->mip_pipeline)) {
             goto fail;
         }
+    }
+    if (p->wave_pipeline == VK_NULL_HANDLE) {
+        if (!vk_create_material_pipeline(r,
+                k_blood_android_pagefx_wave_vert_spv, sizeof(k_blood_android_pagefx_wave_vert_spv),
+                k_blood_android_pagefx_wave_frag_spv, sizeof(k_blood_android_pagefx_wave_frag_spv),
+                p->wave_layout, r->render_pass, false, true, &p->wave_pipeline)) {
+            goto fail;
+        }
+    }
+    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
+        if (!vk_pagefx_ensure_wave_buf(r, i, 1u)) goto fail;
     }
 #undef PAGEFX_CREATE
     p->pipeline_ready = true;
@@ -3510,6 +3724,18 @@ static bool vk_draws_have_gather(const VkDraws *draws, const CardRange ranges[],
     return false;
 }
 
+static bool vk_draws_have_wave(const VkDraws *draws, const CardRange ranges[], uint32_t card_n) {
+    for (uint32_t b = 0u; b < BLOOD_VK_TEXT_BUCKETS; b++) {
+        if (!draws->wave_band[b]) continue;
+        bool covered = false;
+        for (uint32_t k = 0u; k < card_n; k++) {
+            if (b >= ranges[k].first && b <= ranges[k].last) { covered = true; break; }
+        }
+        if (!covered) return true;
+    }
+    return false;
+}
+
 static void vk_scene_begin(BloodAndroidRenderer *r, VkCommandBuffer cmd, bool load,
     const VkClearValue *clear, VkExtent2D size) {
     const VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -3642,10 +3868,30 @@ static bool vk_record_frame(
         }
     }
     bool gather_ready = false;
-    if (vk_draws_have_gather(draws, ranges, card_n)) {
-        gather_ready = vk_pagefx_ensure_pipeline(r) && vk_pagefx_ensure_textures(r);
-        if (gather_ready && (r->scene_load_pass == VK_NULL_HANDLE || r->scene.fb_load == VK_NULL_HANDLE)) {
-            gather_ready = false;
+    bool wave_ready = false;
+    bool have_gather = vk_draws_have_gather(draws, ranges, card_n);
+    bool have_wave = vk_draws_have_wave(draws, ranges, card_n);
+    if (have_gather || have_wave) {
+        bool page_pipe = vk_pagefx_ensure_pipeline(r);
+        if (page_pipe && have_gather) {
+            gather_ready = vk_pagefx_ensure_textures(r);
+            if (gather_ready && (r->scene_load_pass == VK_NULL_HANDLE || r->scene.fb_load == VK_NULL_HANDLE)) {
+                gather_ready = false;
+            }
+        }
+        if (page_pipe && have_wave && frame_idx < BLOOD_VK_FRAMES &&
+            draws->wave_count <= r->pagefx.wave_cap[frame_idx] && r->pagefx.wave_mapped[frame_idx] != NULL) {
+            wave_ready = true;
+        } else if (page_pipe && have_wave && frame_idx < BLOOD_VK_FRAMES) {
+            wave_ready = vk_pagefx_ensure_wave_buf(r, frame_idx,
+                draws->wave_count > 0u ? draws->wave_count : 1u);
+        }
+        if (wave_ready && draws->wave != NULL && draws->wave_count > 0u &&
+            r->pagefx.wave_stride >= sizeof(VkWaveUbo)) {
+            uint8_t *base = (uint8_t *)r->pagefx.wave_mapped[frame_idx];
+            for (uint32_t i = 0u; i < draws->wave_count; i++) {
+                memcpy(base + (size_t)i * r->pagefx.wave_stride, draws->wave[i].p, sizeof(VkWaveUbo));
+            }
         }
     }
 
@@ -3719,6 +3965,33 @@ static bool vk_record_frame(
             for (uint32_t qi = 0u; qi < rect_count; qi++) {
                 uint32_t gi = rect_first + qi;
                 VkQuadGpu *g = &verts[gi];
+                uint32_t wave_ix = wave_ready && draws->wave != NULL ? g->pad[0] : 0u;
+                bool is_wave = g->meta[0] == UI_KIND_PAGE_WAVE && wave_ix != 0u &&
+                               wave_ix - 1u < draws->wave_count &&
+                               draws->wave[wave_ix - 1u].quad == gi;
+                if (is_wave) {
+                    if (run_count > 0u) {
+                        if (bound != 1u) { vk_scene_bind_quad(r, f->cmd_buf, f, &pc); bound = 1u; }
+                        r->vk.CmdDraw(f->cmd_buf, 6u, run_count, 0u, run_start);
+                        run_count = 0u;
+                    }
+                    if (bound != 5u) {
+                        r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pagefx.wave_pipeline);
+                        bound = 5u;
+                    }
+                    VkWavePushConstants wpc;
+                    wpc.viewport_dp[0] = vp_w;
+                    wpc.viewport_dp[1] = vp_h;
+                    wpc.dpr = s;
+                    wpc.flags = rot | (vk_encoded(r->view_format) ? 4u : 0u);
+                    r->vk.CmdPushConstants(f->cmd_buf, r->pagefx.wave_layout,
+                        VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(wpc), &wpc);
+                    uint32_t dyn_off = (wave_ix - 1u) * r->pagefx.wave_stride;
+                    r->vk.CmdBindDescriptorSets(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        r->pagefx.wave_layout, 0u, 1u, &r->pagefx.wave_sets[frame_idx], 1u, &dyn_off);
+                    r->vk.CmdDraw(f->cmd_buf, 3u, 1u, 0u, 0u);
+                    continue;
+                }
                 uint32_t gather_ix = gather_ready && draws->gather != NULL ? g->pad[0] : 0u;
                 bool is_gather = g->meta[0] == UI_KIND_PAGE_GATHER && gather_ix != 0u &&
                                  gather_ix - 1u < draws->gather_count &&
@@ -3986,6 +4259,7 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
     free(r->quad_scratch);
     free(r->glass_scratch);
     free(r->gather_scratch);
+    free(r->wave_scratch);
     free(r->swapchain_images);
     free(r);
 }
@@ -4316,6 +4590,7 @@ static uint64_t blood_vk_present(
         // that actually carry glass records; allocation failure falls back to legacy.
         bool has_glass_records = false;
         uint32_t page_needed = 0u;
+        uint32_t wave_needed = 0u;
         for (uint32_t i = 0u; i < nq; i++) {
             uint32_t kind = q[i].kind;
             if (!has_glass_records &&
@@ -4325,9 +4600,11 @@ static uint64_t blood_vk_present(
                 has_glass_records = true;
             }
             if (kind == UI_KIND_PAGE_GATHER) page_needed++;
+            if (kind == UI_KIND_PAGE_WAVE) wave_needed++;
         }
         if (has_glass_records) (void)vk_ensure_glass_scratch(r, (nq + 1u) / 2u);
         if (page_needed > 0u) (void)vk_ensure_gather_scratch(r, page_needed);
+        if (wave_needed > 0u) (void)vk_ensure_wave_scratch(r, wave_needed);
         if (nm) vk_upload_images(f, r->images);
         (void)vk_pack_scene(r, f, &draws, q, nq, tri, nt, images, nm, lines, nl, clips, fb_cn);
     }

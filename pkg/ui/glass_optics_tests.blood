@@ -784,3 +784,265 @@ test "Style.page_gather emits kind 9 then kind 10 in a fresh band and suppresses
     assert base_pg_band == 1u32 && ov_pg_band == 1u32
     assert base_bg_band == 0u32
 }
+
+test "PageWave defaults, kind-9 block lanes and node-relative translation" {
+    let d = ui.PageWave {}
+    assert ui.engine.QUAD_PAGE_WAVE == 11u32
+    assert d.origin_x == 0.0f32 && d.origin_y == 0.0f32
+    assert d.button_x == 0.0f32 && d.button_y == 0.0f32 && d.button_w == 0.0f32 && d.button_h == 0.0f32
+    assert d.kind == 0u32 && d.progress == 0.0f32 && d.time == 0.0f32
+    assert d.energy == 0.0f32 && d.spine == 0.0f32 && d.radius == 0.0f32 && d.squash == 1.0f32
+    assert d.tilt == 0.0f32 && d.swell == 0.0f32 && d.gravity == 0.0f32 && d.glow == 0.0f32
+    assert d.clear == 0.0f32 && d.rim == 0.0f32 && !d.ring && d.hold == 0.0f32 && !d.launched
+    assert d.hair_clear == 0.0f32 && d.moved == 0.0f32
+    assert d.amplitude == 34.0f32 && d.lens_width == 150.0f32 && d.aberration == 0.78f32
+    assert d.blur == 18.0f32 && d.blur_ahead == 90.0f32 && d.blur_behind == 240.0f32 && d.near == 7.0f32
+    assert d.lead == 130.0f32 && d.tail == 300.0f32 && d.strength == 0.92f32
+    assert d.rim_width == 14.0f32 && d.rim_softness == 343.0f32 && d.rim_uneven == 1.0f32 && d.rim_pulse == 0.6f32
+    assert d.hair_w == 1.5f32 && d.hair_o == 0.9f32 && d.hair_white == 0.95f32 && d.seed == 0.0f32 && !d.light
+    // Default palette = Sweep kit #35d6f2,#2f7dff,#5a4bff,#9a4dff (linear sRGB).
+    assert (ui.linear_to_srgb_u8(d.colors[0u64].r) == 53u8) && (ui.linear_to_srgb_u8(d.colors[0u64].g) == 214u8)
+    assert (ui.linear_to_srgb_u8(d.colors[3u64].r) == 154u8) && (ui.linear_to_srgb_u8(d.colors[3u64].b) == 255u8)
+    assert (ui.linear_to_srgb_u8(d.colors[2u64].g) == 75u8)
+    assert (ui.linear_to_srgb_u8(d.colors[1u64].b) == 255u8)
+
+    let c0 = ui.Color.from_rgb(0x804020u32, 1.0)
+    let c1 = ui.Color.from_rgb(0x102030u32, 1.0)
+    let c2 = ui.Color.from_rgb(0xf0e0d0u32, 1.0)
+    let c3 = ui.Color { r: 0.0, g: 1.0, b: 0.5, a: 0.25 }
+    let w = ui.PageWave {
+        origin_x: 10.0, origin_y: 20.0, button_x: 2.0, button_y: 3.0, button_w: 50.0, button_h: 30.0,
+        kind: 4u32, progress: 0.4, time: 1.2, energy: 0.8, spine: 12.0, radius: 80.0, squash: 1.3,
+        tilt: 0.2, swell: 18.0, gravity: 4.0, glow: 0.9, clear: 120.0, rim: 0.7, ring: true,
+        hold: 15.0, launched: true, hair_clear: 100.0, moved: 0.6, amplitude: 30.0, lens_width: 140.0,
+        aberration: 0.7, blur: 16.0, blur_ahead: 80.0, blur_behind: 220.0, near: 6.0,
+        lead: 100.0, tail: 200.0, strength: 0.85, rim_width: 12.0, rim_softness: 300.0,
+        rim_uneven: 0.5, rim_pulse: 0.4, hair_w: 1.2, hair_o: 0.8, hair_white: 0.9, seed: 3.5,
+        light: true, colors: [c0, c1, c2, c3],
+    }
+    let qs = ui.engine.page_wave_quads(w, 100.0, 200.0, ui.Rect.new(100.0, 200.0, 300.0, 400.0), 0x0201u32)
+    let q0 = qs[0u64]
+    let q1 = qs[1u64]
+    let q2 = qs[2u64]
+    assert q0.kind == ui.engine.QUAD_PAGE_PARAMS && q1.kind == ui.engine.QUAD_PAGE_PARAMS
+    assert q2.kind == ui.engine.QUAD_PAGE_WAVE
+    assert q0.flags == 0x0201u32 && q1.flags == 0x0201u32 && q2.flags == 0x0201u32
+    let r0 = std.simd.f32x4.to_array(q0.rect)
+    let c0l = std.simd.f32x4.to_array(q0.clip)
+    assert (r0[0] - 110.0f32).abs() < 0.001f32 && (r0[1] - 220.0f32).abs() < 0.001f32
+    assert (r0[2] - 102.0f32).abs() < 0.001f32 && (r0[3] - 203.0f32).abs() < 0.001f32
+    assert (c0l[0] - 50.0f32).abs() < 0.001f32 && (c0l[1] - 30.0f32).abs() < 0.001f32
+    assert (c0l[2] - 0.4f32).abs() < 0.001f32 && (c0l[3] - 1.2f32).abs() < 0.001f32
+    let rd0 = std.simd.f16x4.to_array(q0.radii)
+    assert (rd0[0].to_f32() - 4.0f32).abs() < 0.002f32 && (rd0[1].to_f32() - 80.0f32).abs() < 0.05f32
+    assert (rd0[2].to_f32() - 12.0f32).abs() < 0.01f32 && (rd0[3].to_f32() - 1.3f32).abs() < 0.002f32
+    let bd0 = std.simd.f16x4.to_array(q0.border)
+    assert (bd0[0].to_f32() - 0.2f32).abs() < 0.002f32 && (bd0[1].to_f32() - 18.0f32).abs() < 0.02f32
+    assert (bd0[2].to_f32() - 0.8f32).abs() < 0.002f32 && (bd0[3].to_f32() - 4.0f32).abs() < 0.005f32
+    let fl0 = std.simd.f16x4.to_array(q0.fill)
+    assert (fl0[0].to_f32() - 0.9f32).abs() < 0.002f32 && (fl0[1].to_f32() - 120.0f32).abs() < 0.1f32
+    assert (fl0[2].to_f32() - 0.7f32).abs() < 0.002f32 && (fl0[3].to_f32() - 15.0f32).abs() < 0.02f32
+    let si0 = std.simd.f16x4.to_array(q0.second_ink)
+    assert si0[0].to_f32() == 1.0f32 && (si0[1].to_f32() - 100.0f32).abs() < 0.1f32
+    assert (si0[2].to_f32() - 30.0f32).abs() < 0.05f32 && (si0[3].to_f32() - 140.0f32).abs() < 0.1f32
+    let sh0 = std.simd.f16x4.to_array(q0.shadow)
+    assert (sh0[0].to_f32() - 0.7f32).abs() < 0.002f32 && (sh0[1].to_f32() - 16.0f32).abs() < 0.02f32
+    assert (sh0[2].to_f32() - 80.0f32).abs() < 0.05f32 && (sh0[3].to_f32() - 220.0f32).abs() < 0.2f32
+
+    let r1 = std.simd.f32x4.to_array(q1.rect)
+    let c1l = std.simd.f32x4.to_array(q1.clip)
+    assert (r1[0] - 100.0f32).abs() < 0.001f32 && (r1[1] - 200.0f32).abs() < 0.001f32
+    assert (r1[2] - 0.85f32).abs() < 0.001f32 && (r1[3] - 6.0f32).abs() < 0.001f32
+    assert (c1l[0] - 3.5f32).abs() < 0.001f32 && c1l[1] == 1.0f32 && c1l[2] == 1.0f32
+    assert (c1l[3] - 0.6f32).abs() < 0.001f32
+    let rd1 = std.simd.f16x4.to_array(q1.radii)
+    assert (rd1[0].to_f32() - 12.0f32).abs() < 0.01f32 && (rd1[1].to_f32() - 300.0f32).abs() < 0.3f32
+    assert (rd1[2].to_f32() - 0.5f32).abs() < 0.002f32 && (rd1[3].to_f32() - 0.4f32).abs() < 0.002f32
+    let bd1 = std.simd.f16x4.to_array(q1.border)
+    assert (bd1[0].to_f32() - 1.2f32).abs() < 0.002f32 && (bd1[1].to_f32() - 0.8f32).abs() < 0.002f32
+    assert (bd1[2].to_f32() - 0.9f32).abs() < 0.002f32 && bd1[3].to_f32() == 0.0f32
+    // Colours convert from linear ui.Color to sRGB 0..1 in the documented lane order.
+    let fl1 = std.simd.f16x4.to_array(q1.fill)
+    let si1 = std.simd.f16x4.to_array(q1.second_ink)
+    let sh1 = std.simd.f16x4.to_array(q1.shadow)
+    assert (fl1[0].to_f32() - 128.0f32 / 255.0f32).abs() < 0.005f32
+    assert (fl1[1].to_f32() - 64.0f32 / 255.0f32).abs() < 0.005f32
+    assert (fl1[2].to_f32() - 32.0f32 / 255.0f32).abs() < 0.005f32
+    assert (fl1[3].to_f32() - 16.0f32 / 255.0f32).abs() < 0.005f32
+    assert (si1[0].to_f32() - 32.0f32 / 255.0f32).abs() < 0.005f32
+    assert (si1[1].to_f32() - 48.0f32 / 255.0f32).abs() < 0.005f32 && (si1[2].to_f32() - 240.0f32 / 255.0f32).abs() < 0.005f32
+    assert (si1[3].to_f32() - 224.0f32 / 255.0f32).abs() < 0.005f32
+    assert si1[3].to_f32() > 0.87f32
+    assert (sh1[0].to_f32() - 208.0f32 / 255.0f32).abs() < 0.005f32
+    assert sh1[1].to_f32() == 0.0f32 && sh1[2].to_f32() == 1.0f32 && (sh1[3].to_f32() - 0.735357f32).abs() < 0.005f32
+
+    let qr = std.simd.f32x4.to_array(q2.rect)
+    assert (qr[0] - 100.0f32).abs() < 0.001f32 && (qr[1] - 200.0f32).abs() < 0.001f32
+    assert (qr[2] - 300.0f32).abs() < 0.001f32 && (qr[3] - 400.0f32).abs() < 0.001f32
+    let q2c = std.simd.f32x4.to_array(q2.clip)
+    let q2rd = std.simd.f16x4.to_array(q2.radii)
+    let q2bd = std.simd.f16x4.to_array(q2.border)
+    let q2fl = std.simd.f16x4.to_array(q2.fill)
+    let q2si = std.simd.f16x4.to_array(q2.second_ink)
+    let q2sh = std.simd.f16x4.to_array(q2.shadow)
+    for k in 0..4u64 {
+        assert q2c[k] == 0.0f32 && q2rd[k].to_f32() == 0.0f32 && q2bd[k].to_f32() == 0.0f32
+        assert q2fl[k].to_f32() == 0.0f32 && q2si[k].to_f32() == 0.0f32 && q2sh[k].to_f32() == 0.0f32
+    }
+    // Non-finite lanes sanitize to 0; a disabled button rect zeroes its four lanes; kind clamps to 0.
+    let nan_bits = std.f32.from_bits(0x7fc0_0000u32)
+    let pinf = std.f32.from_bits(0x7f80_0000u32)
+    let bad = ui.PageWave {
+        origin_x: nan_bits, origin_y: pinf, button_x: 9.0, button_y: 9.0, button_w: -5.0, button_h: 10.0,
+        kind: 99u32, radius: pinf, time: nan_bits, glow: nan_bits, colors: [c0, c1, c2, c3],
+    }
+    let bq = ui.engine.page_wave_quads(bad, 100.0, 200.0, ui.Rect.new(0.0, 0.0, 10.0, 10.0), 0u32)
+    let br = std.simd.f32x4.to_array(bq[0u64].rect)
+    let bc = std.simd.f32x4.to_array(bq[0u64].clip)
+    assert br[0] == 100.0f32 && br[1] == 200.0f32 && br[2] == 0.0f32 && br[3] == 0.0f32
+    assert bc[0] == 0.0f32 && bc[1] == 0.0f32 && bc[2] == 0.0f32 && bc[3] == 0.0f32
+    let brd = std.simd.f16x4.to_array(bq[0u64].radii)
+    assert brd[0].to_f32() == 0.0f32 && brd[1].to_f32() == 0.0f32 && brd[2].to_f32() == 0.0f32
+    let bfl = std.simd.f16x4.to_array(bq[0u64].fill)
+    assert bfl[0].to_f32() == 0.0f32
+    // Disabled button rect is not translated; enabled button is translated by node origin.
+    let en = ui.PageWave { button_x: 2.0, button_y: 3.0, button_w: 50.0, button_h: 30.0, origin_x: 1.0, origin_y: 1.0 }
+    let eq = ui.engine.page_wave_params(en, 0u32, 100.0, 200.0, 0u32)
+    let er = std.simd.f32x4.to_array(eq.rect)
+    assert (er[0] - 101.0f32).abs() < 0.001f32 && (er[1] - 201.0f32).abs() < 0.001f32
+    assert (er[2] - 102.0f32).abs() < 0.001f32 && (er[3] - 203.0f32).abs() < 0.001f32
+}
+
+@derive(Copy)
+struct PageWaveApp {}
+
+priv fn page_wave_draw(s: PageWaveApp, mut v: ui.View<u64>) {
+    let _ = s
+    let pw = ui.PageWave {
+        origin_x: 10.0, origin_y: 12.0, button_x: 4.0, button_y: 5.0, button_w: 60.0, button_h: 20.0,
+        kind: 1u32, time: 0.8, radius: 40.0, glow: 0.9, lead: 20.0, tail: 25.0,
+    }
+    let wave_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x112233u32, 1.0))
+        border_w: 2.0
+        page_wave: .Some(pw)
+    })
+    let ov_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        page_wave: .Some(ui.PageWave { origin_x: 3.0, origin_y: 4.0, progress: 0.5 })
+    })
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x222222u32, 1.0)), radius: 8.0 })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }, |mut v| {
+        v.col("rootcol", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+            v.col("bg", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, style: bg_st }, |mut v| {
+                v.spacer("s0", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("pw", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, style: wave_st }, |mut v| {
+                v.text("pwtext", "Sweep", ui.StyleId.none())
+            })
+        })
+        v.col("ovpw", ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 30.0 }, style: ov_st }, |mut v| {
+            v.spacer("sov", .Fill, .Fixed { pt: 2.0 })
+        })
+    })
+}
+
+test "Style.page_wave emits two kind 9 then kind 11 in the current band and suppresses normal fill" {
+    let app = PageWaveApp {}
+    let w = ui.Scene.open<u64>(64, 240.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, page_wave_draw)
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let n = fb.quads.len()
+    assert fb.glass_layers == 0u8
+    let rect_count = 0u64
+    let base_p9 = 0u64
+    let base_p11 = 0u64
+    let ov_p9 = 0u64
+    let ov_p11 = 0u64
+    let base_bg_index = 999u64
+    let base_wave_index = 9999u64
+    let base_bg_band = 999u32
+    let base_wave_band = 9999u32
+    let ov_wave_band = 9999u32
+    let pending9 = 0u64
+    for i in 0..n {
+        let q = fb.quads[i]
+        let band: u32 = (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
+        let is_ov = (q.flags & ui.engine.QUAD_OVERLAY) != 0u32
+        if q.kind == ui.engine.QUAD_RECT {
+            rect_count += 1u64
+            assert !is_ov
+            assert (q.flags & ui.engine.QUAD_GLASS_MATERIAL) == 0u32
+            base_bg_index = i
+            base_bg_band = band
+        }
+        if q.kind == ui.engine.QUAD_PAGE_PARAMS {
+            assert (q.flags & ui.engine.QUAD_GLASS_MATERIAL) == 0u32
+            assert (q.flags & ui.engine.QUAD_FROST) == 0u32
+            pending9 += 1u64
+            let next = fb.quads[i + 1u64]
+            let next2 = if i + 2u64 < n { fb.quads[i + 2u64] } else { q }
+            if next.kind == ui.engine.QUAD_PAGE_PARAMS {
+                assert next.flags == q.flags
+                assert next2.kind == ui.engine.QUAD_PAGE_WAVE && next2.flags == q.flags
+                assert i + 2u64 < n
+            } else {
+                assert next.kind == ui.engine.QUAD_PAGE_WAVE && next.flags == q.flags
+            }
+            if !is_ov { base_p9 += 1u64 } else { ov_p9 += 1u64 }
+        }
+        if q.kind == ui.engine.QUAD_PAGE_WAVE {
+            assert (q.flags & ui.engine.QUAD_GLASS_MATERIAL) == 0u32
+            assert (q.flags & ui.engine.QUAD_FROST) == 0u32
+            // Kind-11 lanes are zero.
+            let rc = std.simd.f32x4.to_array(q.clip)
+            let rd = std.simd.f16x4.to_array(q.radii)
+            let bd = std.simd.f16x4.to_array(q.border)
+            let fl = std.simd.f16x4.to_array(q.fill)
+            let si = std.simd.f16x4.to_array(q.second_ink)
+            let shd = std.simd.f16x4.to_array(q.shadow)
+            for k in 0..4u64 {
+                assert rc[k] == 0.0f32 && rd[k].to_f32() == 0.0f32 && bd[k].to_f32() == 0.0f32
+                assert fl[k].to_f32() == 0.0f32 && si[k].to_f32() == 0.0f32 && shd[k].to_f32() == 0.0f32
+            }
+            if !is_ov {
+                base_p11 += 1u64
+                base_wave_index = i
+                base_wave_band = band
+                // Base wave node sits in the current band (no fresh snapshot band, record order
+                // after the background page content), with its node's absolute rect.
+                assert band == base_bg_band
+                assert i > base_bg_index
+                let gr = std.simd.f32x4.to_array(q.rect)
+                assert (gr[0] - 8.0f32).abs() < 0.01f32 && (gr[1] - 38.0f32).abs() < 0.01f32
+                assert (gr[2] - 224.0f32).abs() < 0.01f32 && (gr[3] - 40.0f32).abs() < 0.01f32
+                // Its two companions precede it with translated node-relative origin/button.
+                let p0 = fb.quads[i - 2u64]
+                let p1 = fb.quads[i - 1u64]
+                assert p0.kind == ui.engine.QUAD_PAGE_PARAMS && p1.kind == ui.engine.QUAD_PAGE_PARAMS
+                let p0r = std.simd.f32x4.to_array(p0.rect)
+                let p0c = std.simd.f32x4.to_array(p0.clip)
+                assert (p0r[0] - 18.0f32).abs() < 0.01f32 && (p0r[1] - 50.0f32).abs() < 0.01f32
+                assert (p0r[2] - 12.0f32).abs() < 0.01f32 && (p0r[3] - 43.0f32).abs() < 0.01f32
+                assert (p0c[0] - 60.0f32).abs() < 0.01f32 && (p0c[1] - 20.0f32).abs() < 0.01f32
+                assert (p0c[2] - 0.0f32).abs() < 0.001f32 && (p0c[3] - 0.8f32).abs() < 0.005f32
+                let p1r = std.simd.f32x4.to_array(p1.rect)
+                assert (p1r[0] - 20.0f32).abs() < 0.01f32 && (p1r[1] - 25.0f32).abs() < 0.01f32
+            } else {
+                ov_p11 += 1u64
+                ov_wave_band = band
+                assert band == 0u32
+            }
+        }
+    }
+    assert rect_count == 1u64
+    assert base_p9 == 2u64 && base_p11 == 1u64
+    assert ov_p9 == 2u64 && ov_p11 == 1u64
+    assert base_bg_band == 0u32 && base_wave_band == 0u32 && ov_wave_band == 0u32
+    assert base_wave_index > base_bg_index
+}

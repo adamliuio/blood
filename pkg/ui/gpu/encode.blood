@@ -1084,6 +1084,18 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
         })
         return true
     }
+    // Page wave: a live-page overlay wave draws in the node's current band (no fresh snapshot
+    // band, no capture) through kind-9 companions + a kind-11 quad; the node's normal fill is
+    // suppressed like page_gather.
+    if shown.style[i].page_wave is .Some(pw) && alpha > 0.0 {
+        let wb = band_current(bands, overlay)
+        let wflags = quad_flags_for_band(wb, overlay)
+        let wqs = ui.engine.page_wave_quads(pw, at.x, at.y, at, wflags)
+        fb.quads.push(wqs[0u64])
+        fb.quads.push(wqs[1u64])
+        fb.quads.push(wqs[2u64])
+        return true
+    }
     let frost: f32 = if overlay { shown.style[i].frost * alpha } else { 0.0 }
     let is_glass = is_glass_style(shown.style[i])
     let vibrancy = shown.style[i].vibrancy

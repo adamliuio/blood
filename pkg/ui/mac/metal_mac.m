@@ -115,6 +115,7 @@ _Static_assert((size_t)GLYPH_MAX_PX * (size_t)GLYPH_MAX_PX * 4u <= LARGE_GLYPH_B
 #define QUAD_GLASS_INDICATOR 8u
 #define QUAD_PAGE_PARAMS    9u
 #define QUAD_PAGE_GATHER    10u
+#define QUAD_PAGE_WAVE      11u
 #define QUAD_GLASS_MATERIAL 128u
 
 typedef struct {
@@ -325,6 +326,7 @@ typedef struct {
     uint32_t        frost_n;
     bool            has_glass;
     bool            has_gather;
+    bool            has_wave;
     FrostUniforms   frost[MAX_FROSTED];
     uint32_t        frost_quad[MAX_FROSTED];
     FrameUniforms   uniforms;
@@ -365,8 +367,15 @@ typedef struct {
 } GatherUniforms;
 _Static_assert(sizeof(GatherUniforms) == 128, "GatherUniforms: size");
 
+// Mirrors WaveUniforms in shaders.metal.inc (up to three kind-9 wave blocks + viewport header).
+typedef struct {
+    float p[3][7][4];
+    float viewport[4];
+} WaveUniforms;
+_Static_assert(sizeof(WaveUniforms) == 352, "WaveUniforms: size");
+
 typedef enum {
-    PIPE_QUAD, PIPE_TRI, PIPE_GLYPH, PIPE_GLYPH_COLOR, PIPE_ICON, PIPE_STROKE, PIPE_IMAGE, PIPE_BLUR, PIPE_FROST, PIPE_GLASS, PIPE_GATHER, PIPE_MIP, PIPE_COUNT
+    PIPE_QUAD, PIPE_TRI, PIPE_GLYPH, PIPE_GLYPH_COLOR, PIPE_ICON, PIPE_STROKE, PIPE_IMAGE, PIPE_BLUR, PIPE_FROST, PIPE_GLASS, PIPE_GATHER, PIPE_MIP, PIPE_WAVE, PIPE_COUNT
 } UiPipeline;
 
 // One retained snapshot per encode: a frame never mixes a reloaded shader with an old one.
@@ -5739,6 +5748,7 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
         [PIPE_GLASS]       = { @"vs_glass", @"fs_glass" },
         [PIPE_GATHER]      = { @"vs_fullscreen", @"fs_gather" },
         [PIPE_MIP]         = { @"vs_fullscreen", @"fs_mip" },
+        [PIPE_WAVE]        = { @"vs_fullscreen", @"fs_wave" },
     };
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [p->library newFunctionWithName:names[pass][0]];
@@ -5814,6 +5824,7 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMeta
         [PIPE_GLASS] = f->has_glass,
         [PIPE_GATHER] = f->has_gather,
         [PIPE_MIP] = f->has_gather,
+        [PIPE_WAVE] = f->has_wave,
     };
     pthread_mutex_lock(&m->pso_mu);
     *out = m->pipelines;
@@ -6719,6 +6730,43 @@ static void draw_gather_quad(
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 }
 
+// Draws one QUAD_PAGE_WAVE fullscreen overlay with its preceding 0..3 QUAD_PAGE_PARAMS blocks.
+// The wave is a live-page overlay: no capture, texture or mip is bound; it blends premultiplied
+// source-over (PIPE_WAVE uses the same blend as PIPE_GATHER).
+static void draw_wave_quad(
+    UiMetal *m,
+    id<MTLRenderCommandEncoder> enc,
+    const QuadInst *const *params,
+    uint32_t param_count,
+    const FrameUniforms *u,
+    id<MTLRenderPipelineState> pso
+) {
+    (void)m;
+    if (!enc || !pso) return;
+    WaveUniforms wu = {0};
+    uint32_t n = param_count > 3u ? 3u : param_count;
+    for (uint32_t b = 0u; b < n; b++) {
+        const QuadInst *p = params ? params[b] : NULL;
+        if (!p) continue;
+        for (int i = 0; i < 4; i++) {
+            wu.p[b][0][i] = p->rect[i];
+            wu.p[b][1][i] = p->clip[i];
+            wu.p[b][2][i] = (float)p->radii[i];
+            wu.p[b][3][i] = (float)p->border[i];
+            wu.p[b][4][i] = (float)p->fill[i];
+            wu.p[b][5][i] = (float)p->second_ink[i];
+            wu.p[b][6][i] = (float)p->shadow[i];
+        }
+    }
+    wu.viewport[0] = (float)u->viewport_pt.x;
+    wu.viewport[1] = (float)u->viewport_pt.y;
+    wu.viewport[2] = u->scale;
+    wu.viewport[3] = 0.0f;
+    [enc setRenderPipelineState:pso];
+    [enc setFragmentBytes:&wu length:sizeof(wu) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+}
+
 // Draws one layer (0 base, 1 overlay) band by band in ascending band order. Before a band that
 // holds real-material glass quads the layer target is captured and blurred; the band's quads then
 // draw in original order (glass quads through fs_glass using their preceding companion record,
@@ -6804,7 +6852,8 @@ static bool encode_glass_layer(
             uint32_t k = qi;
             const QuadInst *pending_opt = NULL;
             const QuadInst *pending_ind = NULL;
-            const QuadInst *pending_gather = NULL;
+            const QuadInst *pending_page[3] = { NULL, NULL, NULL };
+            uint32_t pending_page_count = 0u;
             uint32_t pending_shape_first = UINT32_MAX;
             uint32_t pending_shape_count = 0u;
             uint32_t run_start = UINT32_MAX;
@@ -6815,7 +6864,8 @@ static bool encode_glass_layer(
                         draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, run_start, k - run_start);
                         run_start = UINT32_MAX;
                     }
-                    pending_gather = qk;
+                    // Up to three consecutive kind-9 blocks precede a wave; gather uses block 0.
+                    if (pending_page_count < 3u) pending_page[pending_page_count++] = qk;
                     k++;
                     continue;
                 }
@@ -6825,9 +6875,25 @@ static bool encode_glass_layer(
                         run_start = UINT32_MAX;
                     }
                     if (band_has_gather && psos->state[PIPE_GATHER]) {
-                        draw_gather_quad(m, enc, pending_gather, u, psos->state[PIPE_GATHER]);
+                        draw_gather_quad(m, enc, pending_page_count > 0u ? pending_page[0] : NULL, u, psos->state[PIPE_GATHER]);
                     }
-                    pending_gather = NULL;
+                    pending_page_count = 0u;
+                    pending_opt = NULL;
+                    pending_ind = NULL;
+                    pending_shape_first = UINT32_MAX;
+                    pending_shape_count = 0u;
+                    k++;
+                    continue;
+                }
+                if (qk->kind == QUAD_PAGE_WAVE) {
+                    if (run_start != UINT32_MAX) {
+                        draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, run_start, k - run_start);
+                        run_start = UINT32_MAX;
+                    }
+                    if (psos->state[PIPE_WAVE]) {
+                        draw_wave_quad(m, enc, pending_page, pending_page_count, u, psos->state[PIPE_WAVE]);
+                    }
+                    pending_page_count = 0u;
                     pending_opt = NULL;
                     pending_ind = NULL;
                     pending_shape_first = UINT32_MAX;
@@ -6840,6 +6906,7 @@ static bool encode_glass_layer(
                         draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, run_start, k - run_start);
                         run_start = UINT32_MAX;
                     }
+                    pending_page_count = 0u;
                     if (pending_shape_count == 0u) pending_shape_first = k;
                     if (pending_shape_count < 4u) pending_shape_count++;
                     k++;
@@ -6850,6 +6917,7 @@ static bool encode_glass_layer(
                         draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, run_start, k - run_start);
                         run_start = UINT32_MAX;
                     }
+                    pending_page_count = 0u;
                     pending_ind = qk;
                     k++;
                     continue;
@@ -6859,6 +6927,7 @@ static bool encode_glass_layer(
                         draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, run_start, k - run_start);
                         run_start = UINT32_MAX;
                     }
+                    pending_page_count = 0u;
                     pending_opt = qk;
                     k++;
                     continue;
@@ -6880,7 +6949,7 @@ static bool encode_glass_layer(
                 }
                 pending_opt = NULL;
                 pending_ind = NULL;
-                pending_gather = NULL;
+                pending_page_count = 0u;
                 pending_shape_first = UINT32_MAX;
                 pending_shape_count = 0u;
                 if (run_start == UINT32_MAX) run_start = k;
@@ -6947,7 +7016,7 @@ static bool encode_frame_passes(
     bool split_overlay = overlay_tex != nil;
     // Skip cross-view blur when the overlay renders into its own transparent layer above sibling NSViews.
     bool frost = !split_overlay && !skip_overlay && f->frost_n && !target_tex.framebufferOnly;
-    bool glass_path = (f->has_glass || f->has_gather) && !target_tex.framebufferOnly;
+    bool glass_path = (f->has_glass || f->has_gather || f->has_wave) && !target_tex.framebufferOnly;
     if (!frame_pipelines(m, f, frost || glass_path, &psos)) return false;
     if (m->pso_mu_init) {
         pthread_mutex_lock(&m->pso_mu);
@@ -7543,11 +7612,13 @@ uint64_t ui_metal_render_frame(
         // band-ordered glass encoder; legacy frost quads keep the old path otherwise.
         bool has_glass = false;
         bool has_gather = false;
+        bool has_wave = false;
         if (qdst) {
             for (uint32_t i = 0; i < qn; i++) {
                 if (is_glass_material_quad(&qdst[i])) has_glass = true;
                 if (qdst[i].kind == QUAD_PAGE_GATHER) has_gather = true;
-                if (has_glass && has_gather) break;
+                if (qdst[i].kind == QUAD_PAGE_WAVE) has_wave = true;
+                if (has_glass && has_gather && has_wave) break;
             }
         }
         if (has_glass) {
@@ -7584,7 +7655,7 @@ uint64_t ui_metal_render_frame(
         pthread_mutex_lock(&m->post_pass_mu);
         bool post_pass_on = m->post_pass_fn != NULL;
         pthread_mutex_unlock(&m->post_pass_mu);
-        if (((has_glass || has_gather || (frost_n > 0 && !m->overlay_layer)) || post_pass_on) && !use_offscreen && m->layer.framebufferOnly) m->layer.framebufferOnly = NO;
+        if (((has_glass || has_gather || has_wave || (frost_n > 0 && !m->overlay_layer)) || post_pass_on) && !use_offscreen && m->layer.framebufferOnly) m->layer.framebufferOnly = NO;
 
         // The frame's own clips take slots 0..fb_cn, the ones StrokeInst/TriInst meta[0] name; the
         // clips shaped below for IconRuns and TextRuns follow them, so neither overwrites the other.
@@ -7978,6 +8049,7 @@ uint64_t ui_metal_render_frame(
             .frost_n = frost_n,
             .has_glass = has_glass,
             .has_gather = has_gather,
+            .has_wave = has_wave,
             .uniforms = u,
         };
         if (base_max_band > 0u) memcpy(lf.base_band_mask, base_band_mask, sizeof(lf.base_band_mask));
@@ -8157,7 +8229,7 @@ uint64_t ui_metal_dropped_quads(UiMetal *m) { return m ? m->dropped_quads : 0; }
 // Let ImageIO choose its usual filters for images and shaded surfaces.
 static bool flat_ui_frame(const UiMetal *m) {
     const UiLastFrame *f = &m->last_frame;
-    if (!f->valid || f->base_i_count || f->ov_i_count || f->base_ic_count || f->ov_ic_count || f->has_color_glyphs || f->frost_n || f->has_glass || f->has_gather) return false;
+    if (!f->valid || f->base_i_count || f->ov_i_count || f->base_ic_count || f->ov_ic_count || f->has_color_glyphs || f->frost_n || f->has_glass || f->has_gather || f->has_wave) return false;
     const QuadInst *quads = m->slots[f->ri].quads.items;
     for (uint32_t i = 0; i < f->base_q_end + f->ov_q_count; i++) {
         if (quads[i].kind != 0 || quads[i].shadow[3] > 0) return false;

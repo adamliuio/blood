@@ -158,12 +158,15 @@ pub const QUAD_GLASS_OPTICS: u32 = 6u32
 /// smoothing, ambient rim) in `rect` and identity scale lanes in `clip`, and draws nothing itself.
 /// Hosts that predate the indicator skip it like `QUAD_GLASS_OPTICS`.
 pub const QUAD_GLASS_INDICATOR: u32 = 8u32
-/// Zero-area companion record emitted immediately before a `QUAD_PAGE_GATHER` quad by
-/// `ui.Style.page_gather` (see `page_gather_quad`): carries the 28 Foundation page-gather field
-/// lanes (`rect = [origin.x, origin.y, span, reach]`, `clip = [scale, gather, haze, front]`,
-/// `radii = [width, ring, pull, falloff]`, `border = [wave haze, crest, trough, wake]`,
-/// `fill = [split, keepR, keepSoft, keepFlag]`, `second_ink = [keep.cx, keep.cy, keep.w, keep.h]`,
-/// `shadow = [mode, slot, 0, 0]`). Draws nothing itself; legacy hosts skip it.
+/// Zero-area companion record emitted immediately before a `QUAD_PAGE_GATHER` quad (kind 10) or a
+/// `QUAD_PAGE_WAVE` quad (kind 11): carries one 28-lane block (`rect`/`clip` f32 = 8 floats,
+/// `radii`/`border`/`fill`/`second_ink`/`shadow` f16 = 20 floats). For gather it carries the 28
+/// Foundation page-gather field lanes (`rect = [origin.x, origin.y, span, reach]`,
+/// `clip = [scale, gather, haze, front]`, `radii = [width, ring, pull, falloff]`,
+/// `border = [wave haze, crest, trough, wake]`, `fill = [split, keepR, keepSoft, keepFlag]`,
+/// `second_ink = [keep.cx, keep.cy, keep.w, keep.h]`, `shadow = [mode, slot, 0, 0]`). For wave,
+/// 1..3 consecutive kind-9 records carry up to three 28-lane blocks (the encoder emits two; see
+/// `page_wave_params` for the exact lane table). Draws nothing itself; legacy hosts skip it.
 pub const QUAD_PAGE_PARAMS: u32 = 9u32
 /// Full-viewport/quad page-effect record whose band is snapshotted before drawing: kind 9 carries
 /// the gather parameters (see `QUAD_PAGE_PARAMS`) and this record draws the gather/ripple through
@@ -171,6 +174,14 @@ pub const QUAD_PAGE_PARAMS: u32 = 9u32
 /// `flags` carries the layer/draw band). Legacy hosts skip it; it needs no glass material flag or
 /// `glass_optics`. `shadow.x` (`mode`) 1 is reserved for a snapshot-only record.
 pub const QUAD_PAGE_GATHER: u32 = 10u32
+/// Full-viewport live-page overlay wave (`ui.Style.page_wave`): 1..3 consecutive `QUAD_PAGE_PARAMS`
+/// (kind 9) companion blocks immediately precede this record, carrying the `ui.PageWave` parameters
+/// (see `page_wave_params`; the encoder emits two blocks, hosts accept up to three). Draws a
+/// full-screen colour band/rim/hairline/particle overlay (`PIPE_WAVE` on Metal, `pagefx_wave` on
+/// Android) through premultiplied source-over blending over the live page, with no snapshot,
+/// capture, mip chain or glass material flag. `rect` holds the declaring node's absolute rect and
+/// `flags` its layer/draw band; legacy hosts skip it.
+pub const QUAD_PAGE_WAVE: u32 = 11u32
 /// Base `QuadInst.kind` for user-registered per-material fragment pipelines (`1..=MAX_MATERIALS`).
 pub const QUAD_MATERIAL_BASE: u32 = 64u32
 /// Maximum custom per-material fragment pipeline slots (`1..=8`).
@@ -448,6 +459,136 @@ pub struct PageGather {
     mode: u32 = 0u32
     /// Companion `shadow.y`: snapshot slot reserved for future snapshot-only modes.
     slot: u32 = 0u32
+}
+
+/// Foundation Sweep live-page wave parameters (no page snapshots): a full-screen overlay of a
+/// wavy colour band, rim, hairline and particles drawn over the live page. Set it on
+/// `ui.Style.page_wave`; the encoder emits two `QUAD_PAGE_PARAMS` companions then a
+/// `QUAD_PAGE_WAVE` quad in the node's *current* band (no fresh band, no capture/snapshot) and
+/// suppresses the node's normal fill. Works with `overlay: true` (full-screen overlay layer above
+/// the page) and without it. Coordinates and lengths are in points relative to the declaring
+/// node's top-left; the encoder translates `origin_x/y` and `button_x/y` to absolute points. All
+/// length fields are scaled to screen points: pass the model's virtual values times
+/// `k = clamp(sqrt(W_pt*H_pt/(393*852)), 0.6, 2.2)` (the shader converts back to virtual units).
+/// `kind`: `0` button/centre ring, `1` top, `2` bottom, `3` left, `4` right (match the app's Sweep
+/// sides; top/right are rendered through the Foundation flip in the shader).
+///
+/// Timeline wiring (Foundation `glass_wave_model.dart`): `progress` = animation value 0..1,
+/// `time` = `progress * glassWaveDuration(style)` (seconds, Foundation `front.time`); evaluate
+/// `front = glassWaveFront(progress: ..., source, width: virtualW, height: virtualH, style)` and
+/// copy `front.ox*k`, `front.oy*k`, `front.spine*k`, `front.radius*k`, `front.squash`,
+/// `front.tilt`, `front.energy`, `front.swell*k`, `front.gravity*k`, `front.glow`, `front.rim`,
+/// `front.ring`, `front.launched`, `front.clearRadius*k`, `front.hairClearRadius*k`, `front.hold*k`,
+/// `front.moved`. The `button_x/y/w/h` source rect is the ring's `originRect` in points (or the
+/// model's fallback 58*k square centred in the viewport); 0 disables it for side sweeps.
+/// Style fields copy the tuned `GlassWaveStyle` (lengths times `k`): `amplitude`, `lens_width`,
+/// `aberration`, `blur`, `blur_ahead`, `blur_behind`, `near`, `lead`, `tail`, `strength`,
+/// `rim_width`, `rim_softness`, `rim_uneven`, `rim_pulse`, `hair_w`, `hair_o`, `hair_white`.
+/// `colors` are the four base colours in deep/vivid/light/pale order (`glassWavePaletteFor` expands
+/// them to 7 Oklab cycle colours plus ahead=pale and behind=deep); alpha is ignored. `light`
+/// applies Foundation's light-surface hair/red-fringe treatment (the caller should also apply
+/// `lightGlassWaveStyle` to the style fields). `seed` offsets the procedural rim lumps and particle
+/// hashes (`0.0` reproduces Foundation's layout). The shader draws the first 32 particles of the
+/// model's 64/89-dot field as procedural dots (a documented simplification of the Flutter dot
+/// pass). Defaults: edge-sweep style
+/// values from `defaultGlassWaveStyle(vertical)`, `squash` 1, palette = the Sweep kit colours
+/// (`#35d6f2,#2f7dff,#5a4bff,#9a4dff`), and every motion/front field 0 (inert).
+@derive(Eq, Hash, Copy)
+pub struct PageWave {
+    /// Front origin/centre x relative to the node's top-left, in points (`front.ox * k`).
+    origin_x: f32 = 0.0
+    /// Front origin/centre y relative to the node's top-left, in points (`front.oy * k`).
+    origin_y: f32 = 0.0
+    /// Source/origin rect x relative to node, points (`originRect.left`/`source.x * k`); 0 if unused.
+    button_x: f32 = 0.0
+    /// Source/origin rect y relative to node, points; 0 if unused.
+    button_y: f32 = 0.0
+    /// Source/origin rect width in points; `<= 0` or `button_h <= 0` disables it (side sweeps).
+    button_w: f32 = 0.0
+    /// Source/origin rect height in points; `<= 0` disables it.
+    button_h: f32 = 0.0
+    /// Sweep side: 0 button/centre ring, 1 top, 2 bottom, 3 left, 4 right (other values act as 0).
+    kind: u32 = 0u32
+    /// Animation fraction 0..1 (`AnimationController.value`); informational/diagnostic.
+    progress: f32 = 0.0
+    /// Seconds since wave start (`progress * totalSeconds`, Foundation `front.time`).
+    time: f32 = 0.0
+    /// Lens energy (`front.energy`; unused by the live-page overlay path).
+    energy: f32 = 0.0
+    /// Half-length of the band spine in points (`front.spine * k`).
+    spine: f32 = 0.0
+    /// Front radius in points (`front.radius * k`).
+    radius: f32 = 0.0
+    /// Arc squash 1 (rings) to 1.4 (bands) (`front.squash`).
+    squash: f32 = 1.0
+    /// Front tilt in radians (`front.tilt`).
+    tilt: f32 = 0.0
+    /// Swell amplitude in points (`front.swell * k`).
+    swell: f32 = 0.0
+    /// Gravity lens pull in points (`front.gravity * k`; unused by the live-page overlay path).
+    gravity: f32 = 0.0
+    /// Colour/lens glow strength 0..1 (`front.glow`).
+    glow: f32 = 0.0
+    /// Centre rim clear radius in points (`front.clearRadius * k`).
+    clear: f32 = 0.0
+    /// Rim strength 0..1 (`front.rim`).
+    rim: f32 = 0.0
+    /// True for a centre ring wave (`front.ring`).
+    ring: bool = false
+    /// Kept-clear radius under a ring source in points (`front.hold * k`).
+    hold: f32 = 0.0
+    /// Whether the front has launched (false during anticipation/gather) (`front.launched`).
+    launched: bool = false
+    /// Hairline clear radius in points (`front.hairClearRadius * k`).
+    hair_clear: f32 = 0.0
+    /// Eased travel distance 0..1 (`front.moved`; drives particle spread).
+    moved: f32 = 0.0
+    /// Lens displacement amplitude in points (`style.amplitude * k`; snapshot path only).
+    amplitude: f32 = 34.0
+    /// Lens width in points (`style.lensWidth * k`; snapshot path only).
+    lens_width: f32 = 150.0
+    /// Chromatic aberration (`style.aberration`; snapshot path only).
+    aberration: f32 = 0.78
+    /// Far blur sigma in points (`max(style.blur, 7) * k`; snapshot path only).
+    blur: f32 = 18.0
+    /// Progressive blur ahead reach in points (`style.blurAhead * k`; snapshot path only).
+    blur_ahead: f32 = 90.0
+    /// Progressive blur behind reach in points (`style.blurBehind * k`; snapshot path only).
+    blur_behind: f32 = 240.0
+    /// Near blur sigma in points (`7 * k`; snapshot path only).
+    near: f32 = 7.0
+    /// Colour band lead ahead of the front in points (`style.lead * k`).
+    lead: f32 = 130.0
+    /// Colour band tail behind the front in points (`style.tail * k`).
+    tail: f32 = 300.0
+    /// Colour band strength 0..1 (`style.strength`).
+    strength: f32 = 0.92
+    /// Screen-edge rim width in points (`style.rimWidth * k`).
+    rim_width: f32 = 14.0
+    /// Rim fade softness in points (`style.rimSoftness * k`).
+    rim_softness: f32 = 343.0
+    /// Rim unevenness 0..1 (`style.rimUnevenness`).
+    rim_uneven: f32 = 1.0
+    /// Rim shimmer/pulse weight 0..1 (`style.rimPulse`).
+    rim_pulse: f32 = 0.6
+    /// Hairline stroke width in points (`style.hairlineWidth * k`).
+    hair_w: f32 = 1.5
+    /// Hairline opacity 0..1 (`style.hairlineOpacity`).
+    hair_o: f32 = 0.9
+    /// Hairline whiteness 0..1 (`style.hairlineWhite`).
+    hair_white: f32 = 0.95
+    /// Deterministic phase seed for procedural rim lumps and particles (0 = Foundation layout).
+    seed: f32 = 0.0
+    /// Light-surface variant (dark hairline + Foundation red fringe mix).
+    light: bool = false
+    /// Four base colours in `glassWavePaletteFor` order: deep, vivid, light, pale (linear sRGB).
+    /// Defaults to the Sweep kit `#35d6f2, #2f7dff, #5a4bff, #9a4dff`.
+    colors: [ui.Color; 4] = [
+        ui.Color { r: 0.0356013, g: 0.6724432, b: 0.8879231, a: 1.0 },
+        ui.Color { r: 0.0284260, g: 0.2050787, b: 1.0, a: 1.0 },
+        ui.Color { r: 0.1022417, g: 0.0703601, b: 1.0, a: 1.0 },
+        ui.Color { r: 0.3231432, g: 0.0742136, b: 1.0, a: 1.0 },
+    ]
 }
 
 namespace ui.engine
@@ -1230,6 +1371,156 @@ pub fn page_gather_quad(g: ui.PageGather, node_x: f32, node_y: f32, flags: u32) 
         second_ink: half4(keep_cx, keep_cy, half_w, half_h)
         shadow: half4(g.mode.to_f32(), g.slot.to_f32(), 0.0, 0.0)
     }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn page_wave_finite(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0 }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn page_wave_half(v: f32) -> f32 {
+    let x = page_wave_finite(v)
+    if x > 32768.0 { 32768.0 } else if x < -32768.0 { -32768.0 } else { x }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn page_wave_srgb(v: f32) -> f32 {
+    let x = ui.clamp01(v)
+    if x <= 0.0031308 { 12.92 * x } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+/// Packs one 28-lane `QUAD_PAGE_PARAMS` block (`block` 0 or 1) of a `ui.PageWave` for the live-page
+/// wave shader, with the same layer/band `flags` as its `QUAD_PAGE_WAVE` quad. `node_x`/`node_y`
+/// translate `origin_x/y` and the enabled `button` rect (`button_w > 0` and `button_h > 0`) into
+/// absolute points. Non-finite lanes become 0 and f16 lanes clamp to `+/-32768`; colours convert
+/// from linear `ui.Color` to sRGB 0..1 (alpha ignored). Block 0 lanes:
+/// `rect = [origin_x, origin_y, button_x, button_y]` (f32),
+/// `clip = [button_w, button_h, progress, time]` (f32),
+/// `radii = [kind, radius, spine, squash]` (f16),
+/// `border = [tilt, swell, energy, gravity]` (f16),
+/// `fill = [glow, clear, rim, hold]` (f16),
+/// `second_ink = [launched, hair_clear, amplitude, lens_width]` (f16),
+/// `shadow = [aberration, blur, blur_ahead, blur_behind]` (f16).
+/// Block 1 lanes:
+/// `rect = [lead, tail, strength, near]` (f32),
+/// `clip = [seed, ring, light, moved]` (f32),
+/// `radii = [rim_width, rim_softness, rim_uneven, rim_pulse]` (f16),
+/// `border = [hair_w, hair_o, hair_white, 0]` (f16),
+/// `fill = [c0.r, c0.g, c0.b, c1.r]` (f16, sRGB),
+/// `second_ink = [c1.g, c1.b, c2.r, c2.g]` (f16, sRGB),
+/// `shadow = [c2.b, c3.r, c3.g, c3.b]` (f16, sRGB).
+@budget(max_heap_allocs: 0)
+pub fn page_wave_params(w: ui.PageWave, block: u32, node_x: f32, node_y: f32, flags: u32) -> ui.engine.QuadInst {
+    let nx = page_wave_finite(node_x)
+    let ny = page_wave_finite(node_y)
+    let bw = page_wave_finite(w.button_w)
+    let bh = page_wave_finite(w.button_h)
+    let has_button = bw > 0.0 && bh > 0.0
+    if block == 1u32 {
+        let c0 = w.colors[0u64]
+        let c1 = w.colors[1u64]
+        let c2 = w.colors[2u64]
+        let c3 = w.colors[3u64]
+        ui.engine.QuadInst {
+            rect: std.simd.f32x4.from_array([
+                page_wave_finite(w.lead), page_wave_finite(w.tail),
+                page_wave_finite(w.strength), page_wave_finite(w.near),
+            ])
+            clip: std.simd.f32x4.from_array([
+                page_wave_finite(w.seed), if w.ring { 1.0 } else { 0.0 },
+                if w.light { 1.0 } else { 0.0 }, page_wave_finite(w.moved),
+            ])
+            kind: ui.engine.QUAD_PAGE_PARAMS
+            flags
+            radii: half4(
+                page_wave_half(w.rim_width), page_wave_half(w.rim_softness),
+                page_wave_half(w.rim_uneven), page_wave_half(w.rim_pulse),
+            )
+            border: half4(
+                page_wave_half(w.hair_w), page_wave_half(w.hair_o),
+                page_wave_half(w.hair_white), 0.0,
+            )
+            fill: half4(
+                page_wave_srgb(c0.r), page_wave_srgb(c0.g), page_wave_srgb(c0.b),
+                page_wave_srgb(c1.r),
+            )
+            second_ink: half4(
+                page_wave_srgb(c1.g), page_wave_srgb(c1.b), page_wave_srgb(c2.r),
+                page_wave_srgb(c2.g),
+            )
+            shadow: half4(
+                page_wave_srgb(c2.b), page_wave_srgb(c3.r), page_wave_srgb(c3.g),
+                page_wave_srgb(c3.b),
+            )
+        }
+    } else {
+        let bx = if has_button { nx + page_wave_finite(w.button_x) } else { 0.0 }
+        let by = if has_button { ny + page_wave_finite(w.button_y) } else { 0.0 }
+        let bw_f = if has_button { bw } else { 0.0 }
+        let bh_f = if has_button { bh } else { 0.0 }
+        let kind_f: f32 = if w.kind <= 4u32 { w.kind.to_f32() } else { 0.0 }
+        ui.engine.QuadInst {
+            rect: std.simd.f32x4.from_array([
+                nx + page_wave_finite(w.origin_x), ny + page_wave_finite(w.origin_y),
+                bx, by,
+            ])
+            clip: std.simd.f32x4.from_array([
+                page_wave_finite(bw_f), page_wave_finite(bh_f),
+                page_wave_finite(w.progress), page_wave_finite(w.time),
+            ])
+            kind: ui.engine.QUAD_PAGE_PARAMS
+            flags
+            radii: half4(kind_f, page_wave_half(w.radius), page_wave_half(w.spine), page_wave_half(w.squash))
+            border: half4(
+                page_wave_half(w.tilt), page_wave_half(w.swell),
+                page_wave_half(w.energy), page_wave_half(w.gravity),
+            )
+            fill: half4(
+                page_wave_half(w.glow), page_wave_half(w.clear),
+                page_wave_half(w.rim), page_wave_half(w.hold),
+            )
+            second_ink: half4(
+                if w.launched { 1.0 } else { 0.0 }, page_wave_half(w.hair_clear),
+                page_wave_half(w.amplitude), page_wave_half(w.lens_width),
+            )
+            shadow: half4(
+                page_wave_half(w.aberration), page_wave_half(w.blur),
+                page_wave_half(w.blur_ahead), page_wave_half(w.blur_behind),
+            )
+        }
+    }
+}
+
+/// The zero-area `QUAD_PAGE_WAVE` draw record at `rect` (the declaring node's absolute rect) with
+/// its layer/band `flags`; all lanes are zero. Preceded by 1..3 `page_wave_params` companions.
+@budget(max_heap_allocs: 0)
+pub fn page_wave_quad(rect: ui.Rect, flags: u32) -> ui.engine.QuadInst {
+    ui.engine.QuadInst {
+        rect: rect4(rect)
+        clip: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+        kind: ui.engine.QUAD_PAGE_WAVE
+        flags
+        radii: half4(0.0, 0.0, 0.0, 0.0)
+        border: half4(0.0, 0.0, 0.0, 0.0)
+        fill: half4(0.0, 0.0, 0.0, 0.0)
+        second_ink: half4(0.0, 0.0, 0.0, 0.0)
+        shadow: half4(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+/// The three records a `ui.PageWave` emits, in order: block-0 `QUAD_PAGE_PARAMS`, block-1
+/// `QUAD_PAGE_PARAMS`, then the `QUAD_PAGE_WAVE` draw quad, all with the same `flags`.
+@budget(max_heap_allocs: 0)
+pub fn page_wave_quads(w: ui.PageWave, node_x: f32, node_y: f32, rect: ui.Rect, flags: u32) -> [ui.engine.QuadInst; 3] {
+    [
+        page_wave_params(w, 0u32, node_x, node_y, flags),
+        page_wave_params(w, 1u32, node_x, node_y, flags),
+        page_wave_quad(rect, flags),
+    ]
 }
 
 /// Rounded 2-stop linear gradient quad (`QUAD_GRADIENT`): interpolates `from` -> `to` along X

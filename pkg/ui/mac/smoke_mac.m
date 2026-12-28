@@ -406,7 +406,7 @@ static bool verify_shader_startup(void) {
     // Replaying the last submission with the source-compiled shader must match
     // the embedded library. Then an actual edit must change the replay.
     ok = ok && ui_metal_reload_shaders_from_source(m, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, sizeof(diag)) &&
-        ui_metal_test_pipeline_count(m) == 12 &&
+        ui_metal_test_pipeline_count(m) == 13 &&
         ui_metal_read_pixels(m, &after[0][0][0], sizeof(after)) == sizeof(after) &&
         memcmp(before, after, sizeof(before)) == 0;
     NSString *green = [NSString stringWithFormat:@"#define quad_fs old_quad_fs\n%s\n#undef quad_fs\n"
@@ -866,6 +866,152 @@ static bool verify_page_gather(void) {
             int raw_r = raw2[80][200][2];
             int gat_r = gathered2[80][200][2];
             ok = raw_r < 40 && gat_r > 180;
+        }
+    }
+    ui_metal_destroy(m);
+    return ok;
+}
+
+// Foundation Sweep live-page wave (QUAD_PAGE_PARAMS kind 9 x2 + QUAD_PAGE_WAVE kind 11): a
+// band-1 ring overlay draws colour over the live page with no snapshot, leaves pixels outside the
+// wave band byte-identical to the raw page, shows colour inside the band at several radii, draws
+// nothing for a zeroed companion, and its rim/hairline light the screen edge while the centre
+// stays untouched.
+static void wave_pack_block(QuadInst *q, const float lanes[28], uint32_t flags) {
+    *q = (QuadInst){0};
+    q->kind = 9u;
+    q->flags = flags;
+    q->rect = (blood_f32x4){ lanes[0], lanes[1], lanes[2], lanes[3] };
+    q->clip = (blood_f32x4){ lanes[4], lanes[5], lanes[6], lanes[7] };
+    q->radii = (blood_f16x4){ lanes[8], lanes[9], lanes[10], lanes[11] };
+    q->border = (blood_f16x4){ lanes[12], lanes[13], lanes[14], lanes[15] };
+    q->fill = (blood_f16x4){ lanes[16], lanes[17], lanes[18], lanes[19] };
+    q->second_ink = (blood_f16x4){ lanes[20], lanes[21], lanes[22], lanes[23] };
+    q->shadow = (blood_f16x4){ lanes[24], lanes[25], lanes[26], lanes[27] };
+}
+
+static void wave_ring_lanes(float lanes[2][28], float ox_pt, float oy_pt, float radius_pt,
+                            float lead_pt, float tail_pt, float glow, float rim,
+                            float rim_width_pt, float rim_soft_pt, float hair_w_pt,
+                            float hair_o, float hair_white, float time) {
+    memset(lanes, 0, sizeof(float) * 2u * 28u);
+    float *b0 = lanes[0];
+    b0[0] = ox_pt; b0[1] = oy_pt; b0[2] = 0.0f; b0[3] = 0.0f;
+    b0[4] = 0.0f; b0[5] = 0.0f; b0[6] = 0.5f; b0[7] = time;
+    b0[8] = 0.0f; b0[9] = radius_pt; b0[10] = 0.0f; b0[11] = 1.0f;
+    b0[12] = 0.0f; b0[13] = 0.0f; b0[14] = 0.0f; b0[15] = 0.0f;
+    b0[16] = glow; b0[17] = 0.0f; b0[18] = rim; b0[19] = 0.0f;
+    b0[20] = 0.0f; b0[21] = 0.0f; b0[22] = 0.0f; b0[23] = 0.0f;
+    b0[24] = 0.0f; b0[25] = 0.0f; b0[26] = 0.0f; b0[27] = 0.0f;
+    float *b1 = lanes[1];
+    b1[0] = lead_pt; b1[1] = tail_pt; b1[2] = 0.92f; b1[3] = 0.0f;
+    b1[4] = 0.0f; b1[5] = 1.0f; b1[6] = 0.0f; b1[7] = 0.0f;
+    b1[8] = rim_width_pt; b1[9] = rim_soft_pt; b1[10] = 0.0f; b1[11] = 0.6f;
+    b1[12] = hair_w_pt; b1[13] = hair_o; b1[14] = hair_white; b1[15] = 0.0f;
+    // Palette sRGB deep/vivid/light/pale: #009646, #35BA00, #8CEB5A, #C4FF78.
+    const float c0r = 0.0f, c0g = 150.0f / 255.0f, c0b = 70.0f / 255.0f;
+    const float c1r = 53.0f / 255.0f, c1g = 186.0f / 255.0f, c1b = 0.0f;
+    const float c2r = 140.0f / 255.0f, c2g = 235.0f / 255.0f, c2b = 90.0f / 255.0f;
+    const float c3r = 196.0f / 255.0f, c3g = 1.0f, c3b = 120.0f / 255.0f;
+    b1[16] = c0r; b1[17] = c0g; b1[18] = c0b; b1[19] = c1r;
+    b1[20] = c1g; b1[21] = c1b; b1[22] = c2r; b1[23] = c2g;
+    b1[24] = c2b; b1[25] = c3r; b1[26] = c3g; b1[27] = c3b;
+}
+
+static bool verify_page_wave(void) {
+    enum { PW = 240, PH = 160 };
+    UiMetal *m = ui_metal_create(NULL, PW, PH, 1.0f, true);
+    if (!m) return false;
+    static uint8_t raw[PH][PW][4], wave_px[PH][PW][4], zeroed[PH][PW][4];
+    QuadInst bg = quad(0, 0, PW, PH, 0.02f, 0.02f, 0.02f);
+    bg.radii = (blood_f16x4){ 0, 0, 0, 0 };
+    bool ok = ui_metal_render(m, &bg, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+        ui_metal_read_pixels(m, &raw[0][0][0], sizeof(raw)) == sizeof(raw);
+    const uint32_t band1 = 1u << 8u;
+    const float radii_pt[2] = { 40.0f, 60.0f };
+    const float lead_pt[2] = { 20.0f, 12.0f };
+    const float tail_pt[2] = { 25.0f, 15.0f };
+    const float cx = 120.0f, cy = 80.0f;
+    for (int step = 0; step < 2 && ok; step++) {
+        float lanes[2][28];
+        wave_ring_lanes(lanes, cx, cy, radii_pt[step], lead_pt[step], tail_pt[step],
+            0.95f, 0.0f, 8.4f, 205.8f, 0.9f, 0.9f, 0.95f, 0.8f);
+        QuadInst scene[4];
+        wave_pack_block(&scene[1], lanes[0], band1);
+        wave_pack_block(&scene[2], lanes[1], band1);
+        scene[3] = (QuadInst){0};
+        scene[3].kind = 11u;
+        scene[3].flags = band1;
+        scene[3].rect = (blood_f32x4){ 0.0f, 0.0f, (float)PW, (float)PH };
+        scene[0] = bg;
+        ok = ui_metal_render(m, scene, 4u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+            ui_metal_read_pixels(m, &wave_px[0][0][0], sizeof(wave_px)) == sizeof(wave_px);
+        if (!ok) break;
+        uint32_t inside = 0u, colored = 0u, outside_px = 0u;
+        const float r = radii_pt[step], lead = lead_pt[step], tail = tail_pt[step];
+        for (uint32_t y = 0u; y < PH && ok; y++) {
+            for (uint32_t x = 0u; x < PW; x++) {
+                float dx = (float)x + 0.5f - cx, dy = (float)y + 0.5f - cy;
+                float dist = sqrtf(dx * dx + dy * dy);
+                const uint8_t *a = raw[y][x];
+                const uint8_t *b = wave_px[y][x];
+                // The behind band scales its tail by the 0.6..1.3 lobes factor, so pixels
+                // outside r - 1.3*tail and r + lead get exactly zero coverage.
+                bool in_band = dist > r - 0.55f * tail && dist < r + 0.9f * lead;
+                bool outside = dist < r - 1.3f * tail - 1.0f || dist > r + lead + 1.0f;
+                if (outside) {
+                    outside_px++;
+                    if (memcmp(a, b, 4) != 0) ok = false;
+                } else if (in_band) {
+                    int d = 0;
+                    for (int c = 0; c < 3; c++) {
+                        int dv = abs((int)a[c] - (int)b[c]);
+                        if (dv > d) d = dv;
+                    }
+                    if (d > 2) inside++;
+                    int mx = b[0] > b[1] ? (b[0] > b[2] ? b[0] : b[2]) : (b[1] > b[2] ? b[1] : b[2]);
+                    int mn = b[0] < b[1] ? (b[0] < b[2] ? b[0] : b[2]) : (b[1] < b[2] ? b[1] : b[2]);
+                    if (d > 2 && mx - mn >= 24) colored++;
+                }
+            }
+        }
+        if (!(inside >= 200u && colored >= 100u && outside_px >= 2000u)) ok = false;
+    }
+    // Zeroed kind-9 companions must draw nothing: byte-identical to the raw background.
+    if (ok) {
+        float zero_lanes[2][28];
+        memset(zero_lanes, 0, sizeof(zero_lanes));
+        QuadInst scene[4];
+        scene[0] = bg;
+        wave_pack_block(&scene[1], zero_lanes[0], band1);
+        wave_pack_block(&scene[2], zero_lanes[1], band1);
+        scene[3] = (QuadInst){0};
+        scene[3].kind = 11u;
+        scene[3].flags = band1;
+        scene[3].rect = (blood_f32x4){ 0.0f, 0.0f, (float)PW, (float)PH };
+        ok = ui_metal_render(m, scene, 4u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+            ui_metal_read_pixels(m, &zeroed[0][0][0], sizeof(zeroed)) == sizeof(zeroed) &&
+            memcmp(raw, zeroed, sizeof(raw)) == 0;
+    }
+    // Rim + hairline only: the screen edge lights up while the centre stays byte-identical.
+    if (ok) {
+        float lanes[2][28];
+        wave_ring_lanes(lanes, cx, cy, 1000.0f, 78.0f, 180.0f, 0.0f, 0.9f,
+            8.4f, 205.8f, 0.9f, 0.9f, 0.95f, 1.2f);
+        lanes[0][17] = 0.0f; // clear
+        QuadInst scene[4];
+        scene[0] = bg;
+        wave_pack_block(&scene[1], lanes[0], band1);
+        wave_pack_block(&scene[2], lanes[1], band1);
+        scene[3] = (QuadInst){0};
+        scene[3].kind = 11u;
+        scene[3].flags = band1;
+        scene[3].rect = (blood_f32x4){ 0.0f, 0.0f, (float)PW, (float)PH };
+        ok = ui_metal_render(m, scene, 4u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+            ui_metal_read_pixels(m, &wave_px[0][0][0], sizeof(wave_px)) == sizeof(wave_px);
+        if (ok) {
+            if (memcmp(raw[PH / 2][PW / 2], wave_px[PH / 2][PW / 2], 4) != 0) ok = false;
+            if (memcmp(raw[PH / 2][0], wave_px[PH / 2][0], 4) == 0) ok = false;
         }
     }
     ui_metal_destroy(m);
@@ -5967,6 +6113,8 @@ int main(int argc, char **argv) {
             printf("glass_shapes=%s\n", glass_shapes ? "ok" : "FAILED");
             bool page_gather = verify_page_gather();
             printf("page_gather=%s\n", page_gather ? "ok" : "FAILED");
+            bool page_wave = verify_page_wave();
+            printf("page_wave=%s\n", page_wave ? "ok" : "FAILED");
             bool growth = verify_instance_growth();
             bool system_mono = verify_system_mono();
             printf("metallib_reload=%s instance_growth=%s system_mono=%s\n", shaders ? "ok" : "FAILED", growth ? "ok" : "FAILED", system_mono ? "ok" : "FAILED");
@@ -5995,7 +6143,7 @@ int main(int argc, char **argv) {
                    glyph_budget ? "ok" : "FAILED", icon_wake ? "ok" : "FAILED",
                    ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
-            return shaders && glass && glass_ind && glass_shapes && page_gather && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
+            return shaders && glass && glass_ind && glass_shapes && page_gather && page_wave && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
         }
     }
 #endif

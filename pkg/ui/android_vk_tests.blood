@@ -100,9 +100,9 @@ test "Android Vulkan glass mirrors kind-7 shape skip, binding 3, shape-list flag
 test "Android Vulkan pagefx gather mirrors kind-9 params, full-screen capture, 6-sampler layout and legacy skip" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let gvert: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/glass.vert")?
-        assert gvert.contains("kind == 6u || kind == 7u || kind == 8u || kind == 9u || kind == 10u")
+        assert gvert.contains("kind == 6u || kind == 7u || kind == 8u || kind == 9u || kind == 10u || kind == 11u")
         let qvert: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/quad.vert")?
-        assert qvert.contains("kind == 1u || kind == 6u || kind == 7u || kind == 8u || kind == 9u || kind == 10u")
+        assert qvert.contains("kind == 1u || kind == 6u || kind == 7u || kind == 8u || kind == 9u || kind == 10u || kind == 11u")
         let gvertp: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/pagefx_gather.vert")?
         assert gvertp.contains("Fullscreen triangle")
         let gfrag: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/pagefx_gather.frag")?
@@ -146,6 +146,40 @@ test "Android Vulkan pagefx gather mirrors kind-9 params, full-screen capture, 6
         let readme: str = std.sys.Fs.read_text("pkg/ui/android/README.md")?
         assert readme.contains("QUAD_PAGE_GATHER") && readme.contains("pagefx_gather")
         assert readme.contains("bindings 0..5") && readme.contains("6-level")
+        // Live-page wave (QUAD_PAGE_WAVE kind 11): 1..3 kind-9 blocks, 16B push + 336B UBO.
+        assert host.contains("#define UI_KIND_PAGE_WAVE")
+        assert host.contains("#define UI_WAVE_BLOCKS")
+        assert host.contains("sizeof(VkWaveUbo) == 336u")
+        assert host.contains("sizeof(VkWavePushConstants) == 16u")
+        assert host.contains("VkWavePushConstants")
+        assert host.contains("vk_pagefx_ensure_wave_buf(")
+        assert host.contains("vk_draws_have_wave(")
+        assert host.contains("wave_band[b]")
+        assert host.contains("UI_KIND_PAGE_WAVE && wave_ix != 0u")
+        assert host.contains("k_blood_android_pagefx_wave_vert_spv")
+        assert host.contains("k_blood_android_pagefx_wave_frag_spv")
+        assert host.contains("VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC")
+        let wvert: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/pagefx_wave.vert")?
+        assert wvert.contains("Fullscreen triangle")
+        let wfrag: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/pagefx_wave.frag")?
+        assert wfrag.contains("uniform Pc")
+        assert wfrag.contains("uniform WaveUbo") && wfrag.contains("vec4 p[21]")
+        assert wfrag.contains("wave_unpack(") && wfrag.contains("wave_field_at(")
+        assert wfrag.contains("wave_palette_at(") && wfrag.contains("wave_particle_at(")
+        assert wfrag.contains("logical_pt_from_uv(")
+        assert ctest.contains("static int test_page_wave_parsing(void)")
+        assert ctest.contains("static int test_page_wave_frame(void)")
+        assert ctest.contains("static int test_page_wave_helpers(void)")
+        assert ctest.contains("items[0].p[2][0][0] == 30.0f")
+        assert ctest.contains("r2_slot1->p[0][0][0] == 31.0f")
+        assert ctest.contains("g_binds == 1 && w_binds == 1 && mip_binds == 5")
+        assert ctest.contains("g_draw_log_count == 2 && g_draw_log_vertices[0] == 6u")
+        assert ctest.contains("sizeof(VkWaveUbo) == 336u")
+        assert ctest.contains("r.pagefx.wave_stride == 512u")
+        assert pspv.contains("shaders/pagefx_wave.vert") && pspv.contains("k_blood_android_pagefx_wave_vert_spv")
+        assert pspv.contains("shaders/pagefx_wave.frag") && pspv.contains("k_blood_android_pagefx_wave_frag_spv")
+        assert readme.contains("QUAD_PAGE_WAVE") && readme.contains("pagefx_wave")
+        assert readme.contains("VkWaveUbo") && readme.contains("binding 0")
     }
 }
 

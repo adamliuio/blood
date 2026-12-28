@@ -3621,6 +3621,10 @@ static int g_push_log_count = 0;
 static VkPipelineLayout g_push_log_layout[256];
 static uint32_t g_push_log_size[256];
 static VkShaderStageFlags g_push_log_stages[256];
+static uint32_t g_push_log_v0[256];
+static uint32_t g_push_log_v1[256];
+static uint32_t g_push_log_v2[256];
+static uint32_t g_push_log_v3[256];
 static int g_draw_log_count = 0;
 static uint32_t g_draw_log_vertices[64];
 static uint32_t g_draw_log_first[64];
@@ -3643,6 +3647,11 @@ static VKAPI_ATTR void VKAPI_CALL stub_CmdPushConstants(
         g_push_log_layout[k] = layout;
         g_push_log_size[k] = size;
         g_push_log_stages[k] = stages;
+        const uint32_t *u = (values != NULL && size >= 16u) ? (const uint32_t *)values : NULL;
+        g_push_log_v0[k] = u ? u[0] : 0u;
+        g_push_log_v1[k] = u ? u[1] : 0u;
+        g_push_log_v2[k] = u ? u[2] : 0u;
+        g_push_log_v3[k] = u ? u[3] : 0u;
     }
     if (size == sizeof(VkGlassPushConstants) && stages == (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT) &&
         values != NULL) {
@@ -5739,6 +5748,10 @@ static void glass_reset_frame_logs(void) {
     memset(g_push_log_layout, 0, sizeof(g_push_log_layout));
     memset(g_push_log_size, 0, sizeof(g_push_log_size));
     memset(g_push_log_stages, 0, sizeof(g_push_log_stages));
+    memset(g_push_log_v0, 0, sizeof(g_push_log_v0));
+    memset(g_push_log_v1, 0, sizeof(g_push_log_v1));
+    memset(g_push_log_v2, 0, sizeof(g_push_log_v2));
+    memset(g_push_log_v3, 0, sizeof(g_push_log_v3));
     g_bind_pipeline_calls = 0;
     g_bound_log_count = 0;
     g_desc_log_count = 0;
@@ -6134,7 +6147,7 @@ static int test_pagefx_parsing(void) {
         make_page_quad(false, 1u, 0.0f, 0.0f, 64.0f, 64.0f),
     };
     uint32_t n = vk_unpack_quads_ex(dst, q, 3u, NULL, 0u, counts, &markers,
-        NULL, 0u, NULL, NULL, NULL, items, 4u, &gn, gbands);
+        NULL, 0u, NULL, NULL, NULL, items, 4u, &gn, gbands, NULL, 0u, NULL, NULL);
     CHECK(n == 2u);
     CHECK(dst[0].meta[0] == 0u && dst[1].meta[0] == UI_KIND_PAGE_GATHER);
     CHECK(dst[1].pad[0] == 1u && gn == 1u && items[0].quad == 1u);
@@ -6161,7 +6174,7 @@ static int test_pagefx_parsing(void) {
     memset(gbands, 0, sizeof(gbands));
     gn = 0u;
     n = vk_unpack_quads_ex(dst, &lone, 1u, NULL, 0u, counts, &markers,
-        NULL, 0u, NULL, NULL, NULL, items, 4u, &gn, gbands);
+        NULL, 0u, NULL, NULL, NULL, items, 4u, &gn, gbands, NULL, 0u, NULL, NULL);
     CHECK(n == 1u && dst[0].meta[0] == UI_KIND_PAGE_GATHER && dst[0].pad[0] == 1u);
     CHECK(gn == 1u && items[0].quad == 0u);
     CHECK(items[0].p[0][0] == 0.0f && items[0].p[0][1] == 0.0f &&
@@ -6188,20 +6201,28 @@ static int test_pagefx_pipeline(void) {
     CHECK(vk_pagefx_ensure_pipeline(&r));
     CHECK(r.pagefx.pipeline_ready);
     CHECK(g_create_render_pass_calls == 2); // scene load pass + mip pass
-    CHECK(g_create_shader_module_calls == 4 && g_destroy_shader_module_calls == 4);
-    CHECK(g_create_graphics_pipelines_calls == 2 && g_gstub_pipelines == 2);
+    CHECK(g_create_shader_module_calls == 6 && g_destroy_shader_module_calls == 6);
+    CHECK(g_create_graphics_pipelines_calls == 3 && g_gstub_pipelines == 3);
     CHECK(r.scene_load_pass != VK_NULL_HANDLE && r.scene.fb_load != VK_NULL_HANDLE);
     CHECK(r.pagefx.gather_pipeline != VK_NULL_HANDLE && r.pagefx.mip_pipeline != VK_NULL_HANDLE &&
-          r.pagefx.gather_pipeline != r.pagefx.mip_pipeline);
+          r.pagefx.wave_pipeline != VK_NULL_HANDLE &&
+          r.pagefx.gather_pipeline != r.pagefx.mip_pipeline &&
+          r.pagefx.wave_pipeline != r.pagefx.gather_pipeline &&
+          r.pagefx.wave_pipeline != r.pagefx.mip_pipeline);
     CHECK(r.pagefx.gather_layout != r.pagefx.mip_layout);
+    CHECK(r.pagefx.gather_layout != r.pagefx.wave_layout && r.pagefx.wave_layout != r.pagefx.mip_layout);
     CHECK(g_gstub_gp_pass[0] == r.render_pass && g_gstub_gp_layout[0] == r.pagefx.gather_layout);
     CHECK(g_gstub_gp_attr_count[0] == 0u && g_gstub_gp_blend[0] == VK_TRUE);
     CHECK(g_gstub_gp_pass[1] == r.pagefx.mip_pass && g_gstub_gp_layout[1] == r.pagefx.mip_layout);
     CHECK(g_gstub_gp_attr_count[1] == 0u && g_gstub_gp_blend[1] == VK_FALSE);
-    CHECK(g_gstub_layouts == 2);
+    CHECK(g_gstub_gp_pass[2] == r.render_pass && g_gstub_gp_layout[2] == r.pagefx.wave_layout);
+    CHECK(g_gstub_gp_attr_count[2] == 0u && g_gstub_gp_blend[2] == VK_TRUE);
+    CHECK(g_gstub_layouts == 3);
     CHECK(g_gstub_layout_pc_size[0] == sizeof(VkGatherPushConstants));
     CHECK(g_gstub_layout_pc_size[1] == sizeof(VkMipPushConstants));
-    CHECK(g_gstub_dsls == 2 && g_gstub_dsl_bindings[0] == 6u && g_gstub_dsl_bindings[1] == 1u);
+    CHECK(g_gstub_layout_pc_size[2] == sizeof(VkWavePushConstants));
+    CHECK(g_gstub_dsls == 3 && g_gstub_dsl_bindings[0] == 6u && g_gstub_dsl_bindings[1] == 1u &&
+          g_gstub_dsl_bindings[2] == 1u);
     for (uint32_t i = 0u; i < 6u; i++) {
         CHECK(g_gstub_dsl_binding_num[0][i] == i);
         CHECK(g_gstub_dsl_binding_type[0][i] == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -6210,15 +6231,35 @@ static int test_pagefx_pipeline(void) {
     CHECK(g_gstub_dsl_binding_num[1][0] == 0u &&
           g_gstub_dsl_binding_type[1][0] == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
           g_gstub_dsl_binding_stage[1][0] == VK_SHADER_STAGE_FRAGMENT_BIT);
-    CHECK(g_gstub_pool_max_sets == 6u && g_gstub_pool_desc_count == 11u && g_gstub_pool_desc_count2 == 0u);
-    CHECK(g_gstub_alloc_sets == 6);
+    CHECK(g_gstub_dsl_binding_num[2][0] == 0u &&
+          g_gstub_dsl_binding_type[2][0] == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
+          g_gstub_dsl_binding_stage[2][0] == VK_SHADER_STAGE_FRAGMENT_BIT);
+    CHECK(g_gstub_pool_max_sets == 8u && g_gstub_pool_desc_count == 11u &&
+          g_gstub_pool_desc_count2 == BLOOD_VK_FRAMES);
+    CHECK(g_gstub_alloc_sets == 8);
     CHECK(r.pagefx.gather_set != VK_NULL_HANDLE);
     for (uint32_t i = 0u; i < UI_PAGE_GATHER_MIPS; i++) {
         CHECK(r.pagefx.mip_sets[i] != VK_NULL_HANDLE && r.pagefx.mip_sets[i] != r.pagefx.gather_set);
     }
+    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
+        CHECK(r.pagefx.wave_sets[i] != VK_NULL_HANDLE && r.pagefx.wave_buf[i] != VK_NULL_HANDLE &&
+              r.pagefx.wave_mapped[i] != NULL && r.pagefx.wave_cap[i] == 16u &&
+              r.pagefx.wave_stride == 512u);
+    }
+    CHECK(g_gstub_buffers == 2 && g_gstub_maps == 2 && g_gstub_update_calls == 2 &&
+          g_gstub_update_writes == 1);
+    CHECK(g_gstub_last_buf_ci.usage == VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT &&
+          g_gstub_last_buf_ci.size == 16u * 512u);
+    CHECK(g_gstub_last_writes[0].dstSet == r.pagefx.wave_sets[1] &&
+          g_gstub_last_writes[0].dstBinding == 0u &&
+          g_gstub_last_writes[0].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
+          g_gstub_last_writes[0].pBufferInfo != NULL &&
+          g_gstub_last_writes[0].pBufferInfo->buffer == r.pagefx.wave_buf[1] &&
+          g_gstub_last_writes[0].pBufferInfo->range == sizeof(VkWaveUbo));
     CHECK(g_gstub_samplers == 1 && g_gstub_fbs == 1); // scene load framebuffer
     CHECK(vk_pagefx_ensure_pipeline(&r));
-    CHECK(g_create_graphics_pipelines_calls == 2 && g_create_render_pass_calls == 2);
+    CHECK(g_create_graphics_pipelines_calls == 3 && g_create_render_pass_calls == 2);
+    CHECK(g_gstub_buffers == 2 && g_gstub_update_calls == 2);
 
     CHECK(vk_pagefx_ensure_textures(&r));
     CHECK(r.pagefx.textures_ready && r.pagefx.capture_size.width == 64u &&
@@ -6235,7 +6276,7 @@ static int test_pagefx_pipeline(void) {
         CHECK(g_gstub_image_log[i + 1].format == r.view_format);
         CHECK(r.pagefx.mip_size[i].width == mip_w[i] && r.pagefx.mip_size[i].height == mip_w[i]);
     }
-    CHECK(g_gstub_update_calls == 1 && g_gstub_update_writes == 11);
+    CHECK(g_gstub_update_calls == 3 && g_gstub_update_writes == 11);
     for (int i = 0; i < 11; i++) {
         CHECK(g_gstub_last_writes[i].descriptorCount == 1u);
         CHECK(g_gstub_last_writes[i].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -6254,7 +6295,7 @@ static int test_pagefx_pipeline(void) {
               g_gstub_last_writes[i].pImageInfo->imageView);
     }
     CHECK(vk_pagefx_ensure_textures(&r));
-    CHECK(g_gstub_images == 6 && g_gstub_update_calls == 1);
+    CHECK(g_gstub_images == 6 && g_gstub_update_calls == 3);
 
     r.extent = (VkExtent2D){ 96u, 48u };
     r.scene.size = r.extent;
@@ -6267,13 +6308,15 @@ static int test_pagefx_pipeline(void) {
               g_gstub_image_log[7 + i].extent.height == mh[i]);
     }
     CHECK(g_gstub_destroy_images == 6 && g_gstub_destroy_views == 6 && g_gstub_destroy_fbs == 5);
-    CHECK(g_gstub_images == 12 && g_gstub_update_calls == 2 && g_gstub_update_writes == 11);
+    CHECK(g_gstub_images == 12 && g_gstub_update_calls == 4 && g_gstub_update_writes == 11);
     vk_pagefx_destroy(&r);
     CHECK(!r.pagefx.pipeline_ready && !r.pagefx.textures_ready);
     CHECK(r.pagefx.gather_pipeline == VK_NULL_HANDLE && r.pagefx.mip_pipeline == VK_NULL_HANDLE &&
+          r.pagefx.wave_pipeline == VK_NULL_HANDLE &&
           r.pagefx.mip_pass == VK_NULL_HANDLE && r.pagefx.capture_image == VK_NULL_HANDLE &&
-          r.pagefx.gather_set == VK_NULL_HANDLE && r.pagefx.mip_sets[0] == VK_NULL_HANDLE);
-    CHECK(g_destroy_pipeline_calls >= 2);
+          r.pagefx.gather_set == VK_NULL_HANDLE && r.pagefx.mip_sets[0] == VK_NULL_HANDLE &&
+          r.pagefx.wave_sets[0] == VK_NULL_HANDLE && r.pagefx.wave_buf[0] == VK_NULL_HANDLE);
+    CHECK(g_destroy_pipeline_calls >= 3);
 
     // Unsupported format: clean fallback with no partial pass or pipeline.
     gstub_reset();
@@ -6404,6 +6447,291 @@ static int test_pagefx_frame(void) {
     return 0;
 }
 
+static QuadInst make_wave_params(float base, bool overlay, uint32_t band) {
+    QuadInst c;
+    memset(&c, 0, sizeof(c));
+    c.kind = UI_KIND_PAGE_PARAMS;
+    c.flags = (overlay ? UI_FLAG_OVERLAY : 0u) | ((band & 0xFFu) << UI_FLAG_DRAW_BAND_SHIFT);
+    c.rect = (blood_f32x4){ base, base + 1.0f, base + 2.0f, base + 3.0f };
+    c.clip = (blood_f32x4){ base + 4.0f, base + 5.0f, base + 6.0f, base + 7.0f };
+    set_f16x4(&c.radii, 0x3C00u, 0x4000u, 0x4200u, 0x4400u); // 1, 2, 3, 4
+    set_f16x4(&c.border, 0x3C00u, 0x4000u, 0x4200u, 0x4400u);
+    set_f16x4(&c.fill, 0x3C00u, 0x4000u, 0x4200u, 0x4400u);
+    set_f16x4(&c.second_ink, 0x3C00u, 0x4000u, 0x4200u, 0x4400u);
+    set_f16x4(&c.shadow, 0x3C00u, 0x4000u, 0x4200u, 0x4400u);
+    return c;
+}
+
+static QuadInst make_wave_quad(bool overlay, uint32_t band, float x, float y, float w, float h) {
+    QuadInst q;
+    memset(&q, 0, sizeof(q));
+    q.kind = UI_KIND_PAGE_WAVE;
+    q.flags = (overlay ? UI_FLAG_OVERLAY : 0u) | ((band & 0xFFu) << UI_FLAG_DRAW_BAND_SHIFT);
+    q.rect = (blood_f32x4){ x, y, w, h };
+    return q;
+}
+
+static int test_page_wave_parsing(void) {
+    VkQuadGpu dst[8];
+    uint32_t counts[BLOOD_VK_TEXT_BUCKETS] = {0};
+    CardMarkers markers = {0};
+    VkGatherItem gather_items[4];
+    uint32_t gn = 0u;
+    uint8_t gbands[BLOOD_VK_TEXT_BUCKETS] = {0};
+    VkWaveItem items[4];
+    uint32_t wn = 0u;
+    uint8_t wbands[BLOOD_VK_TEXT_BUCKETS] = {0};
+    memset(items, 0, sizeof(items));
+
+    // 1) One kind-9 block + kind-11: block 0 copied, blocks 1/2 zero-filled.
+    QuadInst q1[2] = {
+        make_wave_params(10.0f, false, 2u),
+        make_wave_quad(false, 2u, 0.0f, 0.0f, 64.0f, 64.0f),
+    };
+    uint32_t n = vk_unpack_quads_ex(dst, q1, 2u, NULL, 0u, counts, &markers,
+        NULL, 0u, NULL, NULL, NULL, gather_items, 4u, &gn, gbands,
+        items, 4u, &wn, wbands);
+    CHECK(n == 1u && dst[0].meta[0] == UI_KIND_PAGE_WAVE && dst[0].pad[0] == 1u);
+    CHECK(wn == 1u && items[0].quad == 0u && gn == 0u);
+    CHECK(items[0].p[0][0][0] == 10.0f && items[0].p[0][0][3] == 13.0f &&
+          items[0].p[0][1][0] == 14.0f && items[0].p[0][1][3] == 17.0f);
+    CHECK(items[0].p[0][2][0] == 1.0f && items[0].p[0][2][3] == 4.0f &&
+          items[0].p[0][6][0] == 1.0f);
+    CHECK(items[0].p[1][0][0] == 0.0f && items[0].p[2][1][3] == 0.0f);
+    CHECK(counts[2] == 1u && wbands[2] == 1u && gbands[2] == 0u);
+
+    // 2) Three consecutive kind-9 blocks + kind-11: all three copied; overlay bucket.
+    memset(counts, 0, sizeof(counts));
+    memset(wbands, 0, sizeof(wbands));
+    wn = 0u;
+    memset(items, 0, sizeof(items));
+    QuadInst q3[4] = {
+        make_wave_params(10.0f, true, 4u),
+        make_wave_params(20.0f, true, 4u),
+        make_wave_params(30.0f, true, 4u),
+        make_wave_quad(true, 4u, 0.0f, 0.0f, 64.0f, 64.0f),
+    };
+    n = vk_unpack_quads_ex(dst, q3, 4u, NULL, 0u, counts, &markers,
+        NULL, 0u, NULL, NULL, NULL, gather_items, 4u, &gn, gbands,
+        items, 4u, &wn, wbands);
+    CHECK(n == 1u && wn == 1u && items[0].p[0][0][0] == 10.0f &&
+          items[0].p[1][0][0] == 20.0f && items[0].p[2][0][0] == 30.0f);
+    CHECK(counts[256u + 4u] == 1u && wbands[256u + 4u] == 1u && wbands[4] == 0u);
+
+    // 3) More than three kind-9 blocks: the fourth is ignored (hosts cap at 3).
+    wn = 0u;
+    memset(items, 0, sizeof(items));
+    QuadInst q4[5] = {
+        make_wave_params(10.0f, false, 5u),
+        make_wave_params(20.0f, false, 5u),
+        make_wave_params(30.0f, false, 5u),
+        make_wave_params(40.0f, false, 5u),
+        make_wave_quad(false, 5u, 0.0f, 0.0f, 64.0f, 64.0f),
+    };
+    n = vk_unpack_quads_ex(dst, q4, 5u, NULL, 0u, counts, &markers,
+        NULL, 0u, NULL, NULL, NULL, gather_items, 4u, &gn, gbands,
+        items, 4u, &wn, wbands);
+    CHECK(n == 1u && wn == 1u && items[0].p[0][0][0] == 10.0f &&
+          items[0].p[1][0][0] == 20.0f && items[0].p[2][0][0] == 30.0f);
+
+    // 4) Gather after a kind-9 chain keeps using the first block; wave with no companion is zero.
+    gn = 0u;
+    memset(gather_items, 0, sizeof(gather_items));
+    QuadInst qg[3] = {
+        make_page_params(11.0f, 22.0f, 333.0f, 444.0f, false, 1u),
+        make_page_params(99.0f, 88.0f, 77.0f, 66.0f, false, 1u),
+        make_page_quad(false, 1u, 0.0f, 0.0f, 64.0f, 64.0f),
+    };
+    n = vk_unpack_quads_ex(dst, qg, 3u, NULL, 0u, counts, &markers,
+        NULL, 0u, NULL, NULL, NULL, gather_items, 4u, &gn, gbands,
+        items, 4u, &wn, wbands);
+    CHECK(n == 1u && gn == 1u && gather_items[0].p[0][0] == 11.0f &&
+          gather_items[0].p[0][1] == 22.0f && gather_items[0].p[0][2] == 333.0f);
+    wn = 0u;
+    memset(items, 0, sizeof(items));
+    QuadInst lone = make_wave_quad(false, 3u, 0.0f, 0.0f, 64.0f, 64.0f);
+    n = vk_unpack_quads_ex(dst, &lone, 1u, NULL, 0u, counts, &markers,
+        NULL, 0u, NULL, NULL, NULL, NULL, 0u, NULL, NULL,
+        items, 4u, &wn, wbands);
+    CHECK(n == 1u && wn == 1u && items[0].p[0][0][0] == 0.0f &&
+          items[0].p[1][0][3] == 0.0f && items[0].p[2][6][3] == 0.0f);
+    return 0;
+}
+
+static int test_page_wave_helpers(void) {
+    CHECK(sizeof(VkWaveUbo) == 336u);
+    CHECK(sizeof(VkWavePushConstants) == 16u);
+    CHECK(offsetof(VkWaveUbo, p) == 0u);
+    // A wave-only band does not force a full-target glass region capture (no snapshot needed).
+    VkQuadGpu gv[1];
+    memset(gv, 0, sizeof(gv));
+    VkGlassItem gi[1];
+    memset(gi, 0, sizeof(gi));
+    VkDraws dr;
+    memset(&dr, 0, sizeof(dr));
+    gv[0].rect[0] = 100.0f; gv[0].rect[1] = 200.0f; gv[0].rect[2] = 120.0f; gv[0].rect[3] = 40.0f;
+    gv[0].meta[1] = 3u << UI_FLAG_DRAW_BAND_SHIFT;
+    gi[0].quad = 0u;
+    gi[0].opt[0][0] = 5.0f; gi[0].opt[0][1] = 20.0f;
+    dr.glass = gi;
+    dr.glass_count = 1u;
+    dr.wave_band[3] = 1u;
+    VkExtent2D ext = { 1200u, 2400u };
+    VkRect2D reg;
+    CHECK(vk_band_glass_region(gv, &dr, 3u, 3.0f, 400.0f, 800.0f, 0u, ext, &reg));
+    CHECK(reg.offset.x == 246 && reg.offset.y == 546 && reg.extent.width == 468u && reg.extent.height == 228u);
+    dr.gather_band[3] = 1u;
+    CHECK(vk_band_glass_region(gv, &dr, 3u, 3.0f, 400.0f, 800.0f, 0u, ext, &reg));
+    CHECK(reg.offset.x == 0 && reg.offset.y == 0 && reg.extent.width == 1200u && reg.extent.height == 2400u);
+    return 0;
+}
+
+static int test_page_wave_frame(void) {
+    // Wave-only band: no capture, no mips, no textures, one wave draw with header push constants
+    // and a dynamic UBO bind; wave params are copied into the mapped per-frame UBO slot.
+    gstub_reset();
+    BloodAndroidRenderer r;
+    glass_init_renderer(&r);
+    glass_reset_frame_logs();
+    memset(g_vb_storage, 0, sizeof(g_vb_storage));
+    QuadInst q[4] = {
+        make_band_quad(0u, false),
+        make_wave_params(11.0f, false, 1u),
+        make_wave_params(21.0f, false, 1u),
+        make_wave_quad(false, 1u, 0.0f, 0.0f, 64.0f, 64.0f),
+    };
+    CHECK(blood_vk_present(&r, q, 4u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(r.dropped_frames == 0u && !r.device_lost);
+    CHECK(r.pagefx.pipeline_ready && !r.pagefx.textures_ready && !r.glass.pipeline_ready);
+    CHECK(g_cmd_copy_image_calls == 1);
+    CHECK(g_copy_log_dst[0] == g_swap_images[0]);
+    CHECK(r.pagefx.wave_mapped[0] != NULL && r.pagefx.wave_stride == 512u);
+    CHECK(r.pagefx.wave_mapped[0][0].p[0][0][0] == 11.0f &&
+          r.pagefx.wave_mapped[0][0].p[0][0][3] == 14.0f &&
+          r.pagefx.wave_mapped[0][0].p[1][0][0] == 21.0f &&
+          r.pagefx.wave_mapped[0][0].p[1][1][2] == 27.0f);
+    int wave_pushes = 0;
+    for (int i = 0; i < g_push_log_count; i++) {
+        if (g_push_log_layout[i] != r.pagefx.wave_layout) continue;
+        CHECK(g_push_log_size[i] == sizeof(VkWavePushConstants) &&
+              g_push_log_stages[i] == VK_SHADER_STAGE_FRAGMENT_BIT);
+        float vp0, vp1, dp;
+        memcpy(&vp0, &g_push_log_v0[i], 4);
+        memcpy(&vp1, &g_push_log_v1[i], 4);
+        memcpy(&dp, &g_push_log_v2[i], 4);
+        CHECK(vp0 == 64.0f && vp1 == 64.0f && dp == 1.0f && g_push_log_v3[i] == 0u);
+        wave_pushes++;
+    }
+    CHECK(wave_pushes == 1);
+    int wave_binds = 0, quad_binds = 0;
+    for (int i = 0; i < g_bound_log_count; i++) {
+        if (g_bound_log[i] == r.pagefx.wave_pipeline) wave_binds++;
+        else if (g_bound_log[i] == r.pipeline) quad_binds++;
+    }
+    CHECK(wave_binds == 1 && quad_binds == 1);
+    int wave_desc_binds = 0;
+    for (int i = 0; i < g_desc_log_count; i++) {
+        if (g_desc_log_layout[i] != r.pagefx.wave_layout) continue;
+        wave_desc_binds++;
+        CHECK(g_desc_log_sets[i] == r.pagefx.wave_sets[0] && g_desc_log_dyn_count[i] == 1u &&
+              g_desc_log_dyn_off[i] == 0u);
+    }
+    CHECK(wave_desc_binds == 1);
+    CHECK(g_draw_log_count == 2 && g_draw_log_vertices[0] == 6u &&
+          g_draw_log_vertices[1] == 3u);
+    CHECK(g_rp_count == 1u); // only the main scene pass: no capture/mip passes
+    free(r.quad_scratch);
+    free(r.glass_scratch);
+    free(r.gather_scratch);
+    free(r.wave_scratch);
+    free(r.text_clip_scratch);
+    free(r.text_byte_scratch);
+    free(r.text_run_scratch);
+    vk_pagefx_destroy(&r);
+
+    // Two wave draws in the overlay layer use per-item dynamic offsets; no capture/mips.
+    gstub_reset();
+    BloodAndroidRenderer r2;
+    glass_init_renderer(&r2);
+    glass_reset_frame_logs();
+    memset(g_vb_storage, 0, sizeof(g_vb_storage));
+    QuadInst q2[6] = {
+        make_band_quad(0u, false),
+        make_wave_params(11.0f, true, 0u),
+        make_wave_quad(true, 0u, 0.0f, 0.0f, 64.0f, 64.0f),
+        make_wave_params(31.0f, true, 0u),
+        make_wave_params(41.0f, true, 0u),
+        make_wave_quad(true, 0u, 0.0f, 0.0f, 64.0f, 64.0f),
+    };
+    CHECK(blood_vk_present(&r2, q2, 6u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(r2.dropped_frames == 0u && !r2.device_lost && r2.pagefx.pipeline_ready &&
+          !r2.pagefx.textures_ready);
+    CHECK(g_cmd_copy_image_calls == 1);
+    const VkWaveUbo *r2_slot1 = (const VkWaveUbo *)((const uint8_t *)r2.pagefx.wave_mapped[0] +
+        r2.pagefx.wave_stride);
+    CHECK(r2.pagefx.wave_mapped[0][0].p[0][0][0] == 11.0f &&
+          r2_slot1->p[0][0][0] == 31.0f &&
+          r2_slot1->p[0][1][0] == 35.0f);
+    int d2 = 0, w2 = 0;
+    for (int i = 0; i < g_desc_log_count; i++) {
+        if (g_desc_log_layout[i] != r2.pagefx.wave_layout) continue;
+        CHECK(g_desc_log_sets[i] == r2.pagefx.wave_sets[0] && g_desc_log_dyn_count[i] == 1u);
+        CHECK(g_desc_log_dyn_off[i] == (uint32_t)w2 * r2.pagefx.wave_stride);
+        d2++;
+        w2++;
+    }
+    CHECK(d2 == 2 && w2 == 2);
+    free(r2.quad_scratch);
+    free(r2.glass_scratch);
+    free(r2.gather_scratch);
+    free(r2.wave_scratch);
+    free(r2.text_clip_scratch);
+    free(r2.text_byte_scratch);
+    free(r2.text_run_scratch);
+    vk_pagefx_destroy(&r2);
+
+    // Gather + wave in the same band: capture and mips run once for gather, then gather and wave
+    // draw in record order (gather pipeline before wave pipeline).
+    gstub_reset();
+    BloodAndroidRenderer r3;
+    glass_init_renderer(&r3);
+    glass_reset_frame_logs();
+    memset(g_vb_storage, 0, sizeof(g_vb_storage));
+    QuadInst q3[6] = {
+        make_band_quad(0u, false),
+        make_page_params(11.0f, 22.0f, 333.0f, 444.0f, false, 1u),
+        make_page_quad(false, 1u, 0.0f, 0.0f, 64.0f, 64.0f),
+        make_wave_params(51.0f, false, 1u),
+        make_wave_params(61.0f, false, 1u),
+        make_wave_quad(false, 1u, 0.0f, 0.0f, 64.0f, 64.0f),
+    };
+    CHECK(blood_vk_present(&r3, q3, 6u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(r3.dropped_frames == 0u && !r3.device_lost && r3.pagefx.pipeline_ready &&
+          r3.pagefx.textures_ready);
+    CHECK(g_cmd_copy_image_calls == 2 && g_copy_log_dst[0] == r3.pagefx.capture_image &&
+          g_copy_log_dst[1] == g_swap_images[0]);
+    int g_binds = 0, w_binds = 0, mip_binds = 0, g_order = -1, w_order = -1;
+    for (int i = 0; i < g_bound_log_count; i++) {
+        if (g_bound_log[i] == r3.pagefx.gather_pipeline) { g_binds++; if (g_order < 0) g_order = i; }
+        if (g_bound_log[i] == r3.pagefx.wave_pipeline) { w_binds++; if (w_order < 0) w_order = i; }
+        if (g_bound_log[i] == r3.pagefx.mip_pipeline) mip_binds++;
+    }
+    CHECK(g_binds == 1 && w_binds == 1 && mip_binds == 5 && g_order >= 0 && w_order > g_order);
+    CHECK(r3.pagefx.wave_mapped[0][0].p[0][0][0] == 51.0f);
+    free(r3.quad_scratch);
+    free(r3.glass_scratch);
+    free(r3.gather_scratch);
+    free(r3.wave_scratch);
+    free(r3.text_clip_scratch);
+    free(r3.text_byte_scratch);
+    free(r3.text_run_scratch);
+    vk_pagefx_destroy(&r3);
+    return 0;
+}
+
 static int test_pagefx_helpers(void) {
     VkQuadGpu gv[1];
     memset(gv, 0, sizeof(gv));
@@ -6433,9 +6761,12 @@ static int test_pagefx_helpers(void) {
 
 static int test_pagefx(void) {
     if (test_pagefx_parsing()) return 1;
+    if (test_page_wave_parsing()) return 1;
     if (test_pagefx_helpers()) return 1;
+    if (test_page_wave_helpers()) return 1;
     if (test_pagefx_pipeline()) return 1;
     if (test_pagefx_frame()) return 1;
+    if (test_page_wave_frame()) return 1;
     return 0;
 }
 

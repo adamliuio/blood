@@ -492,6 +492,13 @@ pub struct Style {
     /// suppresses the node's normal fill. `origin` and the keep rect are node-relative. Needs no
     /// `glass_optics` or glass material flag; `.None` keeps the node unchanged.
     page_gather: Option<ui.PageGather> = Option.None
+    /// Optional Sweep live-page overlay wave (`ui.PageWave`). On a box with a positive rect the
+    /// encoder emits two `QUAD_PAGE_PARAMS` companions and a `QUAD_PAGE_WAVE` quad in the node's
+    /// current draw band (no fresh snapshot band, no capture) and suppresses the node's normal fill.
+    /// `origin` and the optional button/source rect are node-relative; needs no `glass_optics` or
+    /// glass material flag. `.None` keeps the node unchanged. When both `page_gather` and
+    /// `page_wave` are set, `page_gather` takes precedence.
+    page_wave: Option<ui.PageWave> = Option.None
 }
 
 @budget(max_heap_allocs: 0)

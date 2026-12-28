@@ -249,7 +249,7 @@ fragment QuadFOut quad_fs(
     constant float2 &target_px     [[buffer(4)]]
 ) {
     device const QuadInst &q = quads[in.iid];
-    if (q.kind == 6u || q.kind == 7u || q.kind == 8u || q.kind == 9u || q.kind == 10u) discard_fragment();
+    if (q.kind == 6u || q.kind == 7u || q.kind == 8u || q.kind == 9u || q.kind == 10u || q.kind == 11u) discard_fragment();
     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
     float aa = 0.5f / max(u.scale, 1.0f);
     // Per-instance clip: bit 5 (UI_FLAG_CLIP_INDEX) selects clips[flags >> 16] (rounded);
@@ -1041,6 +1041,564 @@ struct GatherUniforms {
     float4 shadow;   // mode, slot, 0, 0
     float4 viewport; // logical viewport xy, device pixel ratio, 0
 };
+
+// ---- Foundation Sweep live-page wave (QUAD_PAGE_WAVE) ----------------
+// Port of Foundation's liquid_glass_widgets glass_wave.frag live-page path (content <= 0.5)
+// plus glass_wave_model.dart's front geometry, palette expansion from four base colours,
+// procedural rim lumps and procedural particles. The two kind-9 companion blocks follow
+// ui.engine.page_wave_params; hosts accept up to three blocks. Geometry runs in Foundation's
+// virtual units (screen point / k, k = clamp(sqrt(W*H/(393*852)), 0.6, 2.2)).
+struct WaveUniforms {
+    float4 p[3][7]; // up to three 28-lane kind-9 blocks (rect, clip, radii, border, fill, second_ink, shadow)
+    float4 viewport; // logical viewport xy (pt), device pixel ratio, flags (> 0.5 = encoded target)
+};
+
+struct WaveData {
+    float ox, oy, bx, by, bw, bh, progress, time;
+    float kind, radius, spine, squash;
+    float tilt, swell, energy, gravity;
+    float glow, clear, rim, hold;
+    float launched, hair_clear, amplitude, lens_width;
+    float aberration, blur, blur_ahead, blur_behind;
+    float lead, tail, strength, near_sigma;
+    float seed, ring, light, moved;
+    float rim_width, rim_softness, rim_uneven, rim_pulse;
+    float hair_w, hair_o, hair_white;
+    float3 c0, c1, c2, c3;
+};
+
+struct WaveField {
+    float d;
+    float2 n;
+    float2 q;
+    float2 raw;
+    float g;
+};
+
+struct WavePal {
+    float3 c[7];
+    float3 ahead;
+    float3 behind;
+};
+
+struct WaveSpot {
+    float2 pos;
+    float a;
+    float radius;
+};
+
+constant float WAVE_PI = 3.14159265f;
+
+static inline float wave_lane(constant WaveUniforms &wu, int block, int lane) {
+    return wu.p[block][lane >> 2][lane & 3];
+}
+
+static inline float wave_smooth(float a, float b, float x) {
+    float t = clamp((x - a) / (b - a), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline WaveData wave_unpack(constant WaveUniforms &wu, float k) {
+    WaveData d;
+    float inv = 1.0f / max(k, 1e-4f);
+    d.ox = wave_lane(wu, 0, 0) * inv;
+    d.oy = wave_lane(wu, 0, 1) * inv;
+    d.bx = wave_lane(wu, 0, 2) * inv;
+    d.by = wave_lane(wu, 0, 3) * inv;
+    d.bw = wave_lane(wu, 0, 4) * inv;
+    d.bh = wave_lane(wu, 0, 5) * inv;
+    d.progress = wave_lane(wu, 0, 6);
+    d.time = wave_lane(wu, 0, 7);
+    d.kind = wave_lane(wu, 0, 8);
+    d.radius = wave_lane(wu, 0, 9) * inv;
+    d.spine = wave_lane(wu, 0, 10) * inv;
+    d.squash = wave_lane(wu, 0, 11);
+    d.tilt = wave_lane(wu, 0, 12);
+    d.swell = wave_lane(wu, 0, 13) * inv;
+    d.energy = wave_lane(wu, 0, 14);
+    d.gravity = wave_lane(wu, 0, 15) * inv;
+    d.glow = wave_lane(wu, 0, 16);
+    d.clear = wave_lane(wu, 0, 17) * inv;
+    d.rim = wave_lane(wu, 0, 18);
+    d.hold = wave_lane(wu, 0, 19) * inv;
+    d.launched = wave_lane(wu, 0, 20);
+    d.hair_clear = wave_lane(wu, 0, 21) * inv;
+    d.amplitude = wave_lane(wu, 0, 22) * inv;
+    d.lens_width = wave_lane(wu, 0, 23) * inv;
+    d.aberration = wave_lane(wu, 0, 24);
+    d.blur = wave_lane(wu, 0, 25) * inv;
+    d.blur_ahead = wave_lane(wu, 0, 26) * inv;
+    d.blur_behind = wave_lane(wu, 0, 27) * inv;
+    d.lead = wave_lane(wu, 1, 0) * inv;
+    d.tail = wave_lane(wu, 1, 1) * inv;
+    d.strength = wave_lane(wu, 1, 2);
+    d.near_sigma = wave_lane(wu, 1, 3) * inv;
+    d.seed = wave_lane(wu, 1, 4);
+    d.ring = wave_lane(wu, 1, 5);
+    d.light = wave_lane(wu, 1, 6);
+    d.moved = wave_lane(wu, 1, 7);
+    d.rim_width = wave_lane(wu, 1, 8) * inv;
+    d.rim_softness = wave_lane(wu, 1, 9) * inv;
+    d.rim_uneven = wave_lane(wu, 1, 10);
+    d.rim_pulse = wave_lane(wu, 1, 11);
+    d.hair_w = wave_lane(wu, 1, 12) * inv;
+    d.hair_o = wave_lane(wu, 1, 13);
+    d.hair_white = wave_lane(wu, 1, 14);
+    float c0r = clamp(wave_lane(wu, 1, 16), 0.0f, 1.0f);
+    float c0g = clamp(wave_lane(wu, 1, 17), 0.0f, 1.0f);
+    float c0b = clamp(wave_lane(wu, 1, 18), 0.0f, 1.0f);
+    float c1r = clamp(wave_lane(wu, 1, 19), 0.0f, 1.0f);
+    float c1g = clamp(wave_lane(wu, 1, 20), 0.0f, 1.0f);
+    float c1b = clamp(wave_lane(wu, 1, 21), 0.0f, 1.0f);
+    float c2r = clamp(wave_lane(wu, 1, 22), 0.0f, 1.0f);
+    float c2g = clamp(wave_lane(wu, 1, 23), 0.0f, 1.0f);
+    float c2b = clamp(wave_lane(wu, 1, 24), 0.0f, 1.0f);
+    float c3r = clamp(wave_lane(wu, 1, 25), 0.0f, 1.0f);
+    float c3g = clamp(wave_lane(wu, 1, 26), 0.0f, 1.0f);
+    float c3b = clamp(wave_lane(wu, 1, 27), 0.0f, 1.0f);
+    d.c0 = float3(c0r, c0g, c0b);
+    d.c1 = float3(c1r, c1g, c1b);
+    d.c2 = float3(c2r, c2g, c2b);
+    d.c3 = float3(c3r, c3g, c3b);
+    return d;
+}
+
+static inline float wave_dither(float2 pixel_pos) {
+    float n = fract(52.9829189f * fract(dot(pixel_pos, float2(0.06711056f, 0.00583715f))));
+    return n - 0.5f;
+}
+
+static inline float3 wave_srgb_to_linear(float3 c) {
+    float3 x = clamp(c, float3(0.0f), float3(1.0f));
+    return mix(x / 12.92f, pow((x + float3(0.055f)) / 1.055f, float3(2.4f)),
+               step(float3(0.04045f), x));
+}
+
+static inline float3 wave_oklab_from_srgb(float3 rgb) {
+    float r = rgb.x <= 0.04045f ? rgb.x / 12.92f : pow((rgb.x + 0.055f) / 1.055f, 2.4f);
+    float g = rgb.y <= 0.04045f ? rgb.y / 12.92f : pow((rgb.y + 0.055f) / 1.055f, 2.4f);
+    float b = rgb.z <= 0.04045f ? rgb.z / 12.92f : pow((rgb.z + 0.055f) / 1.055f, 2.4f);
+    float l = pow(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b, 1.0f / 3.0f);
+    float m = pow(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b, 1.0f / 3.0f);
+    float s = pow(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b, 1.0f / 3.0f);
+    return float3(
+        0.2104542553f * l + 0.793617785f * m - 0.0040720468f * s,
+        1.9779984951f * l - 2.428592205f * m + 0.4505937099f * s,
+        0.0259040371f * l + 0.7827717662f * m - 0.808675766f * s
+    );
+}
+
+static inline float3 wave_oklab_to_srgb(float3 c) {
+    float l = c.x + 0.3963377774f * c.y + 0.2158037573f * c.z;
+    float m = c.x - 0.1055613458f * c.y - 0.0638541728f * c.z;
+    float s = c.x - 0.0894841775f * c.y - 1.2914855480f * c.z;
+    l = l * l * l;
+    m = m * m * m;
+    s = s * s * s;
+    float3 lin = clamp(float3(
+        4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s,
+        -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s,
+        -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s
+    ), float3(0.0f), float3(1.0f));
+    float3 hi = 1.055f * pow(lin, float3(1.0f / 2.4f)) - 0.055f;
+    return mix(12.92f * lin, hi, step(float3(0.0031308f), lin));
+}
+
+static inline WavePal wave_make_palette(WaveData d) {
+    WavePal p;
+    p.c[0] = wave_oklab_from_srgb(d.c1);
+    p.c[1] = wave_oklab_from_srgb(d.c2);
+    p.c[2] = wave_oklab_from_srgb(d.c0);
+    p.c[3] = wave_oklab_from_srgb(d.c3);
+    p.c[4] = p.c[0];
+    p.c[5] = wave_oklab_from_srgb(mix(d.c2, d.c3, 0.5f));
+    p.c[6] = wave_oklab_from_srgb(mix(d.c1, d.c0, 0.5f));
+    p.ahead = wave_oklab_from_srgb(d.c3);
+    p.behind = wave_oklab_from_srgb(d.c0);
+    return p;
+}
+
+static inline float3 wave_palette_pick(int i, WavePal p) {
+    if (i <= 0) return p.c[0];
+    if (i == 1) return p.c[1];
+    if (i == 2) return p.c[2];
+    if (i == 3) return p.c[3];
+    if (i == 4) return p.c[4];
+    if (i == 5) return p.c[5];
+    return p.c[6];
+}
+
+static inline float3 wave_palette_at(float u, WavePal p) {
+    float x = fract(u) * 7.0f;
+    int i = min(int(x), 6);
+    int j = i == 6 ? 0 : i + 1;
+    float m = fract(x);
+    m = m * m * (3.0f - 2.0f * m);
+    return mix(wave_palette_pick(i, p), wave_palette_pick(j, p), m);
+}
+
+static inline WaveField wave_field_at(WaveData d, float2 p) {
+    float2 raw = p - float2(d.ox, d.oy);
+    float cs = cos(d.tilt);
+    float sn = sin(d.tilt);
+    float2 q = float2(cs * raw.x + sn * raw.y, -sn * raw.x + cs * raw.y);
+    float mx = q.x * d.squash;
+    float2 v = float2(max(fabs(mx) - d.spine, 0.0f), q.y);
+    float l = max(length(v), 1e-3f);
+    float2 grad = float2(v.x * sign(q.x) * d.squash, v.y) / l;
+    float g = max(length(grad), 1e-3f);
+    float bend;
+    if (d.ring > 0.5f) {
+        float a = atan2(q.y, q.x);
+        bend = 0.62f * sin(2.0f * a + d.time * 1.1f)
+             + 0.38f * sin(3.0f * a - d.time * 1.5f + 1.7f);
+    } else {
+        float s = mx * 0.0058f;
+        bend = 0.62f * sin(s + d.time * 1.1f)
+             + 0.38f * sin(s * 2.1f - d.time * 1.5f + 1.7f);
+    }
+    float2 n = grad / g;
+    WaveField o;
+    o.d = (l - d.radius) / g + d.swell * bend;
+    o.n = float2(cs * n.x - sn * n.y, sn * n.x + cs * n.y);
+    o.q = q;
+    o.raw = raw;
+    o.g = g;
+    return o;
+}
+
+static inline float wave_held_at(WaveData d, float2 p) {
+    if (d.hold <= 0.0f) return 1.0f;
+    return smoothstep(d.hold * 0.9f, d.hold * 1.8f, length(p - float2(d.ox, d.oy)));
+}
+
+static inline float wave_edge_sdf_box(float2 p, float2 half_size) {
+    float2 q = fabs(p) - half_size;
+    return length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f);
+}
+
+static inline float2 wave_perimeter_at(float2 p, float2 half_size, float r) {
+    float ex = max(half_size.x - r, 0.0f);
+    float ey = max(half_size.y - r, 0.0f);
+    float arc = 0.5f * WAVE_PI * r;
+    float P = 4.0f * (ex + ey + arc);
+    float ax = fabs(p.x);
+    float ay = fabs(p.y);
+    if (ax > ex && ay > ey) {
+        float2 v = p - float2(sign(p.x) * ex, sign(p.y) * ey);
+        float a;
+        float base;
+        if (p.x >= 0.0f && p.y < 0.0f) {
+            a = atan2(v.x, -v.y);
+            base = ex;
+        } else if (p.x >= 0.0f) {
+            a = atan2(v.y, v.x);
+            base = ex + arc + 2.0f * ey;
+        } else if (p.y >= 0.0f) {
+            a = atan2(-v.x, v.y);
+            base = 3.0f * ex + 2.0f * arc + 2.0f * ey;
+        } else {
+            a = atan2(-v.y, -v.x);
+            base = 3.0f * ex + 3.0f * arc + 4.0f * ey;
+        }
+        return float2(base + r * clamp(a, 0.0f, 0.5f * WAVE_PI), P);
+    }
+    bool side_hit = ax > ex ? true : (ay > ey ? false : (half_size.x - ax) < (half_size.y - ay));
+    if (side_hit) {
+        return float2(
+            p.x >= 0.0f
+                ? ex + arc + (p.y + ey)
+                : 3.0f * ex + 3.0f * arc + 2.0f * ey + (ey - p.y),
+            P
+        );
+    }
+    return float2(
+        p.y < 0.0f
+            ? (p.x >= 0.0f ? p.x : P + p.x)
+            : ex + 2.0f * arc + 2.0f * ey + (ex - p.x),
+        P
+    );
+}
+
+static inline float wave_lump_hash(float i, float a, float b) {
+    float v = sin(i * a + b) * 43758.5453f;
+    return v - floor(v);
+}
+
+static inline float wave_lump_term(float s, float P, float lx, float ly, float lz) {
+    float ds = s - lx;
+    ds -= P * floor(ds / P + 0.5f);
+    float k = ds / max(ly, 1e-3f);
+    return lz * exp(-k * k);
+}
+
+static inline float wave_rim_thickness(float s, float P, WaveData d) {
+    float t = 0.08f;
+    for (int i = 0; i < 7; i++) {
+        float fi = (float)i + d.seed;
+        float a = wave_lump_hash(fi, 12.9898f, 1.3f);
+        float b = wave_lump_hash(fi, 78.233f, 4.1f);
+        float c = wave_lump_hash(fi, 39.425f, 2.7f);
+        float centre = (P * ((float)i + 0.35f * a)) / 7.0f
+            + d.time * (-22.0f + 44.0f * b) * (1.0f + 2.0f * d.rim_pulse);
+        float len = (P / 7.0f) * (0.2f + 0.25f * c);
+        float breath = (0.25f + 0.3f * d.rim_pulse)
+            * sin(d.time * (1.1f + 1.2f * a) * (1.0f + d.rim_pulse) + (float)i * 2.4f);
+        float z = (0.2f + 2.6f * b) * (1.0f + breath);
+        t += wave_lump_term(s, P, centre, len, z);
+    }
+    return t / 1.0498f;
+}
+
+static inline float wave_scatter(float i, float step) {
+    float v = i * step;
+    return v - floor(v);
+}
+
+static inline float wave_particle_hash(float i, float n, float salt) {
+    float v = sin(i * 12.9898f + n * 78.233f + salt * 37.719f) * 43758.5453f;
+    return v - floor(v);
+}
+
+static inline WaveSpot wave_particle_at(float index, WaveData d, float4 source, float k) {
+    float is_ring = d.ring > 0.5f ? 1.0f : 0.0f;
+    bool sideways = is_ring < 0.5f && d.kind > 2.5f && d.kind < 4.5f;
+    float anticipation = is_ring > 0.5f ? 0.25f : 0.5f;
+    float particle_gap = is_ring > 0.5f ? 11.0f : 24.0f;
+    float particle_reach = is_ring > 0.5f ? 90.0f : 150.0f;
+    float particle_flight = is_ring > 0.5f ? 18.0f : 30.0f;
+    float spread = is_ring > 0.5f ? 0.64f : 1.0f;
+    float life_base = is_ring > 0.5f ? 3.93f : 2.19f;
+    float small = wave_scatter(index, 0.5497004779f);
+    float v754 = wave_scatter(index, 0.7548776662f);
+    float column = (v754 * 2.0f - 1.0f) * 0.92f;
+    float heading = v754 * 2.0f * WAVE_PI;
+    float pace = 0.35f + 0.72f * sqrt(wave_scatter(index, 0.8191725134f));
+    float drift = 15.0f + 50.0f * wave_scatter(index, 0.6710436067f);
+    float sway = 3.0f + 11.0f * wave_scatter(index, 0.4142135624f);
+    float sway_rate = 2.5f + 3.5f * wave_scatter(index, 0.7320508076f);
+    float twinkle_rate = 8.0f + 12.0f * wave_scatter(index, 0.2360679775f);
+    float phase = wave_scatter(index, 0.6180339887f) * 2.0f * WAVE_PI;
+    float life = life_base * (0.4f + 0.6f * wave_scatter(index, 0.6457513111f));
+    float particle_size = 1.8f / sqrt(k);
+    float size = particle_size * (0.55f + 0.45f * small * small);
+    float brightness = 0.3f + 0.7f * wave_scatter(index, 0.6055512755f);
+    float hop = 0.16f + 0.14f * wave_scatter(index, 0.1231056256f);
+    float hop_offset = wave_scatter(index, 0.472135955f);
+    float twinkle = 0.5f + 0.5f * sin(d.time * twinkle_rate + phase);
+    float glint = brightness * (0.7f + 0.3f * twinkle);
+    float mid_x = source.x + source.z * 0.5f;
+    float mid_y = source.y + source.w * 0.5f;
+    WaveSpot spot;
+    spot.pos = float2(0.0f);
+    spot.a = 0.0f;
+    spot.radius = max(size * 0.5f, 0.35f / max(k, 1e-4f));
+    if (d.launched <= 0.5f) {
+        if (is_ring > 0.5f) return spot; // gatherDots = 0 around a centre ring
+        float hops = d.time / hop + hop_offset;
+        float count = floor(hops);
+        float along = hops - count;
+        float hopping = wave_smooth(0.0f, 0.25f, along) * (1.0f - wave_smooth(0.55f, 1.0f, along));
+        float ending = 1.0f - wave_smooth(anticipation * 0.75f, anticipation, d.time);
+        float sparkle = wave_smooth(0.0f, max(anticipation, 0.001f) * 0.35f, d.time);
+        float a = sparkle * hopping * ending * glint;
+        float half_w = sideways ? source.w * 0.5f : source.z * 0.5f;
+        float face = sideways ? source.z * 0.5f : source.w * 0.5f;
+        float x = (wave_particle_hash(index, count, 1.0f) * 2.0f - 1.0f) * (half_w + 24.0f);
+        float nearest = particle_gap + particle_flight;
+        float away = nearest + max(particle_reach - nearest, 0.0f)
+            * wave_particle_hash(index, count, 2.0f);
+        float corner = min(source.z, source.w) * 0.5f;
+        float far = face + away;
+        float landing = min(max(x, -half_w + corner), half_w - corner);
+        float start_x = sideways ? mid_x + far : mid_x + x;
+        float start_y = sideways ? mid_y + x : mid_y - far;
+        float dx = (sideways ? mid_x + face : mid_x + landing) - start_x;
+        float dy = (sideways ? mid_y + landing : mid_y - face) - start_y;
+        float len = max(sqrt(dx * dx + dy * dy), 1.0f);
+        float travelled = particle_flight * along * along;
+        spot.pos = float2(start_x + (dx / len) * travelled, start_y + (dy / len) * travelled);
+        spot.a = a;
+        return spot;
+    }
+    float flying = max(d.time - anticipation, 0.0f);
+    float burning = 1.0f - wave_smooth(life * 0.55f, life, flying);
+    float a = burning * glint;
+    float swaying = sway * sin(sway_rate * flying + phase) * min(flying / 0.25f, 1.0f);
+    if (is_ring > 0.5f) {
+        float edge = min(source.z, source.w) * 0.5f;
+        float dist = edge + ((d.radius - edge) * pace + drift * flying) * spread;
+        float dx = cos(heading);
+        float dy = sin(heading);
+        spot.pos = float2(d.ox + dx * dist - dy * swaying, d.oy + dy * dist + dx * swaying);
+        spot.a = a;
+        return spot;
+    }
+    float start = min(source.z, source.w) * 0.5f;
+    float widening = 1.0f + 0.22f * d.moved * pace * spread;
+    float xx = ((column * (sideways ? source.w : source.z)) * 0.5f) * widening + swaying;
+    float h = (start + (d.radius - start) * pace * spread)
+        * (1.0f - 0.3f * column * column) + drift * flying * spread;
+    float cs = cos(d.tilt);
+    float sn = sin(d.tilt);
+    spot.pos = float2(d.ox + cs * xx + sn * h, d.oy + sn * xx - cs * h);
+    spot.a = a;
+    return spot;
+}
+
+fragment float4 fs_wave(
+    FullscreenVOut in            [[stage_in]],
+    constant WaveUniforms &wu    [[buffer(0)]]
+) {
+    float2 vp = max(wu.viewport.xy, float2(1.0f));
+    float dpr = max(wu.viewport.z, 1.0f);
+    float k = clamp(sqrt((vp.x * vp.y) / (393.0f * 852.0f)), 0.6f, 2.2f);
+    float2 size = vp / k;
+    WaveData d = wave_unpack(wu, k);
+    float2 pt = in.uv * vp;
+    float2 p = pt / k;
+    // Foundation's top/right sweeps flip the virtual page before evaluating the field.
+    if (d.kind > 0.5f && d.kind < 1.5f) p.y = size.y - p.y;
+    else if (d.kind > 3.5f && d.kind < 4.5f) p.x = size.x - p.x;
+    float4 source = float4(d.bx, d.by, d.bw, d.bh);
+    if (d.ring > 0.5f && !(d.bw > 0.0f && d.bh > 0.0f)) {
+        source = float4(size.x * 0.5f - 29.0f, size.y * 0.5f - 29.0f, 58.0f, 58.0f);
+    } else if (d.ring <= 0.5f && d.kind > 0.5f && d.kind < 2.5f) {
+        source = float4(24.0f, size.y - 20.0f, size.x - 48.0f, 40.0f);
+    } else if (d.ring <= 0.5f && d.kind > 2.5f && d.kind < 4.5f) {
+        source = float4(-20.0f, 24.0f, 40.0f, size.y - 48.0f);
+    }
+    float anticipation = d.ring > 0.5f ? 0.25f : 0.5f;
+    bool launched = d.launched > 0.5f;
+    float particle_life_base = d.ring > 0.5f ? 3.93f : 2.19f;
+    bool dots_active = d.time > 0.0f &&
+        (launched ? (d.time - anticipation) < particle_life_base : d.ring < 0.5f);
+    bool ring = d.ring > 0.5f;
+    float time = d.time;
+    float glow = d.glow;
+    float rim = d.rim;
+    float2 c = p - size * 0.5f;
+    float inset = max(-wave_edge_sdf_box(c, size * 0.5f), 0.0f);
+    float rim_width = d.rim_width;
+    float rim_uneven = d.rim_uneven;
+    float hair_w = d.hair_w;
+    bool near_edge = rim > 0.0f &&
+        inset < max(rim_width * 2.2f * (1.0f + 1.9f * rim_uneven), hair_w * 0.5f + 0.75f);
+
+    float3 rgb = float3(0.0f);
+    float over = 0.0f;
+    if (glow > 0.0f || near_edge) {
+        WaveField w = wave_field_at(d, p);
+        float held = wave_held_at(d, p);
+        float turn = atan2(w.q.y, w.q.x);
+        float along = w.q.x * 0.0068f;
+        float lobes = ring
+            ? 0.5f + 0.5f * sin(2.0f * turn + time * 1.4f) * cos(turn - time * 0.7f + 1.2f)
+            : 0.5f + 0.5f * sin(along * 1.3f + time * 1.4f) * cos(along * 0.6f - time * 0.7f + 1.2f);
+        float bandA = 0.0f;
+        if (glow > 0.0f && w.d < d.lead) {
+            if (w.d >= 0.0f) {
+                float kk = 1.0f - w.d / max(d.lead, 1e-3f);
+                bandA = kk * kk * kk * (kk * (kk * 6.0f - 15.0f) + 10.0f);
+            } else {
+                bandA = pow(1.0f - clamp(-w.d / max(d.tail * mix(0.6f, 1.3f, lobes), 1e-3f), 0.0f, 1.0f), 2.3f);
+            }
+            bandA *= glow * d.strength * mix(0.6f, 1.0f, exp(-inset / 140.0f)) * held;
+        }
+        float rimA = 0.0f;
+        float hairA = 0.0f;
+        float shimmer = 0.5f;
+        if (near_edge) {
+            float2 edge = wave_perimeter_at(c, size * 0.5f, 0.0f);
+            float thickness = 1.0f;
+            if (rim_uneven > 0.0f) {
+                thickness = max(1.0f + (wave_rim_thickness(edge.x, edge.y, d) - 1.0f) * rim_uneven, 0.04f);
+            }
+            float hk = inset / max(rim_width * thickness, 1e-3f);
+            float hug = exp(-hk * hk);
+            float reached = 1.0f - smoothstep(-d.lead * 0.7f, d.lead * 0.5f, w.d);
+            float kept = smoothstep(-d.rim_softness, d.rim_softness, w.d + (d.radius - d.clear) / w.g);
+            shimmer = 0.5f + 0.5f * sin(time * 3.4f - edge.x / max(edge.y, 1e-3f) * 4.0f * WAVE_PI);
+            rimA = hug * reached * kept * rim * mix(1.0f, 0.7f + 0.3f * shimmer, d.rim_pulse);
+            if (hair_w > 0.0f) {
+                float line = 1.0f - smoothstep(hair_w * 0.5f, hair_w * 0.5f + 0.75f, inset);
+                float hair_kept = smoothstep(-d.rim_softness, d.rim_softness,
+                    w.d + (d.radius - d.hair_clear) / w.g);
+                hairA = line * reached * hair_kept * rim * d.hair_o
+                    * mix(0.5f, 1.0f, smoothstep(0.1f, 1.5f, thickness))
+                    * mix(1.0f, 0.55f + 0.45f * shimmer, d.rim_pulse);
+            }
+        }
+        float a = 1.0f - (1.0f - bandA) * (1.0f - rimA);
+        float total = 1.0f - (1.0f - a) * (1.0f - hairA);
+        if (total > 0.0005f) {
+            float aroundA = atan2(c.y / size.y, c.x / size.x);
+            float flow = 0.62f
+                + (ring ? turn / (2.0f * WAVE_PI) : along * 0.2f)
+                + time * 0.13f + w.d * 0.0015f
+                + (ring ? 0.0f : 0.05f * sin(w.q.y * 0.009f + time));
+            WavePal pal = wave_make_palette(d);
+            float3 lab = wave_palette_at(flow, pal);
+            float da = (w.d - 30.0f) / 50.0f;
+            float db = (w.d + 84.0f) / 72.0f;
+            lab = mix(lab, pal.ahead, 0.5f * exp(-da * da));
+            lab = mix(lab, pal.behind, 0.5f * exp(-db * db));
+            lab.y *= 1.22f;
+            lab.z *= 1.22f;
+            float dr = (w.d + 8.0f) / 26.0f;
+            lab = mix(lab, float3(0.99f, 0.0f, 0.0f), 0.7f * (1.0f - d.light) * exp(-dr * dr));
+            float3 rim_lab = wave_palette_at(
+                aroundA / (2.0f * WAVE_PI) + time * (0.12f + 0.25f * d.rim_pulse) + inset * 0.0012f,
+                pal
+            );
+            rim_lab.y *= 1.1f;
+            rim_lab.z *= 1.1f;
+            lab = mix(lab, rim_lab, rimA / (rimA + bandA + 1e-4f));
+            rgb = wave_oklab_to_srgb(lab);
+            if (hairA > 0.0f) {
+                float3 hair = mix(
+                    wave_oklab_to_srgb(rim_lab),
+                    mix(float3(1.0f), float3(0.05f), d.light),
+                    d.hair_white * (0.5f + 0.5f * shimmer)
+                );
+                rgb = (rgb * a * (1.0f - hairA) + hair * hairA) / max(total, 1e-4f);
+            }
+            float noise = wave_dither(in.pos.xy) * 2.0f / 255.0f;
+            over = clamp(total + noise, 0.0f, 1.0f);
+            rgb = clamp(rgb + noise, 0.0f, 1.0f);
+        }
+    }
+
+    if (dots_active) {
+        float3 dot_color = d.light > 0.5f ? float3(13.0f / 255.0f) : float3(1.0f);
+        float aa = 1.0f / (k * dpr);
+        // Simplification: the shader draws the first 32 of the model's 64/89 dots
+        // (glassWaveModel.makeGlassWaveParticles) instead of a separate per-frame dot pass.
+        for (int j = 0; j < 32; j++) {
+            float index = (float)j + 1.0f;
+            WaveSpot sp = wave_particle_at(index, d, source, k);
+            float pa = clamp(sp.a, 0.0f, 1.0f);
+            if (pa <= 0.002f) continue;
+            float dist = length(p - sp.pos);
+            float cov = clamp((sp.radius - dist) / max(aa, 1e-4f) + 0.5f, 0.0f, 1.0f);
+            float alpha = pa * cov;
+            if (alpha > 0.0005f) {
+                float new_over = alpha + over * (1.0f - alpha);
+                if (new_over > 1e-6f) {
+                    rgb = (dot_color * alpha + rgb * over * (1.0f - alpha)) / new_over;
+                }
+                over = new_over;
+            }
+        }
+    }
+    if (over <= 0.0005f) return float4(0.0f);
+    float3 srgb = clamp(rgb, float3(0.0f), float3(1.0f));
+    if (wu.viewport.w > 0.5f) {
+        // Encoded (UNORM) target: host blending expects sRGB premultiplied output.
+        return float4(srgb * over, over);
+    }
+    return float4(wave_srgb_to_linear(srgb) * over, over);
+}
 
 static inline float4 gather_page_level(
     texture2d<float> t0, texture2d<float> t1, texture2d<float> t2,
