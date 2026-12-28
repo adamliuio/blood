@@ -11,6 +11,8 @@ pub const REQ_SNAPSHOT: u32 = 4u32
 /// Request bit reporting an active `View.on_drag` gesture on `Surface.window`
 /// (bit 3 / `8u32` is reserved for host key-handled replies).
 pub const REQ_DRAGGING: u32 = 16u32
+/// Request bit asking the host for one light selection haptic (`Effect.Haptic`).
+pub const REQ_HAPTIC: u32 = 32u32
 
 /// Host wire event reporting that UIKit moved the active `UITextField`'s UTF-16
 /// selection (`a` = start UTF-16 offset, `b` = end UTF-16 offset).
@@ -55,6 +57,7 @@ pub fn Surface.text_scale<Msg>(s: Surface<Msg>) -> f32 { s.window.text_scale }
 /// surface theme and `is_dark`, and `EV_TEXT_SCALE` updates the scene font scale. Other events
 /// go to [[ui.ios.route]]. Apps opt into both by calling this instead of `ui.ios.route`.
 pub fn Surface.route<A: ui.App<Msg>, Msg: std.Clone>(mut s: Surface<Msg>, mut app: A, ev: ui.engine.HostEvent) {
+    s.window.haptic = false
     if ev.kind == ui.EV_APPEARANCE {
         s.appearance_dark = ev.a != 0
         let changed = match s.shell.core.theme {
@@ -186,6 +189,7 @@ pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, e
         return
     }
     if ev.kind == ui.EV_APPEARANCE { return }
+    w.haptic = false
     if !ui.engine.route_event_tick(ev, mut w, mut app) { return }
     if ev.kind == EV_SELECT { select_utf16(mut w, ev.a, ev.b); return }
     // EV_BLUR decodes to Input.Cancel below; clear_held_touch preserves grip while captured/pressed.
@@ -236,6 +240,7 @@ pub fn route_with<A, Msg: std.Clone + std.Storable>(
         return
     }
     if ev.kind == ui.EV_APPEARANCE { return }
+    w.haptic = false
     if !ui.engine.route_event_tick_with(ev, mut w, mut app, draw, on) { return }
     if ev.kind == EV_SELECT { select_utf16(mut w, ev.a, ev.b); return }
     // EV_BLUR decodes to Input.Cancel below; clear_held_touch preserves grip while captured/pressed.
@@ -554,5 +559,6 @@ pub fn Surface.requests<Msg>(s: Surface<Msg>, editor_bytes: u32, dirty: bool) ->
     if editor_bytes > 0u32 { flags = flags | REQ_WANTS_KEYBOARD | (editor_bytes << 8) }
     if dirty { flags = flags | REQ_SNAPSHOT }
     if s.window.is_dragging() { flags = flags | REQ_DRAGGING }
+    if s.window.haptic { flags = flags | REQ_HAPTIC }
     flags
 }

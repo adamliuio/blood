@@ -11,6 +11,7 @@ priv enum ReproMsg {
     Edited
     EditedTop
     FocusField(ui.Id)
+    Haptic
 }
 
 priv struct ReproApp {
@@ -45,8 +46,16 @@ priv fn repro_on(mut s: ReproApp, move msg: ReproMsg, move cmds: ui.Cmds<ReproMs
         .Edited => ()
         .EditedTop => ()
         .FocusField(id) => { cmds.focus(id) }
+        .Haptic => { cmds.haptic() }
     }
     cmds
+}
+
+impl ui.App<ReproMsg> for ReproApp {
+    fn draw(s: ReproApp, mut v: ui.View<ReproMsg>) { repro_draw(s, mut v) }
+    fn on(mut s: ReproApp, msg: ReproMsg, mut cmds: ui.Cmds<ReproMsg>) {
+        cmds = repro_on(mut s, move msg, move cmds)
+    }
 }
 
 priv fn wire(kind: u32, pt_x: f32, pt_y: f32, t_ns: u64) -> ui.engine.HostEvent {
@@ -134,6 +143,40 @@ test "REQ_DRAGGING (bit 4 = 16) tracks slider and vertical View.on_drag while no
         ui.ios.route_with(mut surf.window, mut app, wire(ui.engine.EV_SCROLL, 0.0, 0.0, 115u64), repro_draw, repro_on)
         assert surf.window.eph.press.is_none()
         assert app.clicks == 0u64
+    }
+}
+
+test "Effect.Haptic reports REQ_HAPTIC once and the next routed event clears it" {
+    provide { ui.WindowHost } {
+        let app = ReproApp {}
+        let surf = ui.ios.Surface.new<ReproMsg>(256u64, .Light)
+        surf.window.prefer(.Instant)
+        ui.ios.route_with(mut surf.window, mut app, wire(ui.engine.EV_RESIZE, 390.0, 800.0, 10u64), repro_draw, repro_on)
+        surf.frame_with(app, 0u64, repro_draw)
+        assert ui.ios.REQ_HAPTIC == 32u32
+        assert (ui.ios.REQ_HAPTIC & (ui.ios.REQ_DRAGGING | 8u32)) == 0u32
+        assert (surf.requests(0u32, false) & ui.ios.REQ_HAPTIC) == 0u32
+
+        // A dispatched update that calls cmds.haptic() reports the bit on the next request read.
+        ui.dispatch_with(mut surf.window, mut app, ReproMsg.Haptic, repro_draw, repro_on)
+        assert (surf.requests(0u32, false) & ui.ios.REQ_HAPTIC) == ui.ios.REQ_HAPTIC
+
+        // The next routed event clears the pending haptic (and does not re-report it).
+        ui.ios.route_with(mut surf.window, mut app, wire(ui.engine.EV_MOVE, 10.0, 10.0, 20u64), repro_draw, repro_on)
+        assert (surf.requests(0u32, false) & ui.ios.REQ_HAPTIC) == 0u32
+
+        // A routed tap whose handler calls cmds.haptic() reports it in the same turn.
+        let (bx, by) = center_of(surf.window, ui.key("list").child("btn"))
+        app.clicks = 0u64
+        ui.ios.route_with(mut surf.window, mut app, wire(ui.engine.EV_DOWN, bx, by, 30u64), repro_draw, repro_on)
+        // Route a tap on a second button-like path: dispatch Haptic through input, then release.
+        ui.ios.route_with(mut surf.window, mut app, wire(ui.engine.EV_UP, bx, by, 40u64), repro_draw, repro_on)
+        assert app.clicks == 1u64
+        ui.dispatch_with(mut surf.window, mut app, ReproMsg.Haptic, repro_draw, repro_on)
+        assert (surf.requests(0u32, false) & ui.ios.REQ_HAPTIC) == ui.ios.REQ_HAPTIC
+        // Surface.route clears it even for an appearance-only event.
+        ui.ios.Surface.route(mut surf, mut app, ui.engine.HostEvent { kind: ui.EV_APPEARANCE, mods: 0u32, a: 0, b: 0, t_ns: 50u64 })
+        assert (surf.requests(0u32, false) & ui.ios.REQ_HAPTIC) == 0u32
     }
 }
 
@@ -484,6 +527,10 @@ typedef NS_ENUM(NSInteger, UIUserInterfaceStyle) {
 - (instancetype)initWithNibName:(NSString *)nib bundle:(NSBundle *)bundle;
 - (void)viewDidLoad;
 @end
+@interface UISelectionFeedbackGenerator : NSObject
+- (void)prepare;
+- (void)selectionChanged;
+@end
 "#
         std.sys.write_text(uikit_h, stub_h)?
 
@@ -630,6 +677,11 @@ static CGFloat g_test_scaled_pt = 13.0;
 + (StubCADisplayLink *)displayLinkWithTarget:(id)t selector:(SEL)s { (void)t; (void)s; return [self new]; }
 - (void)addToRunLoop:(NSRunLoop *)r forMode:(NSRunLoopMode)m { (void)r; (void)m; }
 - (void)invalidate {}
+@end
+static int g_haptic_ticks = 0;
+@implementation UISelectionFeedbackGenerator
+- (void)prepare {}
+- (void)selectionChanged { g_haptic_ticks++; }
 @end
 @implementation UIViewController
 - (instancetype)initWithNibName:(NSString *)n bundle:(NSBundle *)b {
@@ -1019,6 +1071,15 @@ int main(void) {
         assert(g_ev_count == 0);
         // Keep s alive under ARC so the weak container was non-nil during the stale activation.
         assert(button_element.accessibilityContainer == s);
+
+        // REQ_HAPTIC (bit 5) fires one selection feedback tick per event return.
+        g_haptic_ticks = 0;
+        g_next_requests = 32u;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(g_haptic_ticks == 1);
+        g_next_requests = 0;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(g_haptic_ticks == 1);
 
         printf("bvc_runtime_test: ok\n");
         return 0;

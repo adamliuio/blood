@@ -173,6 +173,9 @@ pub struct Scene<Msg> {
     pub platform_editor_drawn: ui.Id = ui.Id.none()
     /// Set when an effect asked to enter or leave full screen; the next step hands it to the shell.
     fullscreen: bool
+    /// Set when an effect asked for a haptic tick; the host reads it via its request bits and
+    /// the next routed event clears it.
+    pub haptic: bool = false
     /// Field clipboard last written by Cmd+C/Cmd+X and read by Cmd+V.
     clipboard: str
     /// True after a local copy/cut until the next sync_field_clipboard_out flush attempt (not retried on failure without a host change counter).
@@ -280,6 +283,7 @@ pub fn Scene.open_in<Msg>(window: u64, cap: u64, vw: f32, vh: f32) -> Scene<Msg>
         frames: 0
         quit: false
         fullscreen: false
+        haptic: false
         clipboard: ""
         sidecars: ui.engine.SidecarCaps.for_cap(cap)
     }
@@ -1811,6 +1815,7 @@ priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>, timin
             w.input_down_passed.clear()
         }
         ui.Effect.Fullscreen => { w.fullscreen = !w.fullscreen }
+        ui.Effect.Haptic => { w.haptic = true }
         ui.Effect.Authority(change) => {
             if ui.engine.authorize(mut w, change) { w.live_routes_hash = std.hash.mix64(w.live_routes_hash ^ 1u64) }
             validate_pending_focus(mut w)

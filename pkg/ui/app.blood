@@ -3,8 +3,8 @@
 ///
 /// Covers [[Effect]], [[Effect.map]], [[Cmds]], [[Cmds.new]], [[Cmds.len]], [[Cmds.is_empty]],
 /// [[Cmds.push]], [[Cmds.pop]], [[Cmds.send]], [[Cmds.after]], [[Cmds.focus]], [[Cmds.animate]],
-/// [[Cmds.quit]], [[Cmds.fullscreen]], [[Cmds.scope]], [[Cmds.set_enabled]], [[Cmds.revoke]],
-/// [[Cmds.retire]].
+/// [[Cmds.quit]], [[Cmds.fullscreen]], [[Cmds.haptic]], [[Cmds.scope]], [[Cmds.set_enabled]],
+/// [[Cmds.revoke]], [[Cmds.retire]].
 namespace ui
 
 /// One effect requested by `update`.
@@ -21,6 +21,8 @@ pub enum Effect<Msg> {
     Quit,
     /// Take the window into full screen, or back out of it.
     Fullscreen,
+    /// Ask the host for one light selection haptic tick (hosts without haptics ignore it).
+    Haptic,
     Authority { change: ui.engine.AuthorityChange },
 }
 
@@ -34,6 +36,7 @@ pub fn Effect.map<Msg, Out>(move e: ui.Effect<Msg>, wrap: |move Msg| -> Out) -> 
         .Animate { key, prop, to, token } => return .Animate { key, prop, to, token }
         .Quit => return .Quit
         .Fullscreen => return .Fullscreen
+        .Haptic => return .Haptic
         .Authority { change } => return .Authority { change }
     }
     let mapped = wrap(move payload)
@@ -119,6 +122,12 @@ pub fn Cmds.fullscreen<Msg>(mut c: ui.Cmds<Msg>) {
     c.items.push(ui.Effect<Msg>.Fullscreen)
 }
 
+/// Ask the host for one light selection haptic tick (mobile hosts fire a selection/clock-tick
+/// feedback on the next request read; hosts without haptics ignore it).
+pub fn Cmds.haptic<Msg>(mut c: ui.Cmds<Msg>) {
+    c.items.push(ui.Effect<Msg>.Haptic)
+}
+
 /// Run `body` with a child command sink and append its effects to `c` in exact FIFO order,
 /// mapping `Send` and `After` payloads through `wrap`. Allocates nothing when `body` emits
 /// no commands. Returns whatever `body` returns (in non-tail positions without an expected type
@@ -142,6 +151,7 @@ pub fn Cmds.scope<Msg, Child, R>(mut c: ui.Cmds<Msg>, wrap: |move Child| -> Msg,
                 .Animate { key, prop, to, token } => { c.items.push(.Animate { key, prop, to, token }); continue }
                 .Quit => { c.items.push(.Quit); continue }
                 .Fullscreen => { c.items.push(.Fullscreen); continue }
+                .Haptic => { c.items.push(.Haptic); continue }
                 .Authority { change } => { c.items.push(.Authority { change }); continue }
             }
             let mapped = wrap(move payload)

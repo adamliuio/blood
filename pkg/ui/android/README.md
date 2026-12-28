@@ -184,6 +184,8 @@ the bit clear elsewhere so the enclosing list can scroll.
 
 `Surface.requests` reports an active `View.on_drag` gesture (such as `ui.kit.slider`) in `REQ_DRAGGING` (`BLOOD_ANDROID_REQ_DRAGGING`). When that bit is set on press, sideways movement past touch slop stays with the control as `EV_MOVE` / `EV_UP`, while vertical movement still scrolls the enclosing list. Touch-down on a plain text field defers focus until release so starting a scroll on a field never focuses it or opens the soft keyboard.
 
+An app that pushes `cmds.haptic()` (`ui.Effect.Haptic`) gets one light selection tick: `Surface.requests` reports `REQ_HAPTIC` (`BLOOD_ANDROID_REQ_HAPTIC`) for that turn, and `BloodView` calls `performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)`. The next routed event clears the pending request, so a haptic is never replayed by later frames.
+
 ## Keys and Back
 
 Arrow keys, Enter, Tab, Escape and Backspace reach the app from a keyboard, a TV remote or a gamepad. A remote's select button (`AKEYCODE_DPAD_CENTER`) and a gamepad's A button arrive as Enter, so they press whatever the arrows focused.

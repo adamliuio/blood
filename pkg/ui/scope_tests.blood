@@ -107,6 +107,10 @@ test "maps effects across all variants with non-Copy heap payloads" {
     let e_full: ui.Effect<ParentMsg> = raw_full.map(|move m| ParentMsg.A(move m))
     assert e_full is .Fullscreen
 
+    let raw_haptic: ui.Effect<ChildMsg> = .Haptic
+    let e_haptic: ui.Effect<ParentMsg> = raw_haptic.map(|move m| ParentMsg.A(move m))
+    assert e_haptic is .Haptic
+
     let e_auth: ui.Effect<ParentMsg> = ui.Effect<ChildMsg>.Authority { change: .Revoke { id: target } }
         .map(|move m| ParentMsg.A(move m))
     assert e_auth is .Authority { change: .Revoke { id } } && id == target

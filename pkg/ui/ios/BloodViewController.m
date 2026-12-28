@@ -9,7 +9,7 @@ enum { Tick = 1, Resize, Move, Down, Up, Scroll, Key };
 // ui.ios.EV_SELECT: UTF-16 selection ends in a and b.
 enum { Select = 256 };
 // Bit 3 (8) is reserved for host key-handled replies.
-enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4, Dragging = 16 };
+enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4, Dragging = 16, Haptic = 32 };
 
 @interface BloodSurface : UIView <UITextFieldDelegate>
 @property(nonatomic) uint64_t handle;
@@ -404,6 +404,11 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     _inFlight = NO;
     if (blood_last_trap_code()) { NSLog(@"Blood frame failed: %s", blood_last_trap_msg()); _link.paused = YES; return NO; }
     _link.paused = !_retry && !(requests & WantsFrame);
+    if (requests & Haptic) {
+        UISelectionFeedbackGenerator *fb = [[UISelectionFeedbackGenerator alloc] init];
+        [fb prepare];
+        [fb selectionChanged];
+    }
     if (kind == Down && _finger) _controlDrag = (requests & Dragging) != 0;
     else if (!_finger) _controlDrag = NO;
     if (requests & Snapshot) {

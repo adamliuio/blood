@@ -27,6 +27,9 @@ pub const REQ_HANDLED: u32 = 8u32
 /// Request bit reporting an active `View.on_drag` gesture on `Surface.window`
 /// (matching `ui.ios.REQ_DRAGGING`).
 pub const REQ_DRAGGING: u32 = ui.ios.REQ_DRAGGING
+/// Request bit asking the host for one light selection haptic (`Effect.Haptic`, matching
+/// `ui.ios.REQ_HAPTIC`).
+pub const REQ_HAPTIC: u32 = ui.ios.REQ_HAPTIC
 /// Maximum UTF-8 byte budget packed into the upper 24 bits of `Surface.requests`.
 pub const MAX_EDITOR_BYTES: u32 = 0xFF_FFFFu32
 /// Maximum physical-pixel width of one emitted `TextRun` (half of
@@ -213,6 +216,7 @@ priv fn note_display_rate<Msg>(mut w: ui.Scene<Msg>, ev: ui.engine.HostEvent) {
 /// Route one host wire event into the scene, cancelling active presses/drags on
 /// resize or scroll and ignoring out-of-order `EV_TICK` timestamps.
 pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.engine.HostEvent) {
+    w.haptic = false
     if ev.kind == EV_DISPLAY_RATE {
         note_display_rate(mut w, ev)
         return
