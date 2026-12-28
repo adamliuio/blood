@@ -13,7 +13,10 @@
 // `*_UNORM` with an `*_SRGB` view via `VK_KHR_swapchain_mutable_format` and
 // `VK_KHR_image_format_list`) are unavailable. `present` visits each (layer, draw_band)
 // in ascending order, drawing quads, triangles, images, strokes, icons and text
-// with rounded clipping and swapchain `preTransform` rotation.
+// with rounded clipping and swapchain `preTransform` rotation into an offscreen
+// sampled scene image that is copied to the swapchain at frame end. Bands with
+// real-material glass quads capture/blur the scene and draw them with the Liquid
+// Glass pipeline; kind-6 optics companions are skipped and never drawn.
 #pragma once
 
 #include <jni.h>

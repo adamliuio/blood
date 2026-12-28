@@ -3607,15 +3607,72 @@ static VKAPI_ATTR void VKAPI_CALL stub_CmdSetScissor(
     g_sc_count++;
 }
 
+static VkPipeline g_last_bound_pipeline = VK_NULL_HANDLE;
+static int g_bind_pipeline_calls = 0;
+static VkPipeline g_bound_log[128];
+static int g_bound_log_count = 0;
+static int g_glass_push_calls = 0;
+static VkGlassPushConstants g_last_glass_pc;
+static int g_blur_push_calls = 0;
+static VkBlurPushConstants g_last_blur_pc;
+static int g_draw_log_count = 0;
+static uint32_t g_draw_log_vertices[64];
+static uint32_t g_draw_log_first[64];
+static uint32_t g_draw_log_instances[64];
+
 static VKAPI_ATTR void VKAPI_CALL stub_CmdBindPipeline(
     VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipeline pipe) {
-    (void)cmd; (void)bind_point; (void)pipe;
+    (void)cmd; (void)bind_point;
+    g_last_bound_pipeline = pipe;
+    g_bind_pipeline_calls++;
+    if (g_bound_log_count < 128) g_bound_log[g_bound_log_count++] = pipe;
 }
 
 static VKAPI_ATTR void VKAPI_CALL stub_CmdPushConstants(
     VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
     uint32_t offset, uint32_t size, const void *values) {
-    (void)cmd; (void)layout; (void)stages; (void)offset; (void)size; (void)values;
+    (void)cmd; (void)layout; (void)stages; (void)offset;
+    if (size == sizeof(VkGlassPushConstants) && values != NULL) {
+        memcpy(&g_last_glass_pc, values, sizeof(g_last_glass_pc));
+        g_glass_push_calls++;
+    } else if (stages == VK_SHADER_STAGE_FRAGMENT_BIT &&
+               size == sizeof(VkBlurPushConstants) && values != NULL) {
+        memcpy(&g_last_blur_pc, values, sizeof(g_last_blur_pc));
+        g_blur_push_calls++;
+    }
+}
+
+static int g_cmd_barrier_calls = 0;
+static int g_cmd_copy_image_calls = 0;
+static VkImage g_last_copy_src = VK_NULL_HANDLE;
+static VkImage g_last_copy_dst = VK_NULL_HANDLE;
+static VkExtent3D g_last_copy_extent = {0};
+static VkImage g_copy_log_src[16];
+static VkImage g_copy_log_dst[16];
+
+static VKAPI_ATTR void VKAPI_CALL stub_CmdPipelineBarrier(
+    VkCommandBuffer cmd, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
+    VkDependencyFlags dep, uint32_t memory_count, const VkMemoryBarrier *memory,
+    uint32_t buffer_count, const VkBufferMemoryBarrier *buffers,
+    uint32_t image_count, const VkImageMemoryBarrier *images) {
+    (void)cmd; (void)src_stage; (void)dst_stage; (void)dep;
+    (void)memory_count; (void)memory; (void)buffer_count; (void)buffers;
+    (void)image_count; (void)images;
+    g_cmd_barrier_calls++;
+}
+
+static VKAPI_ATTR void VKAPI_CALL stub_CmdCopyImage(
+    VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst,
+    VkImageLayout dst_layout, uint32_t region_count, const VkImageCopy *regions) {
+    (void)cmd; (void)src_layout; (void)dst_layout; (void)region_count;
+    if (g_cmd_copy_image_calls < 16) {
+        g_copy_log_src[g_cmd_copy_image_calls] = src;
+        g_copy_log_dst[g_cmd_copy_image_calls] = dst;
+    }
+    g_cmd_copy_image_calls++;
+    g_last_copy_src = src;
+    g_last_copy_dst = dst;
+    if (regions != NULL && region_count > 0u) g_last_copy_extent = regions[0].extent;
 }
 
 static VKAPI_ATTR void VKAPI_CALL stub_CmdBindVertexBuffers(
@@ -3665,7 +3722,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_CreateGraphicsPipelines(
     const VkAllocationCallbacks *alloc, VkPipeline *out) {
     (void)device; (void)cache; (void)count; (void)cis; (void)alloc;
     g_create_graphics_pipelines_calls++;
-    *out = FAKE_HANDLE(VkPipeline, 60u);
+    *out = FAKE_HANDLE(VkPipeline, 60u + (uintptr_t)g_create_graphics_pipelines_calls);
     return VK_SUCCESS;
 }
 
@@ -3686,15 +3743,23 @@ static VKAPI_ATTR void VKAPI_CALL stub_CmdBindDescriptorSets(
 static VKAPI_ATTR void VKAPI_CALL stub_CmdDraw(
     VkCommandBuffer cmd, uint32_t vertex_count, uint32_t instance_count,
     uint32_t first_vertex, uint32_t first_instance) {
-    (void)cmd; (void)first_vertex; (void)first_instance;
+    (void)cmd; (void)first_vertex;
     if (g_cmd_draw_calls < 8) {
         draw_first[g_cmd_draw_calls] = first_instance;
         draw_vertices[g_cmd_draw_calls] = vertex_count;
     }
+    if (g_draw_log_count < 64) {
+        g_draw_log_vertices[g_draw_log_count] = vertex_count;
+        g_draw_log_first[g_draw_log_count] = first_instance;
+        g_draw_log_instances[g_draw_log_count] = instance_count;
+    }
+    g_draw_log_count++;
     g_cmd_draw_calls++;
     g_last_draw_vertices = vertex_count;
     g_last_draw_instances = instance_count;
 }
+
+static VkImage g_swap_images[1];
 
 static void init_renderer(struct BloodAndroidRenderer *r) {
     memset(r, 0, sizeof(*r));
@@ -3717,10 +3782,17 @@ static void init_renderer(struct BloodAndroidRenderer *r) {
     g_views[0] = FAKE_HANDLE(VkImageView, 10u);
     g_sems[0] = FAKE_HANDLE(VkSemaphore, 11u);
     g_img_fences[0] = VK_NULL_HANDLE;
+    g_swap_images[0] = FAKE_HANDLE(VkImage, 12u);
     r->framebuffers = g_fbs;
     r->image_views = g_views;
     r->render_finished = g_sems;
     r->images_in_flight = g_img_fences;
+    r->swapchain_images = g_swap_images;
+    r->scene.image = FAKE_HANDLE(VkImage, 13u);
+    r->scene.view = FAKE_HANDLE(VkImageView, 14u);
+    r->scene.fb = FAKE_HANDLE(VkFramebuffer, 15u);
+    r->scene.size = r->extent;
+    r->scene.format = r->view_format;
     for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
         BloodVkFrame *f = &r->frames[i];
         f->cmd_pool = FAKE_HANDLE(VkCommandPool, 20u + i);
@@ -3751,6 +3823,8 @@ static void init_renderer(struct BloodAndroidRenderer *r) {
     r->vk.CmdBindVertexBuffers = stub_CmdBindVertexBuffers;
     r->vk.CmdBindDescriptorSets = stub_CmdBindDescriptorSets;
     r->vk.CmdDraw = stub_CmdDraw;
+    r->vk.CmdPipelineBarrier = stub_CmdPipelineBarrier;
+    r->vk.CmdCopyImage = stub_CmdCopyImage;
     r->vk.CreateRenderPass = stub_CreateRenderPass;
     r->vk.DestroyRenderPass = stub_DestroyRenderPass;
     r->vk.CreateShaderModule = stub_CreateShaderModule;
@@ -3954,7 +4028,8 @@ static int test_card(void) {
     CardMarkers unpacked = {0};
     VkQuadGpu tmp_dst[1];
     uint32_t tmp_counts[BLOOD_VK_TEXT_BUCKETS] = {0};
-    CHECK(vk_unpack_quads(tmp_dst, &sm, 1u, NULL, 0u, tmp_counts, &unpacked) == 0u);
+    CHECK(vk_unpack_quads(tmp_dst, &sm, 1u, NULL, 0u, tmp_counts, &unpacked,
+        NULL, 0u, NULL, NULL, NULL) == 0u);
     CHECK(unpacked.count == 1u && unpacked.items[0].kind == 0x53545200u);
     draws.cards.items[0] = sm;
     draws.cards.count = 1u;
@@ -4244,7 +4319,8 @@ static int test_multi_card(void) {
     };
     VkDraws ov_draws = {0};
     VkQuadGpu ov_dst[1];
-    CHECK(vk_unpack_quads(ov_dst, six, 6u, NULL, 0u, ov_draws.counts[RECT], &ov_draws.cards) == 0u);
+    CHECK(vk_unpack_quads(ov_dst, six, 6u, NULL, 0u, ov_draws.counts[RECT], &ov_draws.cards,
+        NULL, 0u, NULL, NULL, NULL) == 0u);
     CHECK(ov_draws.cards.count == 4u && ov_draws.cards.has_overflow);
     VkQuadGpu ov_q[2] = {
         { .rect = { 0, 0, 8, 8 }, .fill = { 0.8f, 0.4f, 0.2f, 1.0f } },
@@ -4592,6 +4668,710 @@ static int test_card_pixel_snap(void) {
     g_text_ok = saved_ok;
     g_text_device_lost = saved_lost;
     saw_icon = saved_saw;
+    return 0;
+}
+
+static void set_f16x4(void *dst, uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
+    const uint16_t v[4] = { a, b, c, d };
+    memcpy(dst, v, sizeof(v));
+}
+
+static QuadInst make_glass_companion(float blur, float thickness, bool overlay, uint32_t band) {
+    QuadInst c;
+    memset(&c, 0, sizeof(c));
+    c.kind = UI_KIND_GLASS_OPTICS;
+    c.flags = (overlay ? UI_FLAG_OVERLAY : 0u) | ((band & 0xFFu) << UI_FLAG_DRAW_BAND_SHIFT);
+    c.rect = (blood_f32x4){ blur, thickness, 1.2f, 0.01f };
+    c.clip = (blood_f32x4){ 1.5f, 0.6f, -0.8f, 0.5f };
+    set_f16x4(&c.radii, 0x3400u, 0x3C00u, 0x3A00u, 0x4000u);          // 0.25, 1.0, 0.75, 2.0
+    set_f16x4(&c.border, 0x3800u, 0x3000u, 0x3C00u, 0x3400u);         // 0.5, 0.125, 1.0, 0.25
+    set_f16x4(&c.fill, 0x3C00u, 0x3000u, 0x3800u, 0x3A00u);           // 1.0, 0.125, 0.5, 0.75
+    set_f16x4(&c.second_ink, 0x4800u, 0x4C00u, 0x3800u, 0x5000u);     // 8, 16, 0.5, 32
+    set_f16x4(&c.shadow, 0x4200u, 0x3400u, 0x3800u, 0x3A00u);         // 3.0, 0.25, 0.5, 0.75
+    return c;
+}
+
+static QuadInst make_glass_quad(bool overlay, uint32_t band, bool material) {
+    QuadInst q = make_valid_quad();
+    q.kind = UI_KIND_GLASS;
+    q.flags = (material ? UI_FLAG_GLASS_MATERIAL : 0u) | 1u /* squircle */ |
+              (overlay ? UI_FLAG_OVERLAY : 0u) | ((band & 0xFFu) << UI_FLAG_DRAW_BAND_SHIFT);
+    q.rect = (blood_f32x4){ 10.0f, 20.0f, 100.0f, 50.0f };
+    set_f16x4(&q.radii, 0x4800u, 0x4800u, 0x4C00u, 0x4C00u);          // 8, 8, 16, 16
+    set_f16x4(&q.fill, 0x3800u, 0x3000u, 0x3000u, 0x3C00u);           // premul tint lanes
+    return q;
+}
+
+static QuadInst make_band_quad(uint32_t band, bool overlay) {
+    QuadInst q = make_valid_quad();
+    q.flags = (overlay ? UI_FLAG_OVERLAY : 0u) | ((band & 0xFFu) << UI_FLAG_DRAW_BAND_SHIFT);
+    return q;
+}
+
+static int test_glass_parsing(void) {
+    VkQuadGpu dst[4];
+    uint32_t counts[BLOOD_VK_TEXT_BUCKETS] = {0};
+    uint8_t bands[BLOOD_VK_TEXT_BUCKETS] = {0};
+    float blur[BLOOD_VK_TEXT_BUCKETS] = {0};
+    VkGlassItem items[4];
+    uint32_t gn = 0u;
+    CardMarkers markers = {0};
+    QuadInst q[4] = {
+        make_band_quad(1u, false),
+        make_glass_companion(5.0f, 20.0f, false, 3u),
+        make_glass_quad(false, 3u, true),
+        make_band_quad(3u, false),
+    };
+    uint32_t n = vk_unpack_quads(dst, q, 4u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur);
+    CHECK(n == 3u && gn == 1u);
+    CHECK(counts[1] == 1u && counts[3] == 2u);
+    CHECK(bands[3] == 1u && bands[1] == 0u && bands[2] == 0u);
+    CHECK(blur[3] == 5.0f && blur[1] == 0.0f);
+    CHECK(items[0].quad == 1u);
+    CHECK(dst[0].pad[0] == 0u && dst[2].pad[0] == 0u);
+    CHECK(dst[1].pad[0] == 1u && dst[1].meta[0] == UI_KIND_GLASS);
+    CHECK((dst[1].meta[1] & UI_FLAG_GLASS_MATERIAL) != 0u);
+    CHECK((dst[1].meta[1] & 1u) != 0u);
+    CHECK(dst[1].radii[0] == 8.0f && dst[1].radii[3] == 16.0f);
+    CHECK(dst[1].fill[0] == 0.5f && dst[1].fill[3] == 1.0f);
+    CHECK(items[0].opt[0][0] == 5.0f && items[0].opt[0][1] == 20.0f);
+    CHECK(fabsf(items[0].opt[0][2] - 1.2f) < 1e-6f && fabsf(items[0].opt[0][3] - 0.01f) < 1e-6f);
+    CHECK(items[0].opt[1][0] == 1.5f && items[0].opt[1][1] == 0.6f &&
+          items[0].opt[1][2] == -0.8f && items[0].opt[1][3] == 0.5f);
+    CHECK(items[0].opt[2][0] == 0.25f && items[0].opt[2][1] == 1.0f &&
+          items[0].opt[2][2] == 0.75f && items[0].opt[2][3] == 2.0f);
+    CHECK(items[0].opt[3][0] == 0.5f && items[0].opt[3][1] == 0.125f &&
+          items[0].opt[3][2] == 1.0f && items[0].opt[3][3] == 0.25f);
+    CHECK(items[0].opt[4][0] == 1.0f && items[0].opt[4][1] == 0.125f &&
+          items[0].opt[4][2] == 0.5f && items[0].opt[4][3] == 0.75f);
+    CHECK(items[0].opt[5][0] == 8.0f && items[0].opt[5][1] == 16.0f &&
+          items[0].opt[5][2] == 0.5f && items[0].opt[5][3] == 32.0f);
+    CHECK(items[0].opt[6][0] == 3.0f && items[0].opt[6][1] == 0.25f &&
+          items[0].opt[6][2] == 0.5f && items[0].opt[6][3] == 0.75f);
+    CHECK(markers.count == 0u);
+
+    // Companion alone draws nothing and never marks a glass band.
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    memset(blur, 0, sizeof(blur));
+    gn = 0u;
+    QuadInst lone = make_glass_companion(5.0f, 20.0f, false, 3u);
+    CHECK(vk_unpack_quads(dst, &lone, 1u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur) == 0u);
+    CHECK(gn == 0u && bands[3] == 0u && counts[3] == 0u);
+
+    // Material glass without a companion falls back to the legacy quad path.
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    gn = 0u;
+    QuadInst orphan = make_glass_quad(false, 3u, true);
+    CHECK(vk_unpack_quads(dst, &orphan, 1u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur) == 1u);
+    CHECK(gn == 0u && dst[0].pad[0] == 0u && bands[3] == 0u && counts[3] == 1u);
+
+    // Companion + non-glass quad consumes the companion without creating glass.
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    gn = 0u;
+    QuadInst pair_normal[2] = {
+        make_glass_companion(5.0f, 20.0f, false, 3u), make_band_quad(3u, false),
+    };
+    CHECK(vk_unpack_quads(dst, pair_normal, 2u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur) == 1u);
+    CHECK(gn == 0u && dst[0].pad[0] == 0u && bands[3] == 0u);
+
+    // Missing material bit: companion is skipped and the quad stays legacy.
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    gn = 0u;
+    QuadInst no_bit[2] = {
+        make_glass_companion(5.0f, 20.0f, false, 3u), make_glass_quad(false, 3u, false),
+    };
+    CHECK(vk_unpack_quads(dst, no_bit, 2u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur) == 1u);
+    CHECK(gn == 0u && dst[0].pad[0] == 0u && bands[3] == 0u);
+
+    // Overlay band keys at 256 + band, and multiple glass quads share the max blur.
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    memset(blur, 0, sizeof(blur));
+    gn = 0u;
+    QuadInst overlay_pair[2] = {
+        make_glass_companion(7.0f, 10.0f, true, 4u),
+        make_glass_quad(true, 4u, true),
+    };
+    CHECK(vk_unpack_quads(dst, overlay_pair, 2u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur) == 1u);
+    CHECK(gn == 1u && bands[256u + 4u] == 1u && bands[4u] == 0u && blur[256u + 4u] == 7.0f);
+    CHECK(items[0].quad == 0u && dst[0].pad[0] == 1u);
+
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    memset(blur, 0, sizeof(blur));
+    gn = 0u;
+    QuadInst two[4] = {
+        make_glass_companion(2.0f, 10.0f, false, 2u),
+        make_glass_quad(false, 2u, true),
+        make_glass_companion(9.0f, 12.0f, false, 2u),
+        make_glass_quad(false, 2u, true),
+    };
+    CHECK(vk_unpack_quads(dst, two, 4u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur) == 2u);
+    CHECK(gn == 2u && items[0].quad == 0u && items[1].quad == 1u);
+    CHECK(dst[0].pad[0] == 1u && dst[1].pad[0] == 2u);
+    CHECK(blur[2] == 9.0f && counts[2] == 2u);
+
+    // Clip slot on the glass quad resolves into the shared GPU clip lanes.
+    ClipRect clip = { .rect = { 2.0f, 3.0f, 50.0f, 40.0f }, .radii = { 4.0f, 5.0f, 6.0f, 7.0f } };
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    memset(blur, 0, sizeof(blur));
+    gn = 0u;
+    QuadInst clipped[2] = {
+        make_glass_companion(3.0f, 12.0f, false, 2u), make_glass_quad(false, 2u, true),
+    };
+    clipped[1].flags |= UI_FLAG_CLIP_INDEX;
+    CHECK(vk_unpack_quads(dst, clipped, 2u, &clip, 1u, counts, &markers,
+        items, 4u, &gn, bands, blur) == 1u);
+    CHECK(gn == 1u && dst[0].pad[0] == 1u);
+    CHECK(dst[0].clip[0] == 2.0f && dst[0].clip[2] == 50.0f &&
+          dst[0].clip_radii[0] == 4.0f && dst[0].clip_radii[3] == 7.0f);
+
+    // Non-finite/negative f32 companion lanes sanitize to safe defaults.
+    QuadInst bad = make_glass_companion(NAN, -5.0f, false, 1u);
+    bad.rect = (blood_f32x4){ NAN, -5.0f, NAN, -1.0f };
+    float opt[7][4];
+    vk_unpack_glass_optics(&bad, opt);
+    CHECK(opt[0][0] == 0.0f && opt[0][1] == 0.0f && opt[0][2] == 1.0f && opt[0][3] == 0.0f);
+    return 0;
+}
+
+static int test_glass_helpers(void) {
+    VkExtent2D e;
+    vk_glass_blur_extent((VkExtent2D){ 64u, 64u }, &e);
+    CHECK(e.width == 32u && e.height == 32u);
+    vk_glass_blur_extent((VkExtent2D){ 65u, 33u }, &e);
+    CHECK(e.width == 33u && e.height == 17u);
+    vk_glass_blur_extent((VkExtent2D){ 1u, 1u }, &e);
+    CHECK(e.width == 1u && e.height == 1u);
+    vk_glass_blur_extent((VkExtent2D){ 0u, 0u }, &e);
+    CHECK(e.width == 1u && e.height == 1u);
+    vk_glass_blur_extent((VkExtent2D){ 1920u, 1080u }, &e);
+    CHECK(e.width == 960u && e.height == 540u);
+
+    uint32_t iters = 0u;
+    float sigma = 0.0f, step = 0.0f;
+    vk_glass_blur_params(0.0f, 1.0f, &iters, &sigma, &step);
+    CHECK(iters == 0u && sigma == 0.0f && step == 1.0f);
+    vk_glass_blur_params(0.0005f, 2.0f, &iters, &sigma, &step);
+    CHECK(iters == 0u);
+    vk_glass_blur_params(2.0f, 1.0f, &iters, &sigma, &step);
+    CHECK(iters == 1u && fabsf(sigma - 1.0f) < 1e-6f && step == 1.0f);
+    vk_glass_blur_params(8.0f, 1.0f, &iters, &sigma, &step);
+    CHECK(iters == 1u && fabsf(sigma - 4.0f) < 1e-6f && fabsf(step - 1.5f) < 1e-6f);
+    vk_glass_blur_params(9.0f, 1.0f, &iters, &sigma, &step);
+    CHECK(iters == 2u && fabsf(sigma - 4.5f / 1.41421356f) < 1e-5f);
+    vk_glass_blur_params(14.0f, 2.625f, &iters, &sigma, &step);
+    CHECK(iters == 4u && fabsf(sigma - 18.375f * 0.5f) < 1e-5f &&
+          fabsf(step - (18.375f * 0.5f * 0.375f)) < 1e-5f);
+    return 0;
+}
+
+static int g_gstub_images = 0, g_gstub_views = 0, g_gstub_fbs = 0;
+static int g_gstub_samplers = 0, g_gstub_dsls = 0, g_gstub_layouts = 0;
+static int g_gstub_alloc_sets = 0, g_gstub_update_calls = 0, g_gstub_update_writes = 0;
+static int g_gstub_destroy_images = 0, g_gstub_destroy_views = 0, g_gstub_destroy_fbs = 0;
+static int g_gstub_free_memory = 0;
+static VkImageCreateInfo g_gstub_image_log[8];
+static uint32_t g_gstub_dsl_bindings[4];
+static uint32_t g_gstub_layout_pc_size[4];
+static uint32_t g_gstub_pool_max_sets = 0u;
+static uint32_t g_gstub_pool_desc_count = 0u;
+static VkWriteDescriptorSet g_gstub_last_writes[5];
+static int g_gstub_pipelines = 0;
+static VkRenderPass g_gstub_gp_pass[4];
+static VkPipelineLayout g_gstub_gp_layout[4];
+static uint32_t g_gstub_gp_attr_count[4];
+static VkBool32 g_gstub_gp_blend[4];
+static uint64_t g_gstub_seq = 900u;
+
+static void gstub_reset(void) {
+    g_gstub_images = g_gstub_views = g_gstub_fbs = 0;
+    g_gstub_samplers = g_gstub_dsls = g_gstub_layouts = 0;
+    g_gstub_alloc_sets = g_gstub_update_calls = g_gstub_update_writes = 0;
+    g_gstub_destroy_images = g_gstub_destroy_views = g_gstub_destroy_fbs = 0;
+    g_gstub_free_memory = 0;
+    g_gstub_pool_max_sets = 0u;
+    g_gstub_pool_desc_count = 0u;
+    g_gstub_pipelines = 0;
+    memset(g_gstub_last_writes, 0, sizeof(g_gstub_last_writes));
+    memset(g_gstub_dsl_bindings, 0, sizeof(g_gstub_dsl_bindings));
+    memset(g_gstub_layout_pc_size, 0, sizeof(g_gstub_layout_pc_size));
+    memset(g_gstub_image_log, 0, sizeof(g_gstub_image_log));
+    memset(g_gstub_gp_pass, 0, sizeof(g_gstub_gp_pass));
+    memset(g_gstub_gp_layout, 0, sizeof(g_gstub_gp_layout));
+    memset(g_gstub_gp_attr_count, 0, sizeof(g_gstub_gp_attr_count));
+    memset(g_gstub_gp_blend, 0, sizeof(g_gstub_gp_blend));
+}
+
+static void VKAPI_CALL gstub_format_ok(VkPhysicalDevice d, VkFormat fmt, VkFormatProperties *props) {
+    (void)d; (void)fmt;
+    *props = (VkFormatProperties){ .optimalTilingFeatures =
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT };
+}
+
+static void VKAPI_CALL gstub_format_none(VkPhysicalDevice d, VkFormat fmt, VkFormatProperties *props) {
+    (void)d; (void)fmt;
+    *props = (VkFormatProperties){0};
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL gstub_CreateImage(
+    VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
+    (void)d; (void)a;
+    if (g_gstub_images < 8 && ci != NULL) g_gstub_image_log[g_gstub_images] = *ci;
+    g_gstub_images++;
+    *out = FAKE_HANDLE(VkImage, ++g_gstub_seq);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL gstub_GetImageMemoryRequirements(
+    VkDevice d, VkImage img, VkMemoryRequirements *req) {
+    (void)d; (void)img;
+    *req = (VkMemoryRequirements){ .size = 4096u, .alignment = 64u, .memoryTypeBits = 1u };
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gstub_AllocateMemory(
+    VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
+    (void)d; (void)ai; (void)a;
+    *out = FAKE_HANDLE(VkDeviceMemory, ++g_gstub_seq);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL gstub_FreeMemory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
+    (void)d; (void)m; (void)a;
+    g_gstub_free_memory++;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gstub_BindImageMemory(
+    VkDevice d, VkImage img, VkDeviceMemory m, VkDeviceSize off) {
+    (void)d; (void)img; (void)m; (void)off;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL gstub_DestroyImage(VkDevice d, VkImage img, const VkAllocationCallbacks *a) {
+    (void)d; (void)img; (void)a;
+    g_gstub_destroy_images++;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gstub_CreateImageView(
+    VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out) {
+    (void)d; (void)ci; (void)a;
+    g_gstub_views++;
+    *out = FAKE_HANDLE(VkImageView, ++g_gstub_seq);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL gstub_DestroyImageView(
+    VkDevice d, VkImageView v, const VkAllocationCallbacks *a) {
+    (void)d; (void)v; (void)a;
+    g_gstub_destroy_views++;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gstub_CreateFramebuffer(
+    VkDevice d, const VkFramebufferCreateInfo *ci, const VkAllocationCallbacks *a, VkFramebuffer *out) {
+    (void)d; (void)ci; (void)a;
+    g_gstub_fbs++;
+    *out = FAKE_HANDLE(VkFramebuffer, ++g_gstub_seq);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL gstub_DestroyFramebuffer(
+    VkDevice d, VkFramebuffer fb, const VkAllocationCallbacks *a) {
+    (void)d; (void)fb; (void)a;
+    g_gstub_destroy_fbs++;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gstub_CreateSampler(
+    VkDevice d, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *a, VkSampler *out) {
+    (void)d; (void)ci; (void)a;
+    g_gstub_samplers++;
+    *out = FAKE_HANDLE(VkSampler, ++g_gstub_seq);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL gstub_DestroySampler(
+    VkDevice d, VkSampler s, const VkAllocationCallbacks *a) {
+    (void)d; (void)s; (void)a;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gstub_CreateDescriptorSetLayout(
+    VkDevice d, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *a,
+    VkDescriptorSetLayout *out) {
+    (void)d; (void)a;
+    if (g_gstub_dsls < 4 && ci != NULL) g_gstub_dsl_bindings[g_gstub_dsls] = ci->bindingCount;
+    g_gstub_dsls++;
+    *out = FAKE_HANDLE(VkDescriptorSetLayout, ++g_gstub_seq);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL gstub_DestroyDescriptorSetLayout(
+    VkDevice d, VkDescriptorSetLayout l, const VkAllocationCallbacks *a) {
+    (void)d; (void)l; (void)a;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gstub_CreateDescriptorPool(
+    VkDevice d, const VkDescriptorPoolCreateInfo *ci, const VkAllocationCallbacks *a,
+    VkDescriptorPool *out) {
+    (void)d; (void)a;
+    if (ci != NULL) {
+        g_gstub_pool_max_sets = ci->maxSets;
+        if (ci->poolSizeCount > 0u && ci->pPoolSizes != NULL) {
+            g_gstub_pool_desc_count = ci->pPoolSizes[0].descriptorCount;
+        }
+    }
+    *out = FAKE_HANDLE(VkDescriptorPool, ++g_gstub_seq);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL gstub_DestroyDescriptorPool(
+    VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) {
+    (void)d; (void)p; (void)a;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gstub_AllocateDescriptorSets(
+    VkDevice d, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *out) {
+    (void)d; (void)ai;
+    g_gstub_alloc_sets++;
+    *out = FAKE_HANDLE(VkDescriptorSet, ++g_gstub_seq);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL gstub_UpdateDescriptorSets(
+    VkDevice d, uint32_t write_count, const VkWriteDescriptorSet *writes,
+    uint32_t copy_count, const VkCopyDescriptorSet *copies) {
+    (void)d; (void)copy_count; (void)copies;
+    g_gstub_update_calls++;
+    g_gstub_update_writes = (int)write_count;
+    uint32_t keep = write_count < 5u ? write_count : 5u;
+    for (uint32_t i = 0u; i < keep && writes != NULL; i++) g_gstub_last_writes[i] = writes[i];
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gstub_CreatePipelineLayout(
+    VkDevice d, const VkPipelineLayoutCreateInfo *ci, const VkAllocationCallbacks *a,
+    VkPipelineLayout *out) {
+    (void)d; (void)a;
+    if (g_gstub_layouts < 4 && ci != NULL) {
+        g_gstub_layout_pc_size[g_gstub_layouts] =
+            (ci->pushConstantRangeCount > 0u && ci->pPushConstantRanges != NULL)
+                ? ci->pPushConstantRanges[0].size : 0u;
+    }
+    g_gstub_layouts++;
+    *out = FAKE_HANDLE(VkPipelineLayout, ++g_gstub_seq);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL gstub_DestroyPipelineLayout(
+    VkDevice d, VkPipelineLayout l, const VkAllocationCallbacks *a) {
+    (void)d; (void)l; (void)a;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gstub_CreateGraphicsPipelines(
+    VkDevice d, VkPipelineCache cache, uint32_t count,
+    const VkGraphicsPipelineCreateInfo *cis, const VkAllocationCallbacks *a, VkPipeline *out) {
+    (void)d; (void)cache; (void)a;
+    for (uint32_t i = 0u; i < count && g_gstub_pipelines < 4; i++) {
+        g_gstub_gp_pass[g_gstub_pipelines] = cis[i].renderPass;
+        g_gstub_gp_layout[g_gstub_pipelines] = cis[i].layout;
+        g_gstub_gp_attr_count[g_gstub_pipelines] = cis[i].pVertexInputState != NULL
+            ? cis[i].pVertexInputState->vertexAttributeDescriptionCount : 0u;
+        g_gstub_gp_blend[g_gstub_pipelines] = (cis[i].pColorBlendState != NULL &&
+            cis[i].pColorBlendState->attachmentCount > 0u)
+            ? cis[i].pColorBlendState->pAttachments[0].blendEnable : VK_FALSE;
+        g_gstub_pipelines++;
+        out[i] = FAKE_HANDLE(VkPipeline, 60u + (uintptr_t)g_gstub_pipelines);
+    }
+    g_create_graphics_pipelines_calls++;
+    return VK_SUCCESS;
+}
+
+static void glass_init_renderer(struct BloodAndroidRenderer *r) {
+    init_renderer(r);
+    r->max_image_dim_2d = r->max_fb_width = r->max_fb_height = 4096u;
+    r->view_format = VK_FORMAT_R8G8B8A8_SRGB;
+    r->scene.format = r->view_format;
+    r->extent = (VkExtent2D){ 64u, 64u };
+    r->scene.size = r->extent;
+    r->scale = 1.0f;
+    r->pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    r->mem_props.memoryTypeCount = 1u;
+    r->mem_props.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    r->vk.GetPhysicalDeviceFormatProperties = gstub_format_ok;
+    r->vk.CreateImage = gstub_CreateImage;
+    r->vk.GetImageMemoryRequirements = gstub_GetImageMemoryRequirements;
+    r->vk.AllocateMemory = gstub_AllocateMemory;
+    r->vk.FreeMemory = gstub_FreeMemory;
+    r->vk.BindImageMemory = gstub_BindImageMemory;
+    r->vk.DestroyImage = gstub_DestroyImage;
+    r->vk.CreateImageView = gstub_CreateImageView;
+    r->vk.DestroyImageView = gstub_DestroyImageView;
+    r->vk.CreateFramebuffer = gstub_CreateFramebuffer;
+    r->vk.DestroyFramebuffer = gstub_DestroyFramebuffer;
+    r->vk.CreateSampler = gstub_CreateSampler;
+    r->vk.DestroySampler = gstub_DestroySampler;
+    r->vk.CreateDescriptorSetLayout = gstub_CreateDescriptorSetLayout;
+    r->vk.DestroyDescriptorSetLayout = gstub_DestroyDescriptorSetLayout;
+    r->vk.CreateDescriptorPool = gstub_CreateDescriptorPool;
+    r->vk.DestroyDescriptorPool = gstub_DestroyDescriptorPool;
+    r->vk.AllocateDescriptorSets = gstub_AllocateDescriptorSets;
+    r->vk.UpdateDescriptorSets = gstub_UpdateDescriptorSets;
+    r->vk.CreatePipelineLayout = gstub_CreatePipelineLayout;
+    r->vk.DestroyPipelineLayout = gstub_DestroyPipelineLayout;
+    r->vk.CreateGraphicsPipelines = gstub_CreateGraphicsPipelines;
+}
+
+static int test_glass_pipeline(void) {
+    gstub_reset();
+    BloodAndroidRenderer r;
+    glass_init_renderer(&r);
+    g_create_render_pass_calls = 0;
+    g_create_shader_module_calls = 0;
+    g_destroy_shader_module_calls = 0;
+    g_create_graphics_pipelines_calls = 0;
+    g_destroy_pipeline_calls = 0;
+    CHECK(vk_glass_ensure_pipeline(&r));
+    CHECK(r.glass.pipeline_ready);
+    CHECK(g_create_render_pass_calls == 2); // scene load pass + blur pass
+    CHECK(g_create_shader_module_calls == 4);
+    CHECK(g_destroy_shader_module_calls == 4);
+    CHECK(g_create_graphics_pipelines_calls == 2);
+    CHECK(r.scene_load_pass != VK_NULL_HANDLE && r.scene.fb_load != VK_NULL_HANDLE);
+    CHECK(r.glass.glass_pipeline != VK_NULL_HANDLE && r.glass.blur_pipeline != VK_NULL_HANDLE);
+    CHECK(r.glass.glass_pipeline != r.glass.blur_pipeline);
+    CHECK(r.glass.glass_layout != r.glass.blur_layout);
+    CHECK(g_gstub_pipelines == 2);
+    CHECK(g_gstub_gp_pass[0] == r.render_pass && g_gstub_gp_layout[0] == r.glass.glass_layout);
+    CHECK(g_gstub_gp_attr_count[0] == 9u && g_gstub_gp_blend[0] == VK_TRUE);
+    CHECK(g_gstub_gp_pass[1] == r.glass.blur_pass && g_gstub_gp_layout[1] == r.glass.blur_layout);
+    CHECK(g_gstub_gp_attr_count[1] == 0u && g_gstub_gp_blend[1] == VK_FALSE);
+    CHECK(g_gstub_layouts == 2);
+    CHECK(g_gstub_layout_pc_size[0] == sizeof(VkGlassPushConstants));
+    CHECK(g_gstub_layout_pc_size[1] == sizeof(VkBlurPushConstants));
+    CHECK(g_gstub_dsls == 2 && g_gstub_dsl_bindings[0] == 2u && g_gstub_dsl_bindings[1] == 1u);
+    CHECK(g_gstub_pool_max_sets == 4u && g_gstub_pool_desc_count == 5u);
+    CHECK(g_gstub_alloc_sets == 4);
+    CHECK(r.glass.glass_set != VK_NULL_HANDLE && r.glass.blur_sets[0] != VK_NULL_HANDLE &&
+          r.glass.blur_sets[0] != r.glass.blur_sets[1] &&
+          r.glass.blur_sets[1] != r.glass.blur_sets[2]);
+    CHECK(g_gstub_samplers == 1 && g_gstub_fbs == 1); // scene load fb
+    // Idempotent on a second call.
+    CHECK(vk_glass_ensure_pipeline(&r));
+    CHECK(g_create_graphics_pipelines_calls == 2 && g_create_render_pass_calls == 2);
+
+    // Capture (full-res) and two half-res blur targets created lazily on first use.
+    CHECK(vk_glass_ensure_textures(&r));
+    CHECK(r.glass.textures_ready && r.glass.capture_size.width == 64u &&
+          r.glass.capture_size.height == 64u && r.glass.blur_size.width == 32u &&
+          r.glass.blur_size.height == 32u);
+    CHECK(g_gstub_images == 3 && g_gstub_views == 3 && g_gstub_fbs == 3);
+    CHECK(g_gstub_image_log[0].usage == (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+    CHECK(g_gstub_image_log[0].format == r.view_format &&
+          g_gstub_image_log[0].extent.width == 64u && g_gstub_image_log[0].extent.height == 64u);
+    for (int i = 1; i <= 2; i++) {
+        CHECK(g_gstub_image_log[i].usage == (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+        CHECK(g_gstub_image_log[i].extent.width == 32u && g_gstub_image_log[i].extent.height == 32u);
+        CHECK(g_gstub_image_log[i].format == r.view_format);
+    }
+    CHECK(g_gstub_update_calls == 1 && g_gstub_update_writes == 5);
+    for (int i = 0; i < 5; i++) {
+        CHECK(g_gstub_last_writes[i].descriptorCount == 1u);
+        CHECK(g_gstub_last_writes[i].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        CHECK(g_gstub_last_writes[i].pImageInfo != NULL &&
+              g_gstub_last_writes[i].pImageInfo->sampler != VK_NULL_HANDLE &&
+              g_gstub_last_writes[i].pImageInfo->imageView != VK_NULL_HANDLE);
+    }
+    CHECK(g_gstub_last_writes[0].dstBinding == 0u && g_gstub_last_writes[1].dstBinding == 1u);
+    CHECK(g_gstub_last_writes[2].dstBinding == 0u && g_gstub_last_writes[3].dstBinding == 0u &&
+          g_gstub_last_writes[4].dstBinding == 0u);
+    CHECK(vk_glass_ensure_textures(&r));
+    CHECK(g_gstub_images == 3 && g_gstub_update_calls == 1);
+
+    // Resize destroys and recreates capture/blur at the new extent and blur half size.
+    r.extent = (VkExtent2D){ 96u, 48u };
+    r.scene.size = r.extent;
+    CHECK(vk_glass_ensure_textures(&r));
+    CHECK(r.glass.capture_size.width == 96u && r.glass.capture_size.height == 48u);
+    CHECK(r.glass.blur_size.width == 48u && r.glass.blur_size.height == 24u);
+    CHECK(g_gstub_destroy_images == 3 && g_gstub_destroy_views == 3 && g_gstub_destroy_fbs == 2);
+    CHECK(g_gstub_images == 6 && g_gstub_image_log[3].extent.width == 96u &&
+          g_gstub_image_log[3].extent.height == 48u && g_gstub_image_log[4].extent.width == 48u &&
+          g_gstub_image_log[4].extent.height == 24u);
+    CHECK(g_gstub_update_calls == 2 && g_gstub_update_writes == 5);
+
+    vk_glass_destroy(&r);
+    CHECK(!r.glass.pipeline_ready && !r.glass.textures_ready);
+    CHECK(r.glass.glass_pipeline == VK_NULL_HANDLE && r.glass.blur_pass == VK_NULL_HANDLE &&
+          r.glass.capture_image == VK_NULL_HANDLE && r.glass.blur_image[0] == VK_NULL_HANDLE);
+    CHECK(g_destroy_pipeline_calls >= 2);
+
+    // Unsupported linear-sampled color attachment format: clean fallback, no partial pass.
+    gstub_reset();
+    BloodAndroidRenderer r2;
+    glass_init_renderer(&r2);
+    r2.vk.GetPhysicalDeviceFormatProperties = gstub_format_none;
+    g_create_render_pass_calls = 0;
+    g_create_graphics_pipelines_calls = 0;
+    CHECK(!vk_glass_ensure_pipeline(&r2));
+    CHECK(!r2.glass.pipeline_ready && r2.scene_load_pass == VK_NULL_HANDLE &&
+          r2.glass.blur_pass == VK_NULL_HANDLE);
+    CHECK(g_create_render_pass_calls == 0 && g_create_graphics_pipelines_calls == 0);
+    return 0;
+}
+
+static void glass_reset_frame_logs(void) {
+    g_text_ok = true;
+    g_text_device_lost = false;
+    g_text_write_garbage = false;
+    g_text_total_quads = 0u;
+    g_text_band0 = 0u;
+    g_text_has_upload = false;
+    g_text_prepare_calls = 0;
+    g_acquire_calls = 0;
+    g_present_calls = 0;
+    g_cmd_draw_calls = 0;
+    g_draw_log_count = 0;
+    g_rp_count = 0u;
+    g_vp_count = 0u;
+    g_sc_count = 0u;
+    g_cmd_copy_image_calls = 0;
+    g_cmd_barrier_calls = 0;
+    g_glass_push_calls = 0;
+    g_blur_push_calls = 0;
+    g_bind_pipeline_calls = 0;
+    g_bound_log_count = 0;
+    memset(g_bound_log, 0, sizeof(g_bound_log));
+    memset(g_copy_log_src, 0, sizeof(g_copy_log_src));
+    memset(g_copy_log_dst, 0, sizeof(g_copy_log_dst));
+    memset(g_draw_log_vertices, 0, sizeof(g_draw_log_vertices));
+    memset(g_draw_log_first, 0, sizeof(g_draw_log_first));
+    memset(g_draw_log_instances, 0, sizeof(g_draw_log_instances));
+    memset(g_rp_areas, 0, sizeof(g_rp_areas));
+    memset(g_rp_viewports, 0, sizeof(g_rp_viewports));
+}
+
+static int test_glass_frame(void) {
+    // One base glass band: lower normal quad, capture, blur, glass quad, normal quad.
+    gstub_reset();
+    BloodAndroidRenderer r;
+    glass_init_renderer(&r);
+    glass_reset_frame_logs();
+    memset(g_vb_storage, 0, sizeof(g_vb_storage));
+    QuadInst q[4] = {
+        make_band_quad(1u, false),
+        make_glass_companion(5.0f, 20.0f, false, 3u),
+        make_glass_quad(false, 3u, true),
+        make_band_quad(3u, false),
+    };
+    CHECK(blood_vk_present(&r, q, 4u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(r.dropped_frames == 0u && !r.device_lost);
+    CHECK(r.glass.pipeline_ready && r.glass.textures_ready);
+    CHECK(g_cmd_copy_image_calls == 2);
+    CHECK(g_copy_log_src[0] == r.scene.image && g_copy_log_dst[0] == r.glass.capture_image);
+    CHECK(g_last_copy_extent.width == 64u && g_last_copy_extent.height == 64u);
+    CHECK(g_copy_log_src[1] == r.scene.image && g_copy_log_dst[1] == g_swap_images[0]);
+    CHECK(g_glass_push_calls == 1);
+    CHECK(g_last_glass_pc.viewport_dp[0] == 64.0f && g_last_glass_pc.viewport_dp[1] == 64.0f);
+    CHECK(g_last_glass_pc.scale == 1.0f && g_last_glass_pc.flags == 0u);
+    CHECK(g_last_glass_pc.opt[0][0] == 5.0f && g_last_glass_pc.opt[0][1] == 20.0f);
+    CHECK(g_last_glass_pc.opt[1][0] == 1.5f && g_last_glass_pc.opt[1][3] == 0.5f);
+    CHECK(g_last_glass_pc.opt[2][0] == 0.25f && g_last_glass_pc.opt[2][3] == 2.0f);
+    CHECK(g_last_glass_pc.opt[4][1] == 0.125f && g_last_glass_pc.opt[5][0] == 8.0f);
+    CHECK(g_last_glass_pc.opt[6][0] == 3.0f && g_last_glass_pc.opt[6][3] == 0.75f);
+    CHECK(g_blur_push_calls == 2);
+    CHECK(fabsf(g_last_blur_pc.dir[0]) < 1e-6f &&
+          fabsf(g_last_blur_pc.dir[1] - 1.0f / 32.0f) < 1e-6f);
+    CHECK(fabsf(g_last_blur_pc.sigma - 2.5f) < 1e-5f && g_last_blur_pc.step == 1.0f);
+    CHECK(g_draw_log_count == 5);
+    CHECK(g_draw_log_vertices[0] == 6u && g_draw_log_first[0] == 0u); // lower-band quad
+    CHECK(g_draw_log_vertices[1] == 3u && g_draw_log_vertices[2] == 3u); // blur H/V
+    CHECK(g_draw_log_vertices[3] == 6u && g_draw_log_first[3] == 1u &&
+          g_draw_log_instances[3] == 1u); // glass quad
+    CHECK(g_draw_log_vertices[4] == 6u && g_draw_log_first[4] == 2u); // later normal quad
+    CHECK(g_rp_count == 4u && g_vp_count == 4u && g_sc_count == 4u);
+    CHECK(g_rp_areas[0].width == 64u && g_rp_areas[1].width == 32u &&
+          g_rp_areas[2].width == 32u && g_rp_areas[3].width == 64u);
+    CHECK(g_rp_viewports[0].width == 64.0f && g_rp_viewports[1].width == 32.0f &&
+          g_rp_viewports[3].width == 64.0f);
+    int blur_binds = 0, glass_binds = 0, quad_binds = 0;
+    for (int i = 0; i < g_bound_log_count; i++) {
+        if (g_bound_log[i] == r.glass.blur_pipeline) blur_binds++;
+        else if (g_bound_log[i] == r.glass.glass_pipeline) glass_binds++;
+        else if (g_bound_log[i] == r.pipeline) quad_binds++;
+    }
+    CHECK(blur_binds == 2 && glass_binds == 1 && quad_binds == 2);
+    free(r.quad_scratch);
+    free(r.glass_scratch);
+    free(r.text_clip_scratch);
+    free(r.text_byte_scratch);
+    free(r.text_run_scratch);
+    vk_glass_destroy(&r);
+
+    // Base + overlay glass bands with different blur reuse capture/blur and sort by layer.
+    gstub_reset();
+    BloodAndroidRenderer r2;
+    glass_init_renderer(&r2);
+    r2.extent = (VkExtent2D){ 64u, 64u };
+    r2.pre_transform = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
+    glass_reset_frame_logs();
+    memset(g_vb_storage, 0, sizeof(g_vb_storage));
+    QuadInst q2[4] = {
+        make_glass_companion(8.0f, 16.0f, true, 5u), // overlay pair listed first
+        make_glass_quad(true, 5u, true),
+        make_glass_companion(0.0f, 16.0f, false, 2u),
+        make_glass_quad(false, 2u, true),
+    };
+    CHECK(blood_vk_present(&r2, q2, 4u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(r2.dropped_frames == 0u && !r2.device_lost);
+    CHECK(g_cmd_copy_image_calls == 3);
+    CHECK(g_copy_log_dst[0] == r2.glass.capture_image && g_copy_log_dst[1] == r2.glass.capture_image);
+    CHECK(g_copy_log_dst[2] == g_swap_images[0]);
+    CHECK(g_glass_push_calls == 2);
+    // Base band blur 0 ran no blur passes; overlay band blur 8 ran one H/V pair.
+    CHECK(g_blur_push_calls == 2);
+    CHECK(fabsf(g_last_blur_pc.sigma - 4.0f) < 1e-5f && fabsf(g_last_blur_pc.step - 1.5f) < 1e-5f);
+    CHECK(g_draw_log_count == 4);
+    CHECK(g_draw_log_vertices[0] == 6u && g_draw_log_instances[0] == 1u); // base glass
+    CHECK(g_draw_log_vertices[1] == 3u && g_draw_log_vertices[2] == 3u);   // overlay blur
+    CHECK(g_draw_log_vertices[3] == 6u && g_draw_log_instances[3] == 1u); // overlay glass
+    // Rotation 90 pushes flags bit 0 = 1 into the glass push constants.
+    CHECK(g_last_glass_pc.flags == 1u);
+    CHECK(g_rp_count == 5u); // main clear + load(base) + blur H/V + load(overlay)
+    CHECK(g_rp_areas[0].width == 64u && g_rp_areas[1].width == 64u &&
+          g_rp_areas[2].width == 32u && g_rp_areas[3].width == 32u &&
+          g_rp_areas[4].width == 64u);
+    free(r2.quad_scratch);
+    free(r2.glass_scratch);
+    free(r2.text_clip_scratch);
+    free(r2.text_byte_scratch);
+    free(r2.text_run_scratch);
+    vk_glass_destroy(&r2);
+
+    // Unsupported format: glass quads fall back to the legacy quad pipeline, not capture/blur.
+    gstub_reset();
+    BloodAndroidRenderer r3;
+    glass_init_renderer(&r3);
+    r3.vk.GetPhysicalDeviceFormatProperties = gstub_format_none;
+    glass_reset_frame_logs();
+    memset(g_vb_storage, 0, sizeof(g_vb_storage));
+    QuadInst q3[2] = {
+        make_glass_companion(5.0f, 20.0f, false, 1u),
+        make_glass_quad(false, 1u, true),
+    };
+    CHECK(blood_vk_present(&r3, q3, 2u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(!r3.glass.pipeline_ready);
+    CHECK(g_cmd_copy_image_calls == 1);
+    CHECK(g_copy_log_src[0] == r3.scene.image && g_copy_log_dst[0] == g_swap_images[0]);
+    CHECK(g_glass_push_calls == 0 && g_blur_push_calls == 0);
+    CHECK(g_draw_log_count == 1 && g_draw_log_vertices[0] == 6u &&
+          g_draw_log_first[0] == 0u && g_draw_log_instances[0] == 1u);
+    CHECK(g_rp_count == 1u);
+    free(r3.quad_scratch);
+    free(r3.glass_scratch);
+    free(r3.text_clip_scratch);
+    free(r3.text_byte_scratch);
+    free(r3.text_run_scratch);
+    return 0;
+}
+
+static int test_glass(void) {
+    if (test_glass_parsing()) return 1;
+    if (test_glass_helpers()) return 1;
+    if (test_glass_pipeline()) return 1;
+    if (test_glass_frame()) return 1;
     return 0;
 }
 
@@ -5180,6 +5960,7 @@ int main(void) {
     if (test_multi_card()) return 1;
     if (test_card_pixel_snap()) return 1;
     if (run_renderer_tests()) return 1;
+    if (test_glass()) return 1;
     return run_scene_tests();
 }
 

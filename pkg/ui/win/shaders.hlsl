@@ -273,6 +273,7 @@ QuadVOut quad_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
 
 float4 quad_fs(QuadVOut inp) : SV_Target0 {
     QuadInst q = quads[inp.iid];
+    if (q.kind == 6u) discard;
     float aa = 0.5 / max(scale, 1.0);
     float clip_cov = 1.0;
     if ((q.flags & 32u) != 0u) {

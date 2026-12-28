@@ -24,6 +24,14 @@
 //   `dropped_frames` or rescheduling vsync retries.
 // - `BLOOD_VK_MAX_TEXT_PREPARE_FAILS` (3) consecutive non-`DEVICE_LOST` `blood_vk_text_prepare` failures latch `text_disabled` and fall through to geometry-only rendering without incrementing `dropped_frames` on or after the degrading frame; any successful `blood_vk_text_prepare` emitting `total_quads > 0` resets the counter.
 // - `window` is retained by the host across `create..destroy` per `android_renderer.h`.
+// - The scene renders into an offscreen `VkImage` matching the view format with the
+//   existing `preTransform` rotation in the vertex push constants; the completed scene is
+//   copied into the acquired swapchain image at frame end. Before each band carrying a
+//   `QUAD_GLASS_MATERIAL` quad, the scene is copied to a full-resolution capture texture
+//   and blurred with separable Gaussian passes into half-resolution ping-pong targets; the
+//   band then continues on a LOAD render pass with glass quads drawn in original order.
+//   Capture/blur textures, scene target, and glass pipelines are created lazily, reused
+//   across glass bands, and recreated on extent/format loss.
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -61,6 +69,7 @@
 #include "text_atlas_android.h"
 #include "shaders_spv.h"
 #include "shaders_card_spv.h"
+#include "shaders_glass_spv.h"
 #include "vulkan_text_android.h"
 
 #define BLOOD_VK_FRAMES                     2u
@@ -69,6 +78,13 @@
 #define BLOOD_VK_ACQUIRE_TIMEOUT_NS         1000000000uLL
 #define BLOOD_VK_MAX_RECREATE_FAILS         3u
 #define BLOOD_VK_MAX_TEXT_PREPARE_FAILS     3u
+
+// Mirrors pkg/ui/gpu/abi.blood (kept local so ui_clips.h stays the shared clip/band header).
+#define UI_KIND_GLASS                       2u
+#define UI_KIND_GLASS_PILL                  3u
+#define UI_KIND_GLASS_OPTICS                6u
+#define UI_FLAG_GLASS_MATERIAL              128u
+#define BLOOD_VK_MAX_BLUR_ITERS             4u
 
 typedef struct VkQuadGpu {
     float rect[4], clip[4], radii[4], border[4], fill[4], second_ink[4], shadow[4];
@@ -91,6 +107,17 @@ _Static_assert(sizeof(blood_f32x4) == sizeof(float[4]), "blood_f32x4 must be 16 
 
 typedef struct VkQuadPushConstants { float viewport_dp[2], scale; uint32_t flags; } VkQuadPushConstants;
 _Static_assert(sizeof(VkQuadPushConstants) == 16u, "VkQuadPushConstants must be 16 bytes");
+
+// Real Liquid Glass material push constants: viewport/scale/flags plus the seven
+// companion optic vec4 slots (28 floats), exactly filling the Vulkan 1.1 128-byte limit.
+typedef struct VkGlassPushConstants { float viewport_dp[2], scale; uint32_t flags; float opt[7][4]; } VkGlassPushConstants;
+_Static_assert(sizeof(VkGlassPushConstants) == 128u, "VkGlassPushConstants must be 128 bytes");
+_Static_assert(offsetof(VkGlassPushConstants, opt) == 16u, "VkGlassPushConstants.opt offset");
+
+typedef struct VkBlurPushConstants { float dir[2], sigma, step; } VkBlurPushConstants;
+_Static_assert(sizeof(VkBlurPushConstants) == 16u, "VkBlurPushConstants must be 16 bytes");
+
+typedef struct VkGlassItem { uint32_t quad; float opt[7][4]; } VkGlassItem;
 
 typedef struct VkChosenFormat {
     VkFormat swapchain_format;
@@ -133,7 +160,8 @@ typedef struct VkChosenFormat {
     X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) \
     X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
-    X(CmdPipelineBarrier) X(CmdCopyBufferToImage) X(CmdBindDescriptorSets)
+    X(CmdPipelineBarrier) X(CmdCopyBufferToImage) X(CmdBindDescriptorSets) \
+    X(CmdCopyImage)
 
 typedef struct BloodVkDispatch {
     PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
@@ -217,8 +245,44 @@ typedef struct CardMarkers {
     float overflow_alpha[BLOOD_VK_TEXT_BUCKETS];
 } CardMarkers;
 
+typedef struct SceneTarget {
+    VkImage image;
+    VkDeviceMemory memory;
+    VkImageView view;
+    VkFramebuffer fb;
+    VkFramebuffer fb_load;
+    VkExtent2D size;
+    VkFormat format;
+} SceneTarget;
+
+typedef struct Glass {
+    VkSampler sampler;
+    VkDescriptorSetLayout glass_dsl, blur_dsl;
+    VkDescriptorPool pool;
+    VkPipelineLayout glass_layout, blur_layout;
+    VkPipeline glass_pipeline, blur_pipeline;
+    VkRenderPass blur_pass;
+    VkDescriptorSet glass_set;
+    VkDescriptorSet blur_sets[3];
+    VkImage capture_image;
+    VkDeviceMemory capture_memory;
+    VkImageView capture_view;
+    VkExtent2D capture_size;
+    VkImage blur_image[2];
+    VkDeviceMemory blur_memory[2];
+    VkImageView blur_view[2];
+    VkFramebuffer blur_fb[2];
+    VkExtent2D blur_size;
+    bool pipeline_ready;
+    bool textures_ready;
+} Glass;
+
 struct BloodAndroidRenderer {
     Card card;
+    Glass glass;
+    SceneTarget scene;
+    VkRenderPass scene_load_pass;
+    VkImage *swapchain_images;
     void *vk_lib;
     BloodVkDispatch vk;
     ANativeWindow *window;
@@ -251,6 +315,8 @@ struct BloodAndroidRenderer {
     VkPipeline pipeline;
     BloodVkText *text_pass;
     QuadInst *quad_scratch;
+    VkGlassItem *glass_scratch;
+    uint32_t glass_scratch_cap;
     TextRun *text_run_scratch;
     uint8_t *text_byte_scratch;
     ClipRect *text_clip_scratch;
@@ -477,17 +543,48 @@ static float card_marker_alpha(const QuadInst *m) {
     return border[0] > 0.0f ? (border[0] < 1.0f ? border[0] : 1.0f) : 0.0f;
 }
 
+// Decodes a QUAD_GLASS_OPTICS (kind 6) companion record into the seven vec4
+// slots shared with VkGlassPushConstants opt[7][4].
+static void vk_unpack_glass_optics(const QuadInst *companion, float opt[7][4]) {
+    memcpy(opt[0], &companion->rect, sizeof(opt[0]));
+    memcpy(opt[1], &companion->clip, sizeof(opt[1]));
+    vk_unpack_f16x4(opt[2], &companion->radii);
+    vk_unpack_f16x4(opt[3], &companion->border);
+    vk_unpack_f16x4(opt[4], &companion->fill);
+    vk_unpack_f16x4(opt[5], &companion->second_ink);
+    vk_unpack_f16x4(opt[6], &companion->shadow);
+    for (uint32_t k = 0u; k < 4u; k++) {
+        if (!isfinite(opt[0][k])) opt[0][k] = 0.0f;
+        if (!isfinite(opt[1][k])) opt[1][k] = 0.0f;
+    }
+    if (opt[0][0] < 0.0f) opt[0][0] = 0.0f;              // blur
+    if (opt[0][1] < 0.0f) opt[0][1] = 0.0f;              // thickness
+    if (opt[0][2] <= 0.0f) opt[0][2] = 1.0f;             // refractive index
+    if (opt[0][3] < 0.0f) opt[0][3] = 0.0f;              // chromatic aberration
+    if (opt[1][0] < 0.0f) opt[1][0] = 0.0f;              // saturation
+    for (uint32_t s = 2u; s < 7u; s++) {
+        for (uint32_t k = 0u; k < 4u; k++) {
+            if (!isfinite(opt[s][k])) opt[s][k] = 0.0f;
+        }
+    }
+}
+
 static uint32_t vk_unpack_quads(
     VkQuadGpu *dst, const QuadInst *q, uint32_t nq, const ClipRect *clips, uint32_t fb_cn,
-    uint32_t quad_band_counts[BLOOD_VK_TEXT_BUCKETS], CardMarkers *markers) {
+    uint32_t quad_band_counts[BLOOD_VK_TEXT_BUCKETS], CardMarkers *markers,
+    VkGlassItem *glass, uint32_t glass_cap, uint32_t *glass_n,
+    uint8_t glass_bands[BLOOD_VK_TEXT_BUCKETS], float glass_blur[BLOOD_VK_TEXT_BUCKETS]) {
     static const float k_hidden_clip[4] = { -1.0f, -1.0f, 0.0f, 0.0f };
     static const float k_zero_radii[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     uint32_t out_n = 0u;
+    bool has_companion = false;
+    QuadInst companion = {0};
     for (uint32_t i = 0u; i < nq; i++) {
-        if (q[i].kind == VK_CARD_ROTATE || q[i].kind == VK_CARD_STRETCH) {
+        uint32_t kind = q[i].kind;
+        if (kind == VK_CARD_ROTATE || kind == VK_CARD_STRETCH) {
             if (markers->count < VK_MAX_CARDS) {
                 markers->items[markers->count++] = q[i];
-            } else if (q[i].kind == VK_CARD_ROTATE) {
+            } else if (kind == VK_CARD_ROTATE) {
                 uint32_t first = 0u, last = 0u;
                 float alpha = card_marker_alpha(&q[i]);
                 if (alpha < 1.0f && card_marker_bands(&q[i], &first, &last)) {
@@ -504,6 +601,13 @@ static uint32_t vk_unpack_quads(
             }
             continue;
         }
+        if (kind == UI_KIND_GLASS_OPTICS) {
+            companion = q[i];
+            has_companion = true;
+            continue;
+        }
+        bool pending_companion = has_companion;
+        has_companion = false;
         float rect[4], clip[4], clip_radii[4];
         memcpy(rect, &q[i].rect, sizeof(rect));
         if (!vk_finite4(rect)) continue;
@@ -541,10 +645,26 @@ static uint32_t vk_unpack_quads(
         vk_unpack_f16x4(g->shadow, &q[i].shadow);
         // Custom desktop materials (kind >= 64) fall back to a solid quad.
         // They must never select an internal geometry or pixel-buffer operation.
-        g->meta[0] = q[i].kind < 64 ? q[i].kind : 0;
+        g->meta[0] = kind < 64 ? kind : 0;
         g->meta[1] = flags;
         g->pad[0] = 0u;
         g->pad[1] = 0u;
+        bool material = pending_companion && (kind == UI_KIND_GLASS || kind == UI_KIND_GLASS_PILL) &&
+                        (flags & UI_FLAG_GLASS_MATERIAL) != 0u && glass != NULL && glass_n != NULL;
+        if (material) {
+            uint32_t gi = *glass_n;
+            if (gi < glass_cap) {
+                glass[gi].quad = out_n - 1u;
+                vk_unpack_glass_optics(&companion, glass[gi].opt);
+                *glass_n = gi + 1u;
+                g->pad[0] = gi + 1u;
+                uint32_t bucket = ((flags & UI_FLAG_OVERLAY) ? 256u : 0u) | ui_draw_band(flags);
+                if (glass_bands != NULL) glass_bands[bucket] = 1u;
+                if (glass_blur != NULL && glass[gi].opt[0][0] > glass_blur[bucket]) {
+                    glass_blur[bucket] = glass[gi].opt[0][0];
+                }
+            }
+        }
         memcpy(g->clip_radii, clip_radii, sizeof(clip_radii));
         if (quad_band_counts != NULL) {
             quad_band_counts[((flags & UI_FLAG_OVERLAY) != 0u ? 256u : 0u) | ui_draw_band(flags)]++;
@@ -687,12 +807,13 @@ static bool vk_pick_physical_device(BloodAndroidRenderer *r) {
     return true;
 }
 
-static bool vk_create_render_pass(BloodAndroidRenderer *r, VkFormat fmt, bool card) {
+static bool vk_make_render_pass(BloodAndroidRenderer *r, VkFormat fmt, VkAttachmentLoadOp load_op,
+    VkImageLayout initial_layout, VkImageLayout final_layout, VkRenderPass *out) {
     const VkAttachmentDescription att = {
         .format = fmt, .samples = VK_SAMPLE_COUNT_1_BIT,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .loadOp = load_op, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = card ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        .initialLayout = initial_layout, .finalLayout = final_layout,
     };
     const VkAttachmentReference ref = { .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
     const VkSubpassDescription sub = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1u, .pColorAttachments = &ref };
@@ -710,14 +831,40 @@ static bool vk_create_render_pass(BloodAndroidRenderer *r, VkFormat fmt, bool ca
     VkRenderPass tmp = VK_NULL_HANDLE;
     VkResult rc = r->vk.CreateRenderPass(r->device, &ci, NULL, &tmp);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
-    if (card) r->card.pass = tmp;
-    else r->render_pass = tmp;
+    *out = tmp;
     return true;
 }
 
-static bool vk_create_pipeline(BloodAndroidRenderer *r, bool card) {
-    const VkShaderModuleCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = card ? sizeof(card_vert) : sizeof(k_blood_android_quad_vert_spv), .pCode = card ? card_vert : k_blood_android_quad_vert_spv };
-    const VkShaderModuleCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = card ? sizeof(card_frag) : sizeof(k_blood_android_quad_frag_spv), .pCode = card ? card_frag : k_blood_android_quad_frag_spv };
+// Scene clear pass: final layout stays COLOR_ATTACHMENT_OPTIMAL because the scene
+// renders into an offscreen target and is copied to the swapchain after all bands.
+static bool vk_create_render_pass(BloodAndroidRenderer *r, VkFormat fmt, bool card) {
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VkAttachmentLoadOp load = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    VkImageLayout initial = card ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkImageLayout final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    if (!vk_make_render_pass(r, fmt, load, initial, final_layout, &pass)) return false;
+    if (card) r->card.pass = pass;
+    else r->render_pass = pass;
+    return true;
+}
+
+static bool vk_create_scene_load_pass(BloodAndroidRenderer *r, VkFormat fmt) {
+    if (r->scene_load_pass != VK_NULL_HANDLE) return true;
+    VkRenderPass pass = VK_NULL_HANDLE;
+    if (!vk_make_render_pass(r, fmt, VK_ATTACHMENT_LOAD_OP_LOAD,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &pass)) {
+        return false;
+    }
+    r->scene_load_pass = pass;
+    return true;
+}
+
+static bool vk_create_material_pipeline(BloodAndroidRenderer *r,
+    const uint32_t *vert_spv, size_t vert_size, const uint32_t *frag_spv, size_t frag_size,
+    VkPipelineLayout layout, VkRenderPass render_pass, bool vertex_input, bool blend_enable,
+    VkPipeline *out) {
+    const VkShaderModuleCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = vert_size, .pCode = vert_spv };
+    const VkShaderModuleCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = frag_size, .pCode = frag_spv };
     VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE, mod_tmp = VK_NULL_HANDLE;
     VkResult rc = r->vk.CreateShaderModule(r->device, &vci, NULL, &mod_tmp);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
@@ -748,32 +895,46 @@ static bool vk_create_pipeline(BloodAndroidRenderer *r, bool card) {
     };
     const VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
     const VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 1u, .pVertexBindingDescriptions = &binding, .vertexAttributeDescriptionCount = 9u, .pVertexAttributeDescriptions = attrs };
+    const VkPipelineVertexInputStateCreateInfo empty = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     const VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
     const VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1u, .scissorCount = 1u };
     const VkPipelineDynamicStateCreateInfo dyn = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2u, .pDynamicStates = dyn_states };
     const VkPipelineRasterizationStateCreateInfo rast = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_CLOCKWISE, .lineWidth = 1.0f };
     const VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
     const VkPipelineColorBlendAttachmentState batt = {
-        .blendEnable = VK_TRUE,
+        .blendEnable = blend_enable ? VK_TRUE : VK_FALSE,
         .srcColorBlendFactor = VK_BLEND_FACTOR_ONE, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .colorBlendOp = VK_BLEND_OP_ADD,
         .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .alphaBlendOp = VK_BLEND_OP_ADD,
         .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
     };
     const VkPipelineColorBlendStateCreateInfo blend = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1u, .pAttachments = &batt };
-    const VkPipelineVertexInputStateCreateInfo empty = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     const VkGraphicsPipelineCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .stageCount = 2u, .pStages = stages, .pVertexInputState = card ? &empty : &vi, .pInputAssemblyState = &ia,
+        .stageCount = 2u, .pStages = stages, .pVertexInputState = vertex_input ? &vi : &empty, .pInputAssemblyState = &ia,
         .pViewportState = &vp, .pRasterizationState = &rast, .pMultisampleState = &ms,
-        .pColorBlendState = &blend, .pDynamicState = &dyn, .layout = card ? r->card.layout : r->pipeline_layout, .renderPass = r->render_pass,
+        .pColorBlendState = &blend, .pDynamicState = &dyn, .layout = layout, .renderPass = render_pass,
     };
     VkPipeline pipe_tmp = VK_NULL_HANDLE;
     rc = r->vk.CreateGraphicsPipelines(r->device, VK_NULL_HANDLE, 1u, &ci, NULL, &pipe_tmp);
     r->vk.DestroyShaderModule(r->device, frag, NULL);
     r->vk.DestroyShaderModule(r->device, vert, NULL);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
-    if (card) r->card.pipeline = pipe_tmp;
-    else r->pipeline = pipe_tmp;
+    *out = pipe_tmp;
+    return true;
+}
+
+static bool vk_create_pipeline(BloodAndroidRenderer *r, bool card) {
+    const uint32_t *vs = card ? card_vert : k_blood_android_quad_vert_spv;
+    size_t vs_size = card ? sizeof(card_vert) : sizeof(k_blood_android_quad_vert_spv);
+    const uint32_t *fs = card ? card_frag : k_blood_android_quad_frag_spv;
+    size_t fs_size = card ? sizeof(card_frag) : sizeof(k_blood_android_quad_frag_spv);
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (!vk_create_material_pipeline(r, vs, vs_size, fs, fs_size,
+            card ? r->card.layout : r->pipeline_layout, r->render_pass, !card, true, &pipe)) {
+        return false;
+    }
+    if (card) r->card.pipeline = pipe;
+    else r->pipeline = pipe;
     return true;
 }
 
@@ -981,9 +1142,177 @@ fail:
     return false;
 }
 
+static uint32_t vk_pick_image_memory_type(const BloodAndroidRenderer *r, const VkMemoryRequirements *req) {
+    uint32_t mt = UINT32_MAX;
+    for (uint32_t i = 0u; i < r->mem_props.memoryTypeCount; i++) {
+        if (!(req->memoryTypeBits & (1u << i))) continue;
+        mt = i;
+        if (r->mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) break;
+    }
+    return mt;
+}
+
+static void vk_destroy_image_resource(BloodAndroidRenderer *r, VkImage *image,
+    VkDeviceMemory *memory, VkImageView *view) {
+    if (view != NULL && *view != VK_NULL_HANDLE) {
+        if (r->vk.DestroyImageView != NULL) r->vk.DestroyImageView(r->device, *view, NULL);
+        *view = VK_NULL_HANDLE;
+    }
+    if (memory != NULL && *memory != VK_NULL_HANDLE) {
+        if (r->vk.FreeMemory != NULL) r->vk.FreeMemory(r->device, *memory, NULL);
+        *memory = VK_NULL_HANDLE;
+    }
+    if (image != NULL && *image != VK_NULL_HANDLE) {
+        if (r->vk.DestroyImage != NULL) r->vk.DestroyImage(r->device, *image, NULL);
+        *image = VK_NULL_HANDLE;
+    }
+}
+
+// Publishes all three handles only on success; cleans up partially created handles.
+static bool vk_create_image_resource(BloodAndroidRenderer *r, VkExtent2D size, VkFormat fmt,
+    VkImageUsageFlags usage, VkImage *out_image, VkDeviceMemory *out_memory, VkImageView *out_view) {
+    if (size.width == 0u || size.height == 0u) return false;
+    const VkImageCreateInfo image_ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D, .format = fmt,
+        .extent = { size.width, size.height, 1u }, .mipLevels = 1u, .arrayLayers = 1u,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkResult rc = r->vk.CreateImage(r->device, &image_ci, NULL, &image);
+    if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+    VkMemoryRequirements req;
+    r->vk.GetImageMemoryRequirements(r->device, image, &req);
+    uint32_t mt = vk_pick_image_memory_type(r, &req);
+    if (mt == UINT32_MAX) { vk_destroy_image_resource(r, &image, &memory, &view); return false; }
+    const VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = mt };
+    rc = r->vk.AllocateMemory(r->device, &alloc, NULL, &memory);
+    if (rc != VK_SUCCESS) { vk_note_err(r, rc); vk_destroy_image_resource(r, &image, &memory, &view); return false; }
+    rc = r->vk.BindImageMemory(r->device, image, memory, 0u);
+    if (rc != VK_SUCCESS) { vk_note_err(r, rc); vk_destroy_image_resource(r, &image, &memory, &view); return false; }
+    const VkImageViewCreateInfo view_ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u } };
+    rc = r->vk.CreateImageView(r->device, &view_ci, NULL, &view);
+    if (rc != VK_SUCCESS) { vk_note_err(r, rc); vk_destroy_image_resource(r, &image, &memory, &view); return false; }
+    *out_image = image;
+    *out_memory = memory;
+    *out_view = view;
+    return true;
+}
+
+static bool vk_create_framebuffer(BloodAndroidRenderer *r, VkRenderPass pass, VkImageView view,
+    VkExtent2D size, VkFramebuffer *out) {
+    if (pass == VK_NULL_HANDLE || view == VK_NULL_HANDLE || size.width == 0u || size.height == 0u) return false;
+    const VkFramebufferCreateInfo fb_ci = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = pass, .attachmentCount = 1u, .pAttachments = &view,
+        .width = size.width, .height = size.height, .layers = 1u };
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkResult rc = r->vk.CreateFramebuffer(r->device, &fb_ci, NULL, &fb);
+    if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+    *out = fb;
+    return true;
+}
+
+static void vk_scene_destroy(BloodAndroidRenderer *r) {
+    if (r->scene.fb_load != VK_NULL_HANDLE && r->vk.DestroyFramebuffer != NULL)
+        r->vk.DestroyFramebuffer(r->device, r->scene.fb_load, NULL);
+    if (r->scene.fb != VK_NULL_HANDLE && r->vk.DestroyFramebuffer != NULL)
+        r->vk.DestroyFramebuffer(r->device, r->scene.fb, NULL);
+    vk_destroy_image_resource(r, &r->scene.image, &r->scene.memory, &r->scene.view);
+    r->scene = (SceneTarget){0};
+}
+
+// Ensures the offscreen scene target matches the given swapchain extent and view format.
+static bool vk_ensure_scene_target(BloodAndroidRenderer *r, VkExtent2D extent) {
+    if (r->scene.image != VK_NULL_HANDLE && r->scene.format == r->view_format &&
+        r->scene.size.width == extent.width && r->scene.size.height == extent.height) {
+        if (r->scene_load_pass != VK_NULL_HANDLE && r->scene.fb_load == VK_NULL_HANDLE) {
+            if (!vk_create_framebuffer(r, r->scene_load_pass, r->scene.view, extent, &r->scene.fb_load)) return false;
+        }
+        return true;
+    }
+    vk_scene_destroy(r);
+    if (r->render_pass == VK_NULL_HANDLE) return false;
+    if (extent.width == 0u || extent.height == 0u ||
+        extent.width > r->max_image_dim_2d || extent.height > r->max_image_dim_2d ||
+        extent.width > r->max_fb_width || extent.height > r->max_fb_height) return false;
+    if (!vk_create_image_resource(r, extent, r->view_format,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &r->scene.image, &r->scene.memory, &r->scene.view)) {
+        return false;
+    }
+    if (!vk_create_framebuffer(r, r->render_pass, r->scene.view, extent, &r->scene.fb)) {
+        vk_scene_destroy(r);
+        return false;
+    }
+    if (r->scene_load_pass != VK_NULL_HANDLE &&
+        !vk_create_framebuffer(r, r->scene_load_pass, r->scene.view, extent, &r->scene.fb_load)) {
+        vk_scene_destroy(r);
+        return false;
+    }
+    r->scene.size = extent;
+    r->scene.format = r->view_format;
+    return true;
+}
+
+static void vk_glass_destroy_textures(BloodAndroidRenderer *r) {
+    Glass *g = &r->glass;
+    for (uint32_t i = 0u; i < 2u; i++) {
+        if (g->blur_fb[i] != VK_NULL_HANDLE && r->vk.DestroyFramebuffer != NULL)
+            r->vk.DestroyFramebuffer(r->device, g->blur_fb[i], NULL);
+        g->blur_fb[i] = VK_NULL_HANDLE;
+        vk_destroy_image_resource(r, &g->blur_image[i], &g->blur_memory[i], &g->blur_view[i]);
+    }
+    vk_destroy_image_resource(r, &g->capture_image, &g->capture_memory, &g->capture_view);
+    g->capture_size = (VkExtent2D){0};
+    g->blur_size = (VkExtent2D){0};
+    g->textures_ready = false;
+}
+
+static void vk_glass_destroy_pipeline(BloodAndroidRenderer *r) {
+    Glass *g = &r->glass;
+    if (g->glass_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL)
+        r->vk.DestroyPipeline(r->device, g->glass_pipeline, NULL);
+    if (g->blur_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL)
+        r->vk.DestroyPipeline(r->device, g->blur_pipeline, NULL);
+    if (g->glass_layout != VK_NULL_HANDLE && r->vk.DestroyPipelineLayout != NULL)
+        r->vk.DestroyPipelineLayout(r->device, g->glass_layout, NULL);
+    if (g->blur_layout != VK_NULL_HANDLE && r->vk.DestroyPipelineLayout != NULL)
+        r->vk.DestroyPipelineLayout(r->device, g->blur_layout, NULL);
+    if (g->pool != VK_NULL_HANDLE && r->vk.DestroyDescriptorPool != NULL)
+        r->vk.DestroyDescriptorPool(r->device, g->pool, NULL);
+    if (g->glass_dsl != VK_NULL_HANDLE && r->vk.DestroyDescriptorSetLayout != NULL)
+        r->vk.DestroyDescriptorSetLayout(r->device, g->glass_dsl, NULL);
+    if (g->blur_dsl != VK_NULL_HANDLE && r->vk.DestroyDescriptorSetLayout != NULL)
+        r->vk.DestroyDescriptorSetLayout(r->device, g->blur_dsl, NULL);
+    if (g->sampler != VK_NULL_HANDLE && r->vk.DestroySampler != NULL)
+        r->vk.DestroySampler(r->device, g->sampler, NULL);
+    if (g->blur_pass != VK_NULL_HANDLE && r->vk.DestroyRenderPass != NULL)
+        r->vk.DestroyRenderPass(r->device, g->blur_pass, NULL);
+    g->glass_pipeline = g->blur_pipeline = VK_NULL_HANDLE;
+    g->glass_layout = g->blur_layout = VK_NULL_HANDLE;
+    g->pool = VK_NULL_HANDLE;
+    g->glass_dsl = g->blur_dsl = VK_NULL_HANDLE;
+    g->sampler = VK_NULL_HANDLE;
+    g->blur_pass = VK_NULL_HANDLE;
+    g->glass_set = VK_NULL_HANDLE;
+    g->blur_sets[0] = g->blur_sets[1] = g->blur_sets[2] = VK_NULL_HANDLE;
+    g->pipeline_ready = false;
+}
+
+static void vk_glass_destroy(BloodAndroidRenderer *r) {
+    vk_glass_destroy_textures(r);
+    vk_glass_destroy_pipeline(r);
+}
+
 // Caller must ensure the device is idle (or lost) before calling.
 static void vk_destroy_swapchain(BloodAndroidRenderer *r) {
     card_free_all_textures(r);
+    vk_scene_destroy(r);
+    vk_glass_destroy_textures(r);
     for (uint32_t i = 0u; i < r->image_count; i++) {
         if (r->framebuffers && r->framebuffers[i] != VK_NULL_HANDLE) r->vk.DestroyFramebuffer(r->device, r->framebuffers[i], NULL);
         if (r->image_views && r->image_views[i] != VK_NULL_HANDLE) r->vk.DestroyImageView(r->device, r->image_views[i], NULL);
@@ -991,6 +1320,8 @@ static void vk_destroy_swapchain(BloodAndroidRenderer *r) {
     }
     free(r->framebuffers); free(r->image_views); free(r->render_finished); free(r->images_in_flight);
     r->framebuffers = NULL; r->image_views = NULL; r->render_finished = NULL; r->images_in_flight = NULL;
+    free(r->swapchain_images);
+    r->swapchain_images = NULL;
     r->image_count = 0u; r->extent = (VkExtent2D){ 0u, 0u };
     r->swapchain_format = VK_FORMAT_UNDEFINED;
     if (r->swapchain != VK_NULL_HANDLE) {
@@ -1003,7 +1334,13 @@ static bool vk_ensure_pipeline(BloodAndroidRenderer *r, VkFormat view_fmt) {
     if (r->view_format == view_fmt && r->render_pass != VK_NULL_HANDLE && r->pipeline != VK_NULL_HANDLE) return true;
     bool had_card = r->card.pipeline != VK_NULL_HANDLE;
     card_destroy(r);
+    vk_glass_destroy(r);
+    vk_scene_destroy(r);
     if (r->pipeline != VK_NULL_HANDLE) { r->vk.DestroyPipeline(r->device, r->pipeline, NULL); r->pipeline = VK_NULL_HANDLE; }
+    if (r->scene_load_pass != VK_NULL_HANDLE) {
+        r->vk.DestroyRenderPass(r->device, r->scene_load_pass, NULL);
+        r->scene_load_pass = VK_NULL_HANDLE;
+    }
     if (r->render_pass != VK_NULL_HANDLE) { r->vk.DestroyRenderPass(r->device, r->render_pass, NULL); r->render_pass = VK_NULL_HANDLE; }
     r->view_format = VK_FORMAT_UNDEFINED;
     if (!vk_create_render_pass(r, view_fmt, false) || !vk_create_pipeline(r, false)) return false;
@@ -1082,7 +1419,8 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
     VkSurfaceCapabilitiesKHR caps;
     VkResult rc = r->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(r->phys_device, r->surface, &caps);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto fail; }
-    if ((caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0u) {
+    if ((caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0u ||
+        (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u) {
         r->surface_lost = true;
         goto fail;
     }
@@ -1122,7 +1460,7 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
         .flags = fmt.mutable_format ? VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR : 0u,
         .surface = r->surface, .minImageCount = req_imgs,
         .imageFormat = fmt.swapchain_format, .imageColorSpace = fmt.color_space, .imageExtent = extent,
-        .imageArrayLayers = 1u, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageArrayLayers = 1u, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = pre_transform,
         .compositeAlpha = alpha, .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE,
     };
@@ -1133,18 +1471,21 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
 
     uint32_t n = 0u;
     if (!vk_ensure_pipeline(r, fmt.view_format)) goto fail;
+    if (!vk_ensure_scene_target(r, extent)) goto fail;
     rc = r->vk.GetSwapchainImagesKHR(r->device, r->swapchain, &n, NULL);
     if (rc != VK_SUCCESS || n == 0u) { if (rc != VK_SUCCESS) vk_note_err(r, rc); goto fail; }
 
     imgs = vk_alloc_n(n, sizeof(*imgs));
+    r->swapchain_images = vk_alloc_n(n, sizeof(*r->swapchain_images));
     r->image_views = vk_alloc_n(n, sizeof(*r->image_views));
     r->framebuffers = vk_alloc_n(n, sizeof(*r->framebuffers));
     r->render_finished = vk_alloc_n(n, sizeof(*r->render_finished));
     r->images_in_flight = vk_alloc_n(n, sizeof(*r->images_in_flight));
     r->image_count = n;
-    if (!imgs || !r->image_views || !r->framebuffers || !r->render_finished || !r->images_in_flight) goto fail;
+    if (!imgs || !r->swapchain_images || !r->image_views || !r->framebuffers || !r->render_finished || !r->images_in_flight) goto fail;
     rc = r->vk.GetSwapchainImagesKHR(r->device, r->swapchain, &n, imgs);
     if (rc != VK_SUCCESS || n != r->image_count) { if (rc != VK_SUCCESS) vk_note_err(r, rc); goto fail; }
+    memcpy(r->swapchain_images, imgs, (size_t)n * sizeof(*imgs));
 
     const VkSemaphoreCreateInfo sem_ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     for (uint32_t i = 0u; i < n; i++) {
@@ -1287,6 +1628,21 @@ static bool vk_ensure_scratch(BloodAndroidRenderer *r, uint32_t needed) {
     return true;
 }
 
+static bool vk_ensure_glass_scratch(BloodAndroidRenderer *r, uint32_t needed) {
+    if (needed == 0u || needed <= r->glass_scratch_cap) return true;
+    if (needed > BLOOD_VK_MAX_QUADS) return false;
+    uint32_t cap = r->glass_scratch_cap == 0u ? BLOOD_VK_INITIAL_QUADS : r->glass_scratch_cap;
+    while (cap < needed) cap = cap > BLOOD_VK_MAX_QUADS / 2u ? BLOOD_VK_MAX_QUADS : cap * 2u;
+    if ((size_t)cap > SIZE_MAX / sizeof(VkGlassItem)) return false;
+    size_t align = _Alignof(VkGlassItem) < sizeof(void *) ? sizeof(void *) : _Alignof(VkGlassItem);
+    void *mem = NULL;
+    if (posix_memalign(&mem, align, (size_t)cap * sizeof(VkGlassItem)) != 0 || mem == NULL) return false;
+    free(r->glass_scratch);
+    r->glass_scratch = (VkGlassItem *)mem;
+    r->glass_scratch_cap = cap;
+    return true;
+}
+
 static void vk_destroy_vb(const BloodAndroidRenderer *r, BloodVkFrame *f) {
     if (f->vb_mem != VK_NULL_HANDLE) {
         if (f->vb_mapped != NULL) { r->vk.UnmapMemory(r->device, f->vb_mem); f->vb_mapped = NULL; }
@@ -1383,6 +1739,10 @@ typedef struct VkDraws {
     CardMarkers cards;
     uint32_t first[DRAW_TYPES];
     uint32_t counts[DRAW_TYPES][BLOOD_VK_TEXT_BUCKETS];
+    uint8_t glass_band[BLOOD_VK_TEXT_BUCKETS];
+    float glass_blur[BLOOD_VK_TEXT_BUCKETS];
+    VkGlassItem *glass;
+    uint32_t glass_count;
 } VkDraws;
 
 // Additional kinds use the existing instance layout. Only the vertex shader
@@ -1402,7 +1762,10 @@ static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws 
     uint32_t base, ov;
     void *scratch = r->quad_scratch;
     ui_partition_quads_banded(q, nq, nc, scratch, nq, &base, NULL, NULL, &ov, NULL, NULL);
-    uint32_t n = vk_unpack_quads(dst, scratch, base + ov, clips, nc, draws->counts[RECT], &draws->cards);
+    draws->glass = r->glass_scratch;
+    draws->glass_count = 0u;
+    uint32_t n = vk_unpack_quads(dst, scratch, base + ov, clips, nc, draws->counts[RECT], &draws->cards,
+        draws->glass, r->glass_scratch_cap, &draws->glass_count, draws->glass_band, draws->glass_blur);
     for (uint32_t mi = 0u; mi < draws->cards.count; mi++) {
         const QuadInst *mk = &draws->cards.items[mi];
         if (mk->kind == VK_CARD_STRETCH && (mk->flags & UI_FLAG_CLIP_INDEX) != 0u) {
@@ -1938,10 +2301,330 @@ static uint32_t card_prepare_all(BloodAndroidRenderer *r, const BloodVkFrame *f,
     return out_n;
 }
 
+static void vk_glass_blur_extent(VkExtent2D full, VkExtent2D *out) {
+    out->width = full.width > 0u ? (full.width + 1u) / 2u : 1u;
+    out->height = full.height > 0u ? (full.height + 1u) / 2u : 1u;
+    if (out->width == 0u) out->width = 1u;
+    if (out->height == 0u) out->height = 1u;
+}
+
+// Separable Gaussian schedule at half-point resolution. sigma_half is the
+// requested blur sigma in half-res texels; repeated passes each use sigma/sqrt(iters)
+// so the combined kernel matches the requested sigma while keeping every pass narrow.
+static void vk_glass_blur_params(float blur_pt, float scale, uint32_t *iters_out,
+    float *sigma_out, float *step_out) {
+    float s = (isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
+    float sigma_half = (isfinite(blur_pt) && blur_pt > 0.001f) ? blur_pt * s * 0.5f : 0.0f;
+    if (!(sigma_half > 0.001f)) {
+        *iters_out = 0u;
+        *sigma_out = 0.0f;
+        *step_out = 1.0f;
+        return;
+    }
+    uint32_t iters = 1u;
+    while (iters < BLOOD_VK_MAX_BLUR_ITERS && sigma_half > 4.0f * (float)iters) iters++;
+    float sigma_pass = sigma_half / sqrtf((float)iters);
+    if (!(sigma_pass > 0.0001f)) sigma_pass = 0.0001f;
+    float step = sigma_pass * 3.0f / 8.0f;
+    if (step < 1.0f) step = 1.0f;
+    *iters_out = iters;
+    *sigma_out = sigma_pass;
+    *step_out = step;
+}
+
+static void vk_barrier_image(BloodAndroidRenderer *r, VkCommandBuffer cmd, VkImage image,
+    VkImageLayout old_layout, VkImageLayout new_layout,
+    VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+    VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+    if (r->vk.CmdPipelineBarrier == NULL) return;
+    const VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = src_access, .dstAccessMask = dst_access,
+        .oldLayout = old_layout, .newLayout = new_layout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u } };
+    r->vk.CmdPipelineBarrier(cmd, src_stage, dst_stage, 0u, 0u, NULL, 0u, NULL, 1u, &b);
+}
+
+static bool vk_glass_ensure_pipeline(BloodAndroidRenderer *r) {
+    Glass *g = &r->glass;
+    if (g->pipeline_ready) return true;
+    if (r->view_format == VK_FORMAT_UNDEFINED || r->render_pass == VK_NULL_HANDLE) return false;
+    VkFormatProperties fp;
+    r->vk.GetPhysicalDeviceFormatProperties(r->phys_device, r->view_format, &fp);
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if ((fp.optimalTilingFeatures & need) != need) return false;
+    if (!vk_create_scene_load_pass(r, r->view_format)) return false;
+    if (r->scene.view != VK_NULL_HANDLE && r->scene.fb_load == VK_NULL_HANDLE &&
+        !vk_create_framebuffer(r, r->scene_load_pass, r->scene.view, r->extent, &r->scene.fb_load)) {
+        return false;
+    }
+    if (g->blur_pass == VK_NULL_HANDLE &&
+        !vk_make_render_pass(r, r->view_format, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            &g->blur_pass)) {
+        vk_glass_destroy_pipeline(r);
+        return false;
+    }
+    VkResult rc = VK_SUCCESS;
+#define GLASS_CREATE(fn, info, field) do { \
+    rc = r->vk.fn(r->device, &info, NULL, &g->field); \
+    if (rc != VK_SUCCESS) { g->field = VK_NULL_HANDLE; goto fail; } \
+} while (0)
+    if (g->sampler == VK_NULL_HANDLE) {
+        VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .minLod = 0.0f, .maxLod = 0.0f };
+        GLASS_CREATE(CreateSampler, sampler, sampler);
+    }
+    if (g->glass_dsl == VK_NULL_HANDLE) {
+        VkDescriptorSetLayoutBinding bindings[2] = {
+            { 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+        };
+        VkDescriptorSetLayoutCreateInfo dsl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 2u, .pBindings = bindings };
+        GLASS_CREATE(CreateDescriptorSetLayout, dsl, glass_dsl);
+    }
+    if (g->blur_dsl == VK_NULL_HANDLE) {
+        VkDescriptorSetLayoutBinding binding = { 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+        VkDescriptorSetLayoutCreateInfo dsl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1u, .pBindings = &binding };
+        GLASS_CREATE(CreateDescriptorSetLayout, dsl, blur_dsl);
+    }
+    if (g->pool == VK_NULL_HANDLE) {
+        VkDescriptorPoolSize count = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5u };
+        VkDescriptorPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = 4u, .poolSizeCount = 1u, .pPoolSizes = &count };
+        GLASS_CREATE(CreateDescriptorPool, pool, pool);
+        VkDescriptorSetAllocateInfo sets = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = g->pool, .descriptorSetCount = 1u, .pSetLayouts = &g->glass_dsl };
+        rc = r->vk.AllocateDescriptorSets(r->device, &sets, &g->glass_set);
+        if (rc != VK_SUCCESS) { g->glass_set = VK_NULL_HANDLE; goto fail; }
+        sets.pSetLayouts = &g->blur_dsl;
+        for (uint32_t i = 0u; i < 3u; i++) {
+            rc = r->vk.AllocateDescriptorSets(r->device, &sets, &g->blur_sets[i]);
+            if (rc != VK_SUCCESS) { g->blur_sets[i] = VK_NULL_HANDLE; goto fail; }
+        }
+    }
+    if (g->glass_layout == VK_NULL_HANDLE) {
+        VkPushConstantRange range = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(VkGlassPushConstants) };
+        VkPipelineLayoutCreateInfo layout = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1u, .pSetLayouts = &g->glass_dsl,
+            .pushConstantRangeCount = 1u, .pPushConstantRanges = &range };
+        GLASS_CREATE(CreatePipelineLayout, layout, glass_layout);
+    }
+    if (g->blur_layout == VK_NULL_HANDLE) {
+        VkPushConstantRange range = { VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(VkBlurPushConstants) };
+        VkPipelineLayoutCreateInfo layout = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1u, .pSetLayouts = &g->blur_dsl,
+            .pushConstantRangeCount = 1u, .pPushConstantRanges = &range };
+        GLASS_CREATE(CreatePipelineLayout, layout, blur_layout);
+    }
+    if (g->glass_pipeline == VK_NULL_HANDLE) {
+        if (!vk_create_material_pipeline(r, k_blood_android_glass_vert_spv, sizeof(k_blood_android_glass_vert_spv),
+                k_blood_android_glass_frag_spv, sizeof(k_blood_android_glass_frag_spv),
+                g->glass_layout, r->render_pass, true, true, &g->glass_pipeline)) {
+            goto fail;
+        }
+    }
+    if (g->blur_pipeline == VK_NULL_HANDLE) {
+        if (!vk_create_material_pipeline(r, k_blood_android_blur_vert_spv, sizeof(k_blood_android_blur_vert_spv),
+                k_blood_android_blur_frag_spv, sizeof(k_blood_android_blur_frag_spv),
+                g->blur_layout, g->blur_pass, false, false, &g->blur_pipeline)) {
+            goto fail;
+        }
+    }
+#undef GLASS_CREATE
+    g->pipeline_ready = true;
+    return true;
+fail:
+    if (rc != VK_SUCCESS) vk_note_err(r, rc);
+    vk_glass_destroy_pipeline(r);
+    return false;
+}
+
+static bool vk_glass_ensure_textures(BloodAndroidRenderer *r) {
+    Glass *g = &r->glass;
+    if (!g->pipeline_ready) return false;
+    if (g->textures_ready && g->capture_size.width == r->extent.width &&
+        g->capture_size.height == r->extent.height) return true;
+    vk_glass_destroy_textures(r);
+    if (r->extent.width == 0u || r->extent.height == 0u ||
+        r->extent.width > r->max_image_dim_2d || r->extent.height > r->max_image_dim_2d) {
+        return false;
+    }
+    VkExtent2D blur_ext;
+    vk_glass_blur_extent(r->extent, &blur_ext);
+    if (blur_ext.width > r->max_image_dim_2d || blur_ext.height > r->max_image_dim_2d ||
+        blur_ext.width > r->max_fb_width || blur_ext.height > r->max_fb_height) {
+        return false;
+    }
+    if (!vk_create_image_resource(r, r->extent, r->view_format,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &g->capture_image, &g->capture_memory, &g->capture_view)) {
+        goto fail;
+    }
+    for (uint32_t i = 0u; i < 2u; i++) {
+        if (!vk_create_image_resource(r, blur_ext, r->view_format,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                &g->blur_image[i], &g->blur_memory[i], &g->blur_view[i])) {
+            goto fail;
+        }
+        if (!vk_create_framebuffer(r, g->blur_pass, g->blur_view[i], blur_ext, &g->blur_fb[i])) goto fail;
+    }
+    const VkDescriptorImageInfo cap = { g->sampler, g->capture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    const VkDescriptorImageInfo blur_a = { g->sampler, g->blur_view[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    const VkDescriptorImageInfo blur_b = { g->sampler, g->blur_view[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet writes[5] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->glass_set, .dstBinding = 0u,
+          .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &cap },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->glass_set, .dstBinding = 1u,
+          .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &blur_b },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->blur_sets[0], .dstBinding = 0u,
+          .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &cap },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->blur_sets[1], .dstBinding = 0u,
+          .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &blur_a },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->blur_sets[2], .dstBinding = 0u,
+          .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &blur_b },
+    };
+    r->vk.UpdateDescriptorSets(r->device, 5u, writes, 0u, NULL);
+    g->capture_size = r->extent;
+    g->blur_size = blur_ext;
+    g->textures_ready = true;
+    return true;
+fail:
+    vk_glass_destroy_textures(r);
+    return false;
+}
+
+static void vk_record_blur_pass(BloodAndroidRenderer *r, VkCommandBuffer cmd, uint32_t target_idx,
+    uint32_t source_set_idx, float dir_x, float dir_y, float sigma, float step) {
+    Glass *g = &r->glass;
+    VkImage target = g->blur_image[target_idx];
+    vk_barrier_image(r, cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    const VkClearValue clear = { .color = { .float32 = { 0, 0, 0, 0 } } };
+    const VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = g->blur_pass, .framebuffer = g->blur_fb[target_idx],
+        .renderArea = { .extent = g->blur_size }, .clearValueCount = 1u, .pClearValues = &clear };
+    const VkViewport vp = { 0.0f, 0.0f, (float)g->blur_size.width, (float)g->blur_size.height, 0.0f, 1.0f };
+    const VkRect2D sc = { .extent = g->blur_size };
+    // Offsets are measured in half-resolution output texels; the sampler's
+    // bilinear filter reads the full-res capture or the half-res ping-pong source.
+    const VkBlurPushConstants pc = {
+        { dir_x / (float)g->blur_size.width, dir_y / (float)g->blur_size.height }, sigma, step };
+    r->vk.CmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+    r->vk.CmdSetViewport(cmd, 0u, 1u, &vp);
+    r->vk.CmdSetScissor(cmd, 0u, 1u, &sc);
+    r->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->blur_pipeline);
+    r->vk.CmdPushConstants(cmd, g->blur_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(pc), &pc);
+    r->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->blur_layout,
+        0u, 1u, &g->blur_sets[source_set_idx], 0u, NULL);
+    r->vk.CmdDraw(cmd, 3u, 1u, 0u, 0u);
+    r->vk.CmdEndRenderPass(cmd);
+    vk_barrier_image(r, cmd, target, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+}
+
+// Copies the current offscreen scene into the capture texture and refreshes the
+// half-resolution blur ping-pong result (blur_image[1]) for one glass band.
+static void vk_record_glass_capture(BloodAndroidRenderer *r, VkCommandBuffer cmd, float blur_pt) {
+    Glass *g = &r->glass;
+    const VkImageCopy region = {
+        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .extent = { r->extent.width, r->extent.height, 1u },
+    };
+    vk_barrier_image(r, cmd, r->scene.image,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    vk_barrier_image(r, cmd, g->capture_image,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    r->vk.CmdCopyImage(cmd, r->scene.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        g->capture_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+    vk_barrier_image(r, cmd, g->capture_image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    vk_barrier_image(r, cmd, r->scene.image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    uint32_t iters = 0u;
+    float sigma = 0.0f, step = 1.0f;
+    vk_glass_blur_params(blur_pt, r->scale, &iters, &sigma, &step);
+    if (iters == 0u) {
+        // Keep the blur texture's descriptor layout consistent even though the
+        // glass shader's blur branch is statically present.
+        vk_barrier_image(r, cmd, g->blur_image[1],
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        return;
+    }
+    for (uint32_t it = 0u; it < iters; it++) {
+        uint32_t h_source_set = it == 0u ? 0u : 2u;
+        vk_record_blur_pass(r, cmd, 0u, h_source_set, 1.0f, 0.0f, sigma, step);
+        vk_record_blur_pass(r, cmd, 1u, 1u, 0.0f, 1.0f, sigma, step);
+    }
+}
+
+static bool vk_draws_have_glass(const VkDraws *draws, const CardRange ranges[], uint32_t card_n) {
+    for (uint32_t b = 0u; b < BLOOD_VK_TEXT_BUCKETS; b++) {
+        if (!draws->glass_band[b]) continue;
+        bool covered = false;
+        for (uint32_t k = 0u; k < card_n; k++) {
+            if (b >= ranges[k].first && b <= ranges[k].last) { covered = true; break; }
+        }
+        if (!covered) return true;
+    }
+    return false;
+}
+
+static void vk_scene_begin(BloodAndroidRenderer *r, VkCommandBuffer cmd, bool load,
+    const VkClearValue *clear, VkExtent2D size) {
+    const VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = load ? r->scene_load_pass : r->render_pass,
+        .framebuffer = load ? r->scene.fb_load : r->scene.fb,
+        .renderArea = { .extent = size }, .clearValueCount = 1u, .pClearValues = clear };
+    const VkViewport vp = { 0.0f, 0.0f, (float)size.width, (float)size.height, 0.0f, 1.0f };
+    const VkRect2D sc = { .extent = size };
+    r->vk.CmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+    r->vk.CmdSetViewport(cmd, 0u, 1u, &vp);
+    r->vk.CmdSetScissor(cmd, 0u, 1u, &sc);
+}
+
+static void vk_scene_bind_quad(BloodAndroidRenderer *r, VkCommandBuffer cmd, const BloodVkFrame *f,
+    const VkQuadPushConstants *pc) {
+    const VkDeviceSize off = f->pixel_capacity;
+    r->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipeline);
+    r->vk.CmdPushConstants(cmd, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        0u, sizeof(*pc), pc);
+    r->vk.CmdBindVertexBuffers(cmd, 0u, 1u, &f->vb, &off);
+    r->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        r->pipeline_layout, 0u, 1u, &f->pixel_set, 0u, NULL);
+}
+
 static bool vk_record_frame(
     BloodAndroidRenderer *r, const BloodVkFrame *f, uint32_t frame_idx, uint32_t img_idx,
     VkDraws *draws,
     const BloodVkTextFramePrep *tprep) {
+    if (r->scene.fb == VK_NULL_HANDLE || r->scene.image == VK_NULL_HANDLE ||
+        r->swapchain_images == NULL || img_idx >= r->image_count) {
+        return false;
+    }
     const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VkResult rc = r->vk.ResetCommandPool(r->device, f->cmd_pool, 0u);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
@@ -1966,78 +2649,46 @@ static bool vk_record_frame(
         r->vk.CmdPipelineBarrier(f->cmd_buf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
     }
-    for (uint32_t pass = 0u; pass <= card_n; pass++) {
-        bool offscreen = pass < card_n;
-        CardRange *cur = offscreen ? &ranges[pass] : NULL;
-        CardSlot *cs = offscreen ? &c->slots[cur->slot] : NULL;
-        if (offscreen && cs->pending == cs->content) continue;
-        VkExtent2D size = offscreen ? cur->size : r->extent;
+
+    // Offscreen card passes (rotation/stretch/scroll-fade/group-opacity) draw their
+    // band range into a card texture before the main scene pass composites it.
+    for (uint32_t pass = 0u; pass < card_n; pass++) {
+        CardRange *cur = &ranges[pass];
+        CardSlot *cs = &c->slots[cur->slot];
+        if (cs->pending == cs->content) continue;
+        VkExtent2D size = cur->size;
         // Widen renderArea by 1 px inside the backing image to clear the linear-filter neighbor texel.
         VkExtent2D area = size;
-        if (offscreen) {
-            if (area.width < cs->size.width) area.width += 1u;
-            if (area.height < cs->size.height) area.height += 1u;
-        }
-        const VkClearValue clear = { .color = { .float32 = { 0, 0, 0, offscreen || r->translucent ? 0.0f : 1.0f } } };
+        if (area.width < cs->size.width) area.width += 1u;
+        if (area.height < cs->size.height) area.height += 1u;
+        const VkClearValue clear = { .color = { .float32 = { 0, 0, 0, 0.0f } } };
         const VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            .renderPass = offscreen ? c->pass : r->render_pass,
-            .framebuffer = offscreen ? cs->framebuffer : r->framebuffers[img_idx],
+            .renderPass = c->pass, .framebuffer = cs->framebuffer,
             .renderArea = { .extent = area }, .clearValueCount = 1, .pClearValues = &clear };
         const VkViewport vp = { 0, 0, (float)size.width, (float)size.height, 0, 1 };
         const VkRect2D sc = { .extent = size };
         r->vk.CmdBeginRenderPass(f->cmd_buf, &rp, VK_SUBPASS_CONTENTS_INLINE);
         r->vk.CmdSetViewport(f->cmd_buf, 0, 1, &vp);
         r->vk.CmdSetScissor(f->cmd_buf, 0, 1, &sc);
-        bool swap_axes = !offscreen && vk_transform_swaps_axes(r->pre_transform);
-        float vp_w = (float)(swap_axes ? size.height : size.width) / s;
-        float vp_h = (float)(swap_axes ? size.width : size.height) / s;
-        uint32_t rot = offscreen ? 0 : vk_transform_rot_bits(r->pre_transform);
-        const VkQuadPushConstants pc = { { vp_w, vp_h }, s, rot | (vk_encoded(r->view_format) ? 4u : 0u) };
-        const BloodVkTextPush tpc = { { vp_w, vp_h }, s, rot };
-        const VkDeviceSize off = f->pixel_capacity;
+        float vp_w = (float)size.width / s;
+        float vp_h = (float)size.height / s;
+        const VkQuadPushConstants pc = { { vp_w, vp_h }, s, vk_encoded(r->view_format) ? 4u : 0u };
+        const BloodVkTextPush tpc = { { vp_w, vp_h }, s, 0u };
         uint32_t bound = 0u, t_off = 0u;
         uint32_t first[DRAW_TYPES];
         memcpy(first, draws->first, sizeof(first));
         for (uint32_t b = 0u; b < BLOOD_VK_TEXT_BUCKETS; b++) {
-            if (offscreen) {
-                if (b > cur->last) break;
-                if (b < cur->first) {
-                    for (uint32_t type = 0; type < DRAW_TYPES; type++) first[type] += draws->counts[type][b];
-                    t_off += tprep->band_counts[b];
-                    continue;
-                }
-            } else if (card_n > 0u) {
-                uint32_t hit = UINT32_MAX;
-                for (uint32_t k = 0u; k < card_n; k++) {
-                    if (b >= ranges[k].first && b <= ranges[k].last) { hit = k; break; }
-                }
-                if (hit != UINT32_MAX) {
-                    if (b == ranges[hit].first) {
-                        CardRange *hr = &ranges[hit];
-                        CardSlot *hs = &c->slots[hr->slot];
-                        hr->pose.viewport[0] = vp_w;
-                        hr->pose.viewport[1] = vp_h;
-                        hr->pose.transform = rot;
-                        r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pipeline);
-                        r->vk.CmdPushConstants(f->cmd_buf, c->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(CardPose), &hr->pose);
-                        r->vk.CmdBindDescriptorSets(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, c->layout, 0, 1, &hs->set, 0, NULL);
-                        r->vk.CmdDraw(f->cmd_buf, 6, 1, 0, 0);
-                        bound = 0u;
-                    }
-                    for (uint32_t type = 0; type < DRAW_TYPES; type++) first[type] += draws->counts[type][b];
-                    t_off += tprep->band_counts[b];
-                    continue;
-                }
+            if (b > cur->last) break;
+            if (b < cur->first) {
+                for (uint32_t type = 0; type < DRAW_TYPES; type++) first[type] += draws->counts[type][b];
+                t_off += tprep->band_counts[b];
+                continue;
             }
-            for (uint32_t type = 0; type < DRAW_TYPES; type++) {
+            for (uint32_t type = 0u; type < DRAW_TYPES; type++) {
                 uint32_t count = draws->counts[type][b];
                 if (!count) continue;
                 if (bound != 1u) {
-                    r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipeline);
-                    r->vk.CmdPushConstants(f->cmd_buf, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(pc), &pc);
-                    r->vk.CmdBindVertexBuffers(f->cmd_buf, 0u, 1u, &f->vb, &off);
-                    r->vk.CmdBindDescriptorSets(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                        r->pipeline_layout, 0, 1, &f->pixel_set, 0, NULL);
+                    vk_scene_bind_quad(r, f->cmd_buf, f, &pc);
                     bound = 1u;
                 }
                 r->vk.CmdDraw(f->cmd_buf, type == TRIANGLE ? 3 : 6, count, 0, first[type]);
@@ -2053,16 +2704,159 @@ static bool vk_record_frame(
             }
         }
         r->vk.CmdEndRenderPass(f->cmd_buf);
-        if (offscreen) {
-            VkImageMemoryBarrier read = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-                .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = cs->image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-            r->vk.CmdPipelineBarrier(f->cmd_buf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &read);
+        VkImageMemoryBarrier read = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = cs->image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        r->vk.CmdPipelineBarrier(f->cmd_buf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &read);
+    }
+
+    bool glass_ready = false;
+    if (vk_draws_have_glass(draws, ranges, card_n)) {
+        glass_ready = vk_glass_ensure_pipeline(r) && vk_glass_ensure_textures(r);
+        if (glass_ready && (r->scene_load_pass == VK_NULL_HANDLE || r->scene.fb_load == VK_NULL_HANDLE)) {
+            glass_ready = false;
         }
     }
+
+    // Main scene pass on the offscreen target; split with load passes around glass captures.
+    VkExtent2D size = r->extent;
+    bool swap_axes = vk_transform_swaps_axes(r->pre_transform);
+    float vp_w = (float)(swap_axes ? size.height : size.width) / s;
+    float vp_h = (float)(swap_axes ? size.width : size.height) / s;
+    uint32_t rot = vk_transform_rot_bits(r->pre_transform);
+    const VkQuadPushConstants pc = { { vp_w, vp_h }, s, rot | (vk_encoded(r->view_format) ? 4u : 0u) };
+    const BloodVkTextPush tpc = { { vp_w, vp_h }, s, rot };
+    const VkClearValue clear_main = { .color = { .float32 = { 0, 0, 0, r->translucent ? 0.0f : 1.0f } } };
+    vk_barrier_image(r, f->cmd_buf, r->scene.image,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    vk_scene_begin(r, f->cmd_buf, false, &clear_main, size);
+    uint32_t bound = 0u, t_off = 0u;
+    uint32_t first[DRAW_TYPES];
+    memcpy(first, draws->first, sizeof(first));
+    VkQuadGpu *verts = (VkQuadGpu *)((uint8_t *)f->vb_mapped + f->pixel_capacity);
+    for (uint32_t b = 0u; b < BLOOD_VK_TEXT_BUCKETS; b++) {
+        if (card_n > 0u) {
+            uint32_t hit = UINT32_MAX;
+            for (uint32_t k = 0u; k < card_n; k++) {
+                if (b >= ranges[k].first && b <= ranges[k].last) { hit = k; break; }
+            }
+            if (hit != UINT32_MAX) {
+                if (b == ranges[hit].first) {
+                    CardRange *hr = &ranges[hit];
+                    CardSlot *hs = &c->slots[hr->slot];
+                    hr->pose.viewport[0] = vp_w;
+                    hr->pose.viewport[1] = vp_h;
+                    hr->pose.transform = rot;
+                    r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pipeline);
+                    r->vk.CmdPushConstants(f->cmd_buf, c->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(CardPose), &hr->pose);
+                    r->vk.CmdBindDescriptorSets(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, c->layout, 0, 1, &hs->set, 0, NULL);
+                    r->vk.CmdDraw(f->cmd_buf, 6, 1, 0, 0);
+                    bound = 0u;
+                }
+                for (uint32_t type = 0; type < DRAW_TYPES; type++) first[type] += draws->counts[type][b];
+                t_off += tprep->band_counts[b];
+                continue;
+            }
+        }
+        if (draws->glass_band[b] && glass_ready) {
+            // Finish lower bands, snapshot the scene, blur it, then continue on a LOAD pass.
+            r->vk.CmdEndRenderPass(f->cmd_buf);
+            vk_record_glass_capture(r, f->cmd_buf, draws->glass_blur[b]);
+            vk_scene_begin(r, f->cmd_buf, true, &clear_main, size);
+            bound = 0u;
+        }
+        uint32_t rect_count = draws->counts[RECT][b];
+        if (rect_count > 0u) {
+            uint32_t rect_first = first[RECT];
+            uint32_t run_start = rect_first, run_count = 0u;
+            for (uint32_t qi = 0u; qi < rect_count; qi++) {
+                uint32_t gi = rect_first + qi;
+                VkQuadGpu *g = &verts[gi];
+                uint32_t glass_ix = glass_ready ? g->pad[0] : 0u;
+                bool is_glass = glass_ix != 0u && draws->glass != NULL &&
+                                glass_ix - 1u < draws->glass_count &&
+                                draws->glass[glass_ix - 1u].quad == gi;
+                if (!is_glass) {
+                    if (run_count == 0u) run_start = gi;
+                    run_count++;
+                    continue;
+                }
+                if (run_count > 0u) {
+                    if (bound != 1u) { vk_scene_bind_quad(r, f->cmd_buf, f, &pc); bound = 1u; }
+                    r->vk.CmdDraw(f->cmd_buf, 6u, run_count, 0u, run_start);
+                    run_count = 0u;
+                }
+                if (bound != 3u) {
+                    const VkDeviceSize g_off = f->pixel_capacity;
+                    r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, r->glass.glass_pipeline);
+                    r->vk.CmdBindVertexBuffers(f->cmd_buf, 0u, 1u, &f->vb, &g_off);
+                    r->vk.CmdBindDescriptorSets(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        r->glass.glass_layout, 0u, 1u, &r->glass.glass_set, 0u, NULL);
+                    bound = 3u;
+                }
+                VkGlassPushConstants gpc;
+                gpc.viewport_dp[0] = vp_w;
+                gpc.viewport_dp[1] = vp_h;
+                gpc.scale = s;
+                gpc.flags = rot | (vk_encoded(r->view_format) ? 4u : 0u);
+                memcpy(gpc.opt, draws->glass[glass_ix - 1u].opt, sizeof(gpc.opt));
+                r->vk.CmdPushConstants(f->cmd_buf, r->glass.glass_layout,
+                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(gpc), &gpc);
+                r->vk.CmdDraw(f->cmd_buf, 6u, 1u, 0u, gi);
+            }
+            if (run_count > 0u) {
+                if (bound != 1u) { vk_scene_bind_quad(r, f->cmd_buf, f, &pc); bound = 1u; }
+                r->vk.CmdDraw(f->cmd_buf, 6u, run_count, 0u, run_start);
+            }
+            first[RECT] += rect_count;
+        }
+        for (uint32_t type = TRIANGLE; type < DRAW_TYPES; type++) {
+            uint32_t count = draws->counts[type][b];
+            if (!count) continue;
+            if (bound != 1u) {
+                vk_scene_bind_quad(r, f->cmd_buf, f, &pc);
+                bound = 1u;
+            }
+            r->vk.CmdDraw(f->cmd_buf, type == TRIANGLE ? 3 : 6, count, 0, first[type]);
+            first[type] += count;
+        }
+        if (tprep->band_counts[b] > 0u) {
+            if (bound != 2u) {
+                blood_vk_text_bind(r->text_pass, f->cmd_buf, frame_idx, &tpc);
+                bound = 2u;
+            }
+            r->vk.CmdDraw(f->cmd_buf, 6u, tprep->band_counts[b], 0u, t_off);
+            t_off += tprep->band_counts[b];
+        }
+    }
+    r->vk.CmdEndRenderPass(f->cmd_buf);
+
+    // Copy the completed offscreen scene into the acquired swapchain image.
+    VkImage swap_img = r->swapchain_images[img_idx];
+    const VkImageCopy region = {
+        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .extent = { r->extent.width, r->extent.height, 1u },
+    };
+    vk_barrier_image(r, f->cmd_buf, r->scene.image,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    vk_barrier_image(r, f->cmd_buf, swap_img,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    r->vk.CmdCopyImage(f->cmd_buf, r->scene.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        swap_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+    vk_barrier_image(r, f->cmd_buf, swap_img,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0u);
     rc = r->vk.EndCommandBuffer(f->cmd_buf);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
     return true;
@@ -2166,6 +2960,11 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
             r->text_pass = NULL;
             vk_destroy_swapchain(r);
             card_destroy(r);
+            vk_glass_destroy(r);
+            if (r->scene_load_pass != VK_NULL_HANDLE && r->vk.DestroyRenderPass != NULL) {
+                r->vk.DestroyRenderPass(r->device, r->scene_load_pass, NULL);
+                r->scene_load_pass = VK_NULL_HANDLE;
+            }
             if (r->pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL) r->vk.DestroyPipeline(r->device, r->pipeline, NULL);
             if (r->pixel_pool) r->vk.DestroyDescriptorPool(r->device, r->pixel_pool, NULL);
             if (r->pixel_layout) r->vk.DestroyDescriptorSetLayout(r->device, r->pixel_layout, NULL);
@@ -2203,6 +3002,8 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
     free(r->text_byte_scratch);
     free(r->text_run_scratch);
     free(r->quad_scratch);
+    free(r->glass_scratch);
+    free(r->swapchain_images);
     free(r);
 }
 
@@ -2527,6 +3328,19 @@ static uint64_t blood_vk_present(
     uint32_t total = nq + nt + nm + nl;
     if (total) {
         if (!vk_ensure_scratch(r, total) || !vk_ensure_vb(r, f, total)) goto drop;
+        // Every material glass quad needs its preceding kind-6 companion, so the
+        // frame can contain at most nq / 2 glass items. Only allocate for frames
+        // that actually carry glass records; allocation failure falls back to legacy.
+        bool has_glass_records = false;
+        for (uint32_t i = 0u; i < nq && !has_glass_records; i++) {
+            uint32_t kind = q[i].kind;
+            if (kind == UI_KIND_GLASS_OPTICS ||
+                ((q[i].flags & UI_FLAG_GLASS_MATERIAL) != 0u &&
+                 (kind == UI_KIND_GLASS || kind == UI_KIND_GLASS_PILL))) {
+                has_glass_records = true;
+            }
+        }
+        if (has_glass_records) (void)vk_ensure_glass_scratch(r, (nq + 1u) / 2u);
         if (nm) vk_upload_images(f, r->images);
         (void)vk_pack_scene(r, f, &draws, q, nq, tri, nt, images, nm, lines, nl, clips, fb_cn);
     }
@@ -2606,7 +3420,8 @@ static uint64_t blood_vk_present(
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;
     }
-    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkPipelineStageFlags wait_stage =
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
     const VkSubmitInfo submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .waitSemaphoreCount = 1u, .pWaitSemaphores = &f->image_available, .pWaitDstStageMask = &wait_stage,
