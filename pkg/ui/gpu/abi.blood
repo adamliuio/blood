@@ -369,9 +369,10 @@ pub const GLASS_SHAPE_SQUIRCLE: u32 = 1u32
 pub const GLASS_SHAPE_ROUNDRECT: u32 = 3u32
 
 /// One body shape of a blended multi-shape glass surface (`ui.Style.glass_shapes`). `cx`, `cy` is
-/// the shape's centre and `w`, `h` its size, in absolute points in the same space as the glass
-/// quad's rect; `r_top`/`r_bottom` are corner radii in points (squircle uses `r_top` symmetrically).
-/// Emitted as one `QUAD_GLASS_SHAPE` companion record per shape; up to four shapes per body.
+/// the shape's centre and `w`, `h` its size, in points relative to the glass node's own top-left
+/// corner (so callers never need absolute screen coordinates); `r_top`/`r_bottom` are corner radii
+/// in points (squircle uses `r_top` symmetrically). Emitted as one `QUAD_GLASS_SHAPE` companion
+/// record per shape, translated into absolute points by the node's origin; up to four per body.
 @derive(Eq, Hash, Copy)
 pub struct GlassShape {
     cx: f32 = 0.0

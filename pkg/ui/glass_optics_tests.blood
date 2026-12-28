@@ -435,9 +435,11 @@ test "kind 7 shape companions emit before kind 8/kind 6 with union-bbox glass re
                 let opt_sh = std.simd.f16x4.to_array(opt.shadow)
                 let gr = std.simd.f32x4.to_array(glass.rect)
                 if (opt_r[0] - 3.0f32).abs() < 0.001f32 {
-                    // Style A: two shapes, no indicator; union bbox [25..90, 30..65] + 6 + 10 margin.
+                    // Style A node at (8, 38): shape coords are node-relative, so the emitted
+                    // absolute centres are (48, 78) and (88, 88); union bbox [33..98, 68..103] +
+                    // blend 6 + thickness 10 margin -> rect (17, 52, 97, 67).
                     assert count == 2u64
-                    assert (gr[0] - 9.0f32).abs() < 0.01f32 && (gr[1] - 14.0f32).abs() < 0.01f32
+                    assert (gr[0] - 17.0f32).abs() < 0.01f32 && (gr[1] - 52.0f32).abs() < 0.01f32
                     assert (gr[2] - 97.0f32).abs() < 0.01f32 && (gr[3] - 67.0f32).abs() < 0.01f32
                     assert opt_sh[0].to_f32() == 4.0f32
                     assert (q.flags & ui.engine.QUAD_OVERLAY) == 0u32
@@ -446,12 +448,12 @@ test "kind 7 shape companions emit before kind 8/kind 6 with union-bbox glass re
                         let sc = std.simd.f32x4.to_array(fb.quads[idx].clip)
                         assert (sc[3] - 6.0f32).abs() < 0.001f32
                         if idx == first {
-                            assert (sr[0] - 40.0f32).abs() < 0.001f32 && (sr[1] - 40.0f32).abs() < 0.001f32
+                            assert (sr[0] - 48.0f32).abs() < 0.001f32 && (sr[1] - 78.0f32).abs() < 0.001f32
                             assert (sr[2] - 30.0f32).abs() < 0.001f32 && (sr[3] - 20.0f32).abs() < 0.001f32
                             assert (sc[0] - 3.0f32).abs() < 0.001f32 && (sc[1] - 6.0f32).abs() < 0.001f32
                             assert (sc[2] - 10.0f32).abs() < 0.001f32
                         } else {
-                            assert (sr[0] - 80.0f32).abs() < 0.001f32 && (sr[1] - 50.0f32).abs() < 0.001f32
+                            assert (sr[0] - 88.0f32).abs() < 0.001f32 && (sr[1] - 88.0f32).abs() < 0.001f32
                             assert (sr[2] - 20.0f32).abs() < 0.001f32 && (sr[3] - 30.0f32).abs() < 0.001f32
                             assert (sc[0] - 1.0f32).abs() < 0.001f32 && (sc[1] - 8.0f32).abs() < 0.001f32
                             assert (sc[2] - 8.0f32).abs() < 0.001f32
@@ -459,19 +461,21 @@ test "kind 7 shape companions emit before kind 8/kind 6 with union-bbox glass re
                     }
                     saw_a = true
                 } else if (opt_r[0] - 4.0f32).abs() < 0.001f32 {
-                    // Style B: overlay pill, clear+paraxial+merged modes = 7, indicator before optics.
+                    // Style B node at (8, 8): absolute centres (58, 58) and (98, 58); union bbox
+                    // [48..108, 48..68] + blend 14 + thickness 12 margin -> (22, 22, 112, 72).
                     assert count == 2u64 && fb.quads[j].kind == ui.engine.QUAD_GLASS_INDICATOR
                     assert (opt_sh[0].to_f32() - 7.0f32).abs() < 0.01f32
                     assert (q.flags & ui.engine.QUAD_OVERLAY) != 0u32
                     assert (glass.flags & ui.engine.QUAD_OVERLAY) != 0u32
-                    assert (gr[0] - 14.0f32).abs() < 0.01f32 && (gr[1] - 14.0f32).abs() < 0.01f32
+                    assert (gr[0] - 22.0f32).abs() < 0.01f32 && (gr[1] - 22.0f32).abs() < 0.01f32
                     assert (gr[2] - 112.0f32).abs() < 0.01f32 && (gr[3] - 72.0f32).abs() < 0.01f32
                     saw_b = true
                 } else if (opt_r[0] - 5.0f32).abs() < 0.001f32 {
-                    // Style C: one shape; union bbox [40..80, 50..70] + 8 + 12 margin.
+                    // Style C node at (8, 72): absolute centre (68, 132); union bbox [48..88,
+                    // 122..142] + blend 8 + thickness 12 margin -> (28, 102, 80, 60).
                     assert count == 1u64
                     assert (opt_sh[0].to_f32() - 4.0f32).abs() < 0.01f32
-                    assert (gr[0] - 20.0f32).abs() < 0.01f32 && (gr[1] - 30.0f32).abs() < 0.01f32
+                    assert (gr[0] - 28.0f32).abs() < 0.01f32 && (gr[1] - 102.0f32).abs() < 0.01f32
                     assert (gr[2] - 80.0f32).abs() < 0.01f32 && (gr[3] - 60.0f32).abs() < 0.01f32
                     saw_c = true
                 } else {
