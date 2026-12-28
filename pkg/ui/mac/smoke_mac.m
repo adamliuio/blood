@@ -480,6 +480,19 @@ static bool verify_glass_material(void) {
         ok = ok && px[24][36][1] > px[3][36][1] + 20;
         // Coverage: x = 27 outside the glass rect stays raw red.
         ok = ok && px[24][27][2] > 200 && px[24][27][1] < 40;
+        // Frost cloud (premium frost opacity 0.6, white weight 1): hazy white over the red
+        // backdrop, so the green channel inside the glass rises well above the frostless render.
+        if (ok) {
+            int green_no_frost = px[24][36][1];
+            o->fill = (blood_f16x4){ 0.0f, 0.0f, 0.6f, 1.0f };
+            ok = ui_metal_render(m, q, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+                ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+            // Cloud luma of red is ~0.21, mixed toward white by frost_weight 1 -> white; at 0.6
+            // opacity the glass interior's green channel lands far above the frostless value.
+            ok = ok && px[24][36][1] > green_no_frost + 40 && px[24][36][1] > 120;
+            // Outside the glass the frost never leaks (raw red backdrop stays red).
+            ok = ok && px[24][27][2] > 200 && px[24][27][1] < 40;
+        }
     }
     ui_metal_destroy(m);
     return ok;

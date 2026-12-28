@@ -1290,6 +1290,22 @@ fragment GlassFOut fs_glass(
         bgRgb = float3(r, gg, b);
     }
 
+    // ---- Frost cloud: opacity over the blur, pulled between the blurred sample and white ----
+    float frost = clamp(g.p4.z, 0.0f, 1.0f);
+    if (frost > 0.001f) {
+        float frostHairline = 0.0f;
+        if (rimShade > 0.001f) {
+            frostHairline = 1.0f - smoothstep(0.75f, 2.0f, rimDist);
+            frostHairline *= 1.0f - step(0.999f, normalizedHeight);
+        }
+        if (frostHairline < 0.999f) {
+            float3 sharpC = sharp_tex.sample(gsamp, uv).rgb;
+            float cloudLuma = glass_luma(mix(bgRgb, sharpC, 0.35f));
+            float3 cloud = float3(clamp(mix(cloudLuma, 1.0f, clamp(g.p4.w, 0.0f, 1.0f)), 0.0f, 1.0f));
+            bgRgb = mix(bgRgb, cloud, frost * (1.0f - frostHairline));
+        }
+    }
+
     // ---- Crystal top dim, saturation, ambient darkening, tint ----
     float nxC = (local.x / size.x) * 2.0f - 1.0f;
     float nyC = (local.y / size.y) * 2.0f - 1.0f;
