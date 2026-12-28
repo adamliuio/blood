@@ -249,6 +249,7 @@ fragment QuadFOut quad_fs(
     constant float2 &target_px     [[buffer(4)]]
 ) {
     device const QuadInst &q = quads[in.iid];
+    if (q.kind == 6u) discard_fragment();
     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
     float aa = 0.5f / max(u.scale, 1.0f);
     // Per-instance clip: bit 5 (UI_FLAG_CLIP_INDEX) selects clips[flags >> 16] (rounded);
@@ -1079,5 +1080,374 @@ fragment FrostedFOut fs_frosted(
     FrostedFOut out;
     out.color = float4(b.rgb * k, k);
     out.source = float4(0.0f, 0.0f, 0.0f, b.a);
+    return out;
+}
+
+// ---- Real GPU Liquid Glass material ----------------------------------------
+// Ported from Foundation's liquid_glass_widgets lightweight_glass.frag (MIT, Tim Lehmann /
+// whynotmake.it, Sebastian Degenaar) plus the reference crystal bevel shading. The host feeds
+// blur_tex (texture 0: the band's blurred backdrop capture) and sharp_tex (texture 1: the
+// unblurred capture); the companion QUAD_GLASS_OPTICS record provides the optics in GlassUniforms.
+struct GlassUniforms {
+    float4 rect;      // x, y, w, h in points
+    float4 radii;     // tl, tr, br, bl in points
+    float4 p0;        // blur, thickness, refractive_index, chromatic_aberration
+    float4 p1;        // saturation, light_dir.x, light_dir.y, light_intensity
+    float4 p2;        // ambient_strength, fresnel, glow, specular_sharpness
+    float4 p3;        // rim_shade, rim_shade_ends, rim_light, body_shade
+    float4 p4;        // crystal, edge_absorption, frost, frost_weight
+    float4 p5;        // press_x, press_y, press, press_radius
+    float4 p6;        // modes (bit0 clear, bit1 paraxial), body_luma, whiten, alpha_mul
+    float4 tint;      // straight linear rgba tint (glassColor)
+    float4 rim_ink;   // straight linear rim ink (reserved)
+    float2 viewport_pt;
+    float scale;
+    float pad;
+};
+
+struct GlassVOut {
+    float4 pos [[position]];
+    float2 pt;
+};
+
+vertex GlassVOut vs_glass(uint vid [[vertex_id]], constant GlassUniforms &g [[buffer(0)]]) {
+    float2 lo = g.rect.xy - 1.5f;
+    float2 hi = g.rect.xy + g.rect.zw + 1.5f;
+    float2 corners[6] = {
+        float2(lo.x, lo.y), float2(hi.x, lo.y), float2(lo.x, hi.y),
+        float2(hi.x, lo.y), float2(hi.x, hi.y), float2(lo.x, hi.y)
+    };
+    float2 pt = corners[vid];
+    GlassVOut out;
+    out.pos = float4(to_ndc_pt(pt, g.viewport_pt), 0.0f, 1.0f);
+    out.pt = pt;
+    return out;
+}
+
+struct GlassFOut {
+    float4 color  [[color(0), index(0)]];
+    float4 source [[color(0), index(1)]];
+};
+
+static inline float glass_luma(float3 c) {
+    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+// iOS 26 luminosity-preserving tint (adaptive) or direct src-over tint (clear).
+static inline float3 glass_tint_mix(float3 liquid, float4 glassColor, bool clearMode) {
+    if (glassColor.a <= 0.001f) return liquid;
+    float bl = glass_luma(liquid);
+    float gl = glass_luma(glassColor.rgb);
+    float3 tinted = clamp(glassColor.rgb + float3(bl - gl), float3(0.0f), float3(1.0f));
+    float hi = max(max(glassColor.r, glassColor.g), glassColor.b);
+    float lo = min(min(glassColor.r, glassColor.g), glassColor.b);
+    float cw = clamp((hi - lo) * 8.0f, 0.0f, 1.0f);
+    float3 direct = mix(liquid, glassColor.rgb, glassColor.a);
+    float3 lumMix = mix(liquid, tinted, glassColor.a);
+    float3 adaptive = mix(direct, lumMix, cw);
+    return clearMode ? direct : adaptive;
+}
+
+static inline float glass_sdf(float2 p, float2 half_sz, half4 radii, bool squircle) {
+    float rad = quad_corner_radius(p, radii);
+    if (squircle) return sdf_rrect(p, half_sz, rad, true);
+    float2 q = abs(p) - half_sz + rad;
+    float2 mq = max(q, float2(0.0f));
+    return length(mq) + min(max(q.x, q.y), 0.0f) - rad;
+}
+
+fragment GlassFOut fs_glass(
+    GlassVOut in                  [[stage_in]],
+    constant GlassUniforms &g     [[buffer(0)]],
+    device const QuadInst *quads  [[buffer(1)]],
+    device const ClipRect *clips  [[buffer(2)]],
+    constant uint &quad_ix        [[buffer(3)]],
+    constant float2 &target_px    [[buffer(4)]],
+    texture2d<float> blur_tex     [[texture(0)]],
+    texture2d<float> sharp_tex    [[texture(1)]]
+) {
+    device const QuadInst &q = quads[quad_ix];
+    float2 pt = frag_pt(in.pos, g.viewport_pt, target_px, g.scale);
+    float scale = max(g.scale, 1.0f);
+    float aa = 0.5f / scale;
+
+    float clip_cov = 1.0f;
+    if ((q.flags & 32u) != 0u) {
+        uint cslot = q.flags >> 16u;
+        if (cslot >= 16384u) discard_fragment();
+        clip_cov = clip_coverage(clips[cslot], pt, aa);
+        if (clip_cov <= 0.0005f) discard_fragment();
+    } else if (clip_reject(q.clip, pt)) {
+        discard_fragment();
+    }
+
+    float4 glassColor = g.tint;
+    float thickness = max(g.p0.y, 0.5f);
+    float ior = max(g.p0.z, 1.0001f);
+    float chromAb = g.p0.w;
+    float saturation = g.p1.x;
+    float2 lightDir = g.p1.yz;
+    float lightIntensity = g.p1.w;
+    float ambientStrength = g.p2.x;
+    float fresnelStrength = g.p2.y;
+    float glowIntensity = g.p2.z;
+    float specSharpF = g.p2.w;
+    float rimShade = g.p3.x;
+    float rimShadeEnds = g.p3.y;
+    float rimLightAmt = g.p3.z;
+    float bodyShade = g.p3.w;
+    float crystal = clamp(g.p4.x, 0.0f, 1.5f);
+    float edgeAbsorb = g.p4.y;
+    float pressX = g.p5.x;
+    float pressY = g.p5.y;
+    float press = clamp(g.p5.z, 0.0f, 1.0f);
+    float pressRadius = g.p5.w > 0.5f ? g.p5.w : 90.0f;
+    int modes = int(round(g.p6.x));
+    bool clearMode = (modes & 1) != 0;
+    bool paraxial = (modes & 2) != 0;
+    float backdropLuma = clamp(g.p6.y, 0.0f, 1.0f);
+    float whiten = clamp(g.p6.z, 0.0f, 1.0f);
+    float alphaMul = clamp(g.p6.w, 0.0f, 1.0f);
+
+    float2 rect_xy = g.rect.xy;
+    float2 size = max(g.rect.zw, float2(0.001f));
+    float2 local = pt - rect_xy;
+    float2 half_sz = size * 0.5f;
+    float2 p = local - half_sz;
+    half4 radii = half4(g.radii);
+    bool squircle = (q.flags & 1u) != 0u;
+    float max_rad = max(max(g.radii.x, g.radii.y), max(g.radii.z, g.radii.w));
+    float rad = quad_corner_radius(p, radii);
+    float d;
+    if (max_rad <= 0.01f) {
+        d = -min(min(local.x, size.x - local.x), min(local.y, size.y - local.y));
+    } else if (squircle) {
+        d = sdf_rrect(p, half_sz, rad, true);
+    } else {
+        float2 qq = abs(p) - half_sz + rad;
+        float2 mq = max(qq, float2(0.0f));
+        d = length(mq) + min(max(qq.x, qq.y), 0.0f) - rad;
+    }
+    float mask = (max_rad <= 0.01f)
+        ? ((pt.x >= rect_xy.x && pt.x < rect_xy.x + size.x && pt.y >= rect_xy.y && pt.y < rect_xy.y + size.y) ? 1.0f : 0.0f)
+        : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
+    float k_out = mask * clip_cov * alphaMul;
+    if (k_out <= 0.0005f) discard_fragment();
+
+    // Standard-tier corner-band normal (unit, only inside the corner-radius band) for specular/rim.
+    float2 qq = abs(p) - half_sz + rad;
+    float2 maxQ = max(qq, float2(0.0f));
+    float maxQLen = length(maxQ);
+    bool isEdge = maxQLen > 0.01f;
+    float2 specNormal = isEdge ? (sign(p) * maxQ / maxQLen) : float2(0.0f);
+    float normalZspec = sqrt(max(0.0f, 1.0f - dot(specNormal, specNormal)));
+
+    // Hemisphere bevel normal from the SDF gradient, scaled by the rim height profile (premium).
+    float h = 0.75f;
+    float gx = glass_sdf(p + float2(h, 0.0f), half_sz, radii, squircle) - glass_sdf(p - float2(h, 0.0f), half_sz, radii, squircle);
+    float gy = glass_sdf(p + float2(0.0f, h), half_sz, radii, squircle) - glass_sdf(p - float2(0.0f, h), half_sz, radii, squircle);
+    float2 grad = float2(gx, gy);
+    float glen = length(grad);
+    float2 rimDir = glen > 1e-5f ? grad / glen : float2(0.0f);
+    float distFromEdge = abs(d);
+    float rimProgress = clamp(max(-d, 0.0f) / thickness, 0.0f, 1.0f);
+    float rimDist = rimProgress * thickness;
+    float normalizedHeight = sqrt(max(0.0f, rimProgress * (2.0f - rimProgress)));
+    float2 normalXY = rimDir * normalizedHeight;
+    float normalLenXY = normalizedHeight;
+    float normalZ = sqrt(max(0.0f, 1.0f - normalLenXY * normalLenXY));
+
+    // ---- Backdrop sampling: refraction + edge chromatic aberration over the blurred capture ----
+    float2 vp = max(g.viewport_pt, float2(1.0f));
+    float2 uv = pt / vp;
+    float edgeInfluence = 1.0f - smoothstep(0.0f, 10.0f, distFromEdge);
+    edgeInfluence *= edgeInfluence;
+    float2 disp = float2(0.0f);
+    if (crystal > 0.001f) {
+        float bendEdge = 1.0f - smoothstep(0.0f, thickness * 0.35f, rimDist);
+        float bendPeak = (ior - 1.0f) * 8.0f * thickness;
+        disp = -normalXY / max(normalLenXY, 1e-4f) * bendPeak * pow(max(bendEdge, 0.0f), 1.6f);
+    } else if (paraxial) {
+        disp = -normalXY * (ior - 1.0f) * normalLenXY * thickness * 8.0f;
+    } else {
+        disp = rimDir * edgeInfluence * thickness * 0.5f;
+    }
+    float dlen = length(disp);
+    float maxReach = max(1.0f, min(size.x, size.y) * 0.5f);
+    if (dlen > maxReach) disp *= maxReach / dlen;
+    float2 refrUv = uv + disp / vp;
+
+    constexpr sampler gsamp(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float ab = chromAb * edgeInfluence;
+    float3 bgRgb;
+    if (ab < 0.001f) {
+        bgRgb = blur_tex.sample(gsamp, refrUv).rgb;
+    } else {
+        float2 abShift = rimDir * (ab * 0.006f);
+        float r = blur_tex.sample(gsamp, refrUv + abShift).r;
+        float gg = blur_tex.sample(gsamp, refrUv).g;
+        float b = blur_tex.sample(gsamp, refrUv - abShift).b;
+        bgRgb = float3(r, gg, b);
+    }
+
+    // ---- Crystal top dim, saturation, ambient darkening, tint ----
+    float nxC = (local.x / size.x) * 2.0f - 1.0f;
+    float nyC = (local.y / size.y) * 2.0f - 1.0f;
+    float3 crystalTopDim = float3(1.0f);
+    if (crystal > 0.001f) {
+        float top = ((1.0f - smoothstep(-0.05f, 0.75f, nyC)) * (1.0f - nxC * 0.12f) * 0.18f + 0.02f) * crystal;
+        crystalTopDim = pow(clamp(float3(1.0f) - float3(1.0f, 1.0f, 0.72f) * top, float3(0.0f), float3(1.0f)), float3(1.0f / 2.2f));
+        if (glassColor.a < 0.99f || !clearMode) bgRgb *= crystalTopDim;
+    }
+    float bgLuma = glass_luma(bgRgb);
+    float3 saturatedBg = mix(float3(bgLuma), bgRgb, saturation);
+    float vertCoord = local.y / max(size.y, 1.0f);
+    float ambientDarken = clamp((ambientStrength * 0.25f + 0.08f) + vertCoord * 0.04f, 0.0f, 0.8f);
+    float3 bodyColor = glass_tint_mix(saturatedBg * (1.0f - ambientDarken), glassColor, clearMode);
+    if (whiten > 0.001f) {
+        float gate = smoothstep(0.40f, 0.80f, glass_luma(bodyColor));
+        bodyColor = mix(bodyColor, float3(1.0f), whiten * gate);
+    }
+
+    // ---- Standard-tier rim, specular, Fresnel, native rim light/shade ----
+    float smoothing = 1.0f / scale;
+    float borderMask = 1.0f - smoothstep(0.0f, smoothing, distFromEdge - 0.5f);
+    float thicknessOffset = (thickness - 20.0f) / 20.0f;
+    float totalSpecular = 0.0f;
+    float rimFade = 1.0f - smoothstep(0.3f, 0.5f, backdropLuma) * 0.92f;
+    float rimAlphaBase = 0.0f;
+    int specLevel = int(round(specSharpF));
+    float effLight = rimLightAmt > 0.001f ? max(0.0f, lightIntensity - 0.5f * rimLightAmt) : lightIntensity;
+    if (isEdge || borderMask > 0.001f) {
+        float2 anisoN = isEdge ? (specNormal + float2(-specNormal.y, specNormal.x) * 0.2f) * 0.9805806f : float2(0.0f);
+        float lightCatch = max(dot(anisoN, lightDir), 0.0f);
+        float kickCatch = max(dot(anisoN, -lightDir), 0.0f);
+        float keySpec = 0.0f, kickSpec = 0.0f;
+        if (specLevel == 0) {
+            float lc2 = lightCatch * lightCatch; float lc4 = lc2 * lc2; keySpec = lc4 * lc4;
+            float kc2 = kickCatch * kickCatch; float kc4 = kc2 * kc2; kickSpec = kc4 * kc4;
+        } else if (specLevel == 1) {
+            float lc2 = lightCatch * lightCatch; float lc4 = lc2 * lc2; float lc8 = lc4 * lc4; keySpec = lc8 * lc8;
+            float kc2 = kickCatch * kickCatch; float kc4 = kc2 * kc2; float kc8 = kc4 * kc4; kickSpec = kc8 * kc8;
+        } else {
+            float lc2 = lightCatch * lightCatch; float lc4 = lc2 * lc2; float lc8 = lc4 * lc4; float lc16 = lc8 * lc8; keySpec = lc16 * lc16;
+            float kc2 = kickCatch * kickCatch; float kc4 = kc2 * kc2; float kc8 = kc4 * kc4; float kc16 = kc8 * kc8; kickSpec = kc16 * kc16;
+        }
+        keySpec *= effLight;
+        kickSpec *= effLight * 0.4f;
+        totalSpecular = keySpec + kickSpec;
+        float ndl = max(0.0f, dot(specNormal, lightDir));
+        float ndo = max(0.0f, dot(specNormal, -lightDir));
+        float directional = ndl + ndo * 0.8f;
+        directional *= directional;
+        rimAlphaBase = 0.65f * rimFade + 0.15f * directional * effLight;
+        rimAlphaBase *= ior;
+        rimAlphaBase += totalSpecular * 0.5f * rimFade;
+        rimAlphaBase *= (1.0f + thicknessOffset * 0.15f);
+        rimAlphaBase *= borderMask;
+    }
+
+    float adaptiveStrength = mix(1.2f, 0.8f, backdropLuma);
+    bool hasNativeRim = rimShade > 0.001f || rimLightAmt > 0.001f;
+    float effFresnel = hasNativeRim ? max(fresnelStrength, 0.25f) : fresnelStrength;
+    float fresnel = (1.0f - normalZspec) * borderMask * 0.10f * adaptiveStrength * effFresnel;
+    float nativeRimLight = 0.0f;
+    float nativeRimShade = 0.0f;
+    if (hasNativeRim) {
+        if (distFromEdge < 10.0f) {
+            float along = dot(specNormal, lightDir);
+            float lit = max(along, 0.0f);
+            float opp = max(-along, 0.0f);
+            float lobe = lit * lit * lit + 0.85f * opp * opp * opp;
+            float hairline = 1.0f - smoothstep(0.30f, 1.10f, distFromEdge);
+            float hairlineGate = 1.0f - hairline * (rimShade > 0.001f ? 1.0f : 0.0f);
+            float isLightC = backdropLuma > 0.5f ? 1.0f : 0.0f;
+            float nativeRimFade = mix(0.32f, 0.08f, isLightC);
+            float nativeRimAlpha = (0.42f + 0.20f * rimLightAmt * lobe + totalSpecular * 0.5f) * nativeRimFade * borderMask * hairlineGate;
+            rimAlphaBase = clamp(nativeRimAlpha, 0.0f, 1.0f);
+            if (rimLightAmt > 0.001f) {
+                float inset = max(distFromEdge - 0.75f, 0.0f);
+                float core = exp(-inset / 1.5f);
+                float tail = exp(-inset / 5.5f);
+                float ease = mix(0.92f, 0.58f, isLightC);
+                nativeRimLight = clamp(rimLightAmt * lobe * ease * (0.165f * core + 0.038f * tail) * hairlineGate, 0.0f, 1.0f);
+            }
+            if (rimShade > 0.001f && distFromEdge < 2.0f) {
+                float acrossBase = max(0.0f, 1.0f - along * along);
+                float across = pow(acrossBase, 1.75f);
+                float shadeWeight = mix(0.22f, 0.28f, isLightC);
+                nativeRimShade = clamp(rimShade * shadeWeight * mix(rimShadeEnds, 1.0f, across) * hairline, 0.0f, 1.0f);
+            }
+        } else {
+            rimAlphaBase = 0.0f;
+        }
+    } else {
+        rimAlphaBase = clamp(rimAlphaBase, 0.0f, 1.0f);
+    }
+
+    // ---- Compose body + rim ----
+    float3 adaptiveRimColor = mix(bgRgb, float3(1.0f), 0.7f);
+    float3 finalColor = bodyColor * (1.0f - rimAlphaBase) + adaptiveRimColor * rimAlphaBase;
+    if (bodyShade > 0.0f) {
+        float shadeL = glass_luma(finalColor);
+        finalColor *= 1.0f - bodyShade * shadeL * shadeL;
+    }
+    finalColor = clamp(finalColor + float3(fresnel), float3(0.0f), float3(1.0f));
+    if (edgeAbsorb > 0.001f && distFromEdge < 10.0f) {
+        float t = clamp(distFromEdge / 10.0f, 0.0f, 1.0f);
+        float lensTh = sqrt(max(0.0f, 1.0f - t * t));
+        float litness = dot(specNormal, lightDir);
+        float dirScale = mix(1.4f, 0.6f, litness * 0.5f + 0.5f);
+        float absorb = max(0.0f, 1.0f - lensTh * edgeAbsorb * dirScale) * mix(0.55f, 0.28f, backdropLuma);
+        finalColor *= 1.0f - absorb;
+    }
+    finalColor = clamp(finalColor + float3(nativeRimLight), float3(0.0f), float3(1.0f));
+    finalColor = max(finalColor - float3(nativeRimShade), float3(0.0f));
+
+    // Active/interactive glow and press light.
+    if (glowIntensity > 0.01f && press > 0.001f) {
+        finalColor += float3(glowIntensity * 0.3f * press);
+    }
+    if (press > 0.0001f) {
+        float2 pd = float2(local.x - pressX, local.y - pressY);
+        float2 pg = pd / pressRadius;
+        float pgValue = press * exp(-dot(pg, pg));
+        if (pgValue > 0.0001f) {
+            float pl = max(glass_luma(finalColor), 1e-4f);
+            finalColor *= pow(pl, 1.0f / (1.0f + pgValue)) / pl;
+        }
+        float pr = pressRadius * 1.6f;
+        float white = press * 0.18f * max(1.0f - length(pd) / max(pr, 1.0f), 0.0f);
+        if (white > 0.0001f) finalColor = mix(finalColor, float3(1.0f), min(white, 1.0f));
+    }
+
+    // ---- Reference crystal bevel shading ----
+    if (crystal > 0.001f) {
+        if (glassColor.a >= 0.99f && clearMode) finalColor *= crystalTopDim;
+        float up = clamp(-rimDir.y, 0.0f, 1.0f);
+        float down = clamp(rimDir.y, 0.0f, 1.0f);
+        float right = clamp(rimDir.x, 0.0f, 1.0f);
+        float left = clamp(-rimDir.x, 0.0f, 1.0f);
+        float inner = 0.1f * crystal;
+        float innerBand = 1.0f - smoothstep(0.024f, 0.19f, rimProgress);
+        float deepBand = 1.0f - smoothstep(0.13f, 0.73f, rimProgress);
+        finalColor *= pow(clamp(1.0f - innerBand * (up + left * 0.6f + right * 0.3f + down * 0.15f) * inner * 2.2f, 0.0f, 1.0f), 1.0f / 2.2f);
+        finalColor *= pow(clamp(1.0f - deepBand * left * inner * 2.0f, 0.0f, 1.0f), 1.0f / 2.2f);
+        float fall = exp(-(nyC / 0.5f) * (nyC / 0.5f));
+        float studio = right * right * fall * 0.9f + down * down * 0.2f + left * left * 0.55f;
+        float rimW = 1.05f;
+        float rimLine = 1.0f - smoothstep(0.0f, rimW * 1.6f, abs(-rimDist + rimW * 1.8f));
+        finalColor = clamp(finalColor + float3(rimLine * studio * 0.55f * crystal), float3(0.0f), float3(1.0f));
+        float crystalFresnel = pow(clamp(1.0f - normalZ, 0.0f, 1.0f), 6.0f);
+        finalColor = clamp(finalColor + float3(crystalFresnel * right * 0.02f * crystal), float3(0.0f), float3(1.0f));
+        float depthC = 1.0f - normalizedHeight;
+        float caustic = smoothstep(0.72f, 0.98f, depthC) * down * 0.08f * crystal;
+        finalColor = clamp(finalColor + float3(1.0f, 0.92f, 0.86f) * caustic, float3(0.0f), float3(1.0f));
+    }
+
+    finalColor = clamp(finalColor, float3(0.0f), float3(1.0f));
+    GlassFOut out;
+    out.color = float4(finalColor * k_out, k_out);
+    out.source = float4(0.0f, 0.0f, 0.0f, 1.0f);
     return out;
 }

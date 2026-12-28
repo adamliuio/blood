@@ -469,6 +469,14 @@ pub struct Style {
     pub group_opacity: bool = false
     /// Optional per-quad Liquid Glass optics (rim width, glow spread/strength, prism, sheen, corner, wash).
     glass_rim: Option<ui.GlassRim> = Option.None
+    /// Optional real GPU Liquid Glass material optics. With `glass: .Surface` or `.Pill`, the
+    /// pixel-profile hosts render the body with backdrop blur, SDF lens refraction, dispersion,
+    /// saturation, adaptive tint, rim/specular and press glow from what is drawn behind its band.
+    glass_optics: Option<ui.GlassOptics> = Option.None
+    /// Glass bodies that share one backdrop capture: consecutive real-glass boxes with the same
+    /// nonzero group id share the snapshot opened by the first one (glass in a group does not see
+    /// glass). Zero opens a fresh snapshot band for each box.
+    glass_group: u32 = 0u32
     /// Optional 2-stop linear gradient surface (`ui.QUAD_GRADIENT`).
     gradient: Option<ui.Gradient> = Option.None
 }

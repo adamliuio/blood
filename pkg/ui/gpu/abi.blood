@@ -142,6 +142,10 @@ pub const QUAD_GLASS_PILL: u32 = 3u32
 pub const QUAD_GLOW: u32 = 4u32
 /// Rounded 2-stop linear gradient quad (`fill` -> `second_ink`, `shadow.x > 0.5` vertical, `border.x` + `shadow.y` optional inner rim).
 pub const QUAD_GRADIENT: u32 = 5u32
+/// Zero-area companion record placed immediately before a real-material glass quad: carries the
+/// `ui.GlassOptics` parameters (see `glass_optics_quad`) and draws nothing itself. Legacy hosts
+/// treat it as a zero-area rect (invisible).
+pub const QUAD_GLASS_OPTICS: u32 = 6u32
 /// Base `QuadInst.kind` for user-registered per-material fragment pipelines (`1..=MAX_MATERIALS`).
 pub const QUAD_MATERIAL_BASE: u32 = 64u32
 /// Maximum custom per-material fragment pipeline slots (`1..=8`).
@@ -178,6 +182,10 @@ pub const QUAD_OVERLAY_BAND_MASK: u32 = 65280u32
 pub const IMAGE_OVERLAY_BAND_SHIFT: u32 = 8u32
 pub const IMAGE_OVERLAY_BAND_MASK: u32 = 65280u32
 pub const MAX_OVERLAY_BAND: u32 = 255u32
+/// Bit 7 in `QuadInst.flags`: a glass quad rendered with the real GPU Liquid Glass material
+/// (backdrop capture + blur + refraction), paired with a preceding `QUAD_GLASS_OPTICS` record.
+/// Legacy hosts ignore the bit and draw the existing hand-lit glass quad.
+pub const QUAD_GLASS_MATERIAL: u32 = 128u32
 /// Bit 6 in `QuadInst.flags`: internal caret, selection, or IME preedit mark emitted from
 /// `Shown.field_paints` for the focused single-line text field. Ignored by GPU shaders; hosts
 /// rendering native text inputs (such as `pkg/ui_web`) suppress quads carrying this bit directly.
@@ -272,6 +280,66 @@ pub struct GlassRim {
     sheen: f32 = 0.6
     corner: f32 = 0.5
     wash: f32 = 0.0
+}
+
+/// Real GPU Liquid Glass material optics for a glass body, mirroring Foundation's
+/// `liquid_glass_widgets` `LiquidGlassSettings` defaults. Set it on a `Style` with
+/// `glass: .Surface` or `.Pill`; the glass body's `bg` is the tint (`glassColor`) and `border`
+/// is the rim ink. Lens deformation is driven by the body's rounded-rect SDF; the backdrop is the
+/// scene already drawn behind the body's band.
+@derive(Eq, Hash, Copy)
+pub struct GlassOptics {
+    /// Backdrop blur sigma in points (0 = unblurred backdrop).
+    blur: f32 = 5.0
+    /// Refracting bevel depth in points.
+    thickness: f32 = 20.0
+    /// Index of refraction (1.0 = no bending).
+    refractive_index: f32 = 1.2
+    /// Edge-concentrated RGB dispersion (0 = none).
+    chromatic_aberration: f32 = 0.01
+    /// Backdrop saturation multiplier.
+    saturation: f32 = 1.5
+    /// Light axis in radians; direction = (cos, -sin).
+    light_angle: f32 = 2.3561945
+    /// Directional specular/rim response strength.
+    light_intensity: f32 = 0.5
+    /// Extra interior ambient darkening.
+    ambient_strength: f32 = 0.0
+    /// Grazing-angle Fresnel rim highlight strength.
+    fresnel: f32 = 1.0
+    /// Active-state interior glow.
+    glow: f32 = 0.75
+    /// Specular exponent selector: 0 soft, 1 medium, 2 sharp.
+    specular_sharpness: f32 = 1.0
+    /// iOS 27 dark hairline outline strength (0 = off).
+    rim_shade: f32 = 0.0
+    /// How far the rim shade extends toward the light-axis ends.
+    rim_shade_ends: f32 = 0.2
+    /// iOS 27 cos^3 rim light at the light-axis ends (0 = off).
+    rim_light: f32 = 0.0
+    /// How far a bright backdrop is pulled down inside the body.
+    body_shade: f32 = 0.0
+    /// Reference crystal bevel shading strength (0 = off).
+    crystal: f32 = 0.0
+    /// Beer-Lambert meniscus rim darkening (0 = off).
+    edge_absorption: f32 = 0.0
+    /// Frost cloud opacity over the blur (0 = no frost).
+    frost: f32 = 0.0
+    /// How strongly white outweighs black in the frost cloud.
+    frost_weight: f32 = 1.0
+    /// Uniform white lift inside the body.
+    whiten: f32 = 0.0
+    /// Direct src-over tint (iOS 26 Glass.clear) instead of adaptive luminance-preserving tint.
+    clear: bool = false
+    /// Small-angle paraxial lens instead of exact Snell refraction.
+    paraxial: bool = false
+    /// Touch/press presence 0..1 (drives glow and press light; 0 = at rest).
+    press: f32 = 0.0
+    /// Touch origin in points local to the body rect.
+    press_x: f32 = 0.0
+    press_y: f32 = 0.0
+    /// Press light falloff radius in points (0 uses 90).
+    press_radius: f32 = 0.0
 }
 
 namespace ui.engine
@@ -928,6 +996,33 @@ pub fn glass_quad(rect: ui.Rect, clip: ui.Rect, kind: u32, flags: u32, radius: f
             half_mul_alpha(rim.wash, alpha_mul), 0.0,
         )
     }
+}
+
+/// Packs `ui.GlassOptics` into the `QUAD_GLASS_OPTICS` companion record drawn just before the
+/// glass quad it configures (see `glass_material`). `lx`/`ly` are the light direction
+/// `(cos(light_angle), -sin(light_angle))`; `body_luma` is 0.15 for dark themes and 0.85 for light;
+/// `flags` is the glass quad's layer/band flag word so stable band partitioning keeps the record
+/// immediately before its glass quad.
+@budget(max_heap_allocs: 0)
+pub fn glass_optics_quad(o: ui.GlassOptics, lx: f32, ly: f32, body_luma: f32, alpha_mul: f32, flags: u32) -> ui.engine.QuadInst {
+    let modes: f32 = (if o.clear { 1.0 } else { 0.0 }) + (if o.paraxial { 2.0 } else { 0.0 })
+    ui.engine.QuadInst {
+        rect: std.simd.f32x4.from_array([o.blur, o.thickness, o.refractive_index, o.chromatic_aberration])
+        clip: std.simd.f32x4.from_array([o.saturation, lx, ly, o.light_intensity])
+        kind: ui.engine.QUAD_GLASS_OPTICS
+        flags
+        radii: half4(o.ambient_strength, o.fresnel, o.glow, o.specular_sharpness)
+        border: half4(o.rim_shade, o.rim_shade_ends, o.rim_light, o.body_shade)
+        fill: half4(o.crystal, o.edge_absorption, o.frost, o.frost_weight)
+        second_ink: half4(o.press_x, o.press_y, o.press, o.press_radius)
+        shadow: half4(modes, body_luma, o.whiten, ui.clamp01(alpha_mul))
+    }
+}
+
+/// Marks a glass quad as rendered with the real GPU Liquid Glass material (`QUAD_GLASS_MATERIAL`).
+@budget(max_heap_allocs: 0)
+pub fn glass_material(q: ui.engine.QuadInst) -> ui.engine.QuadInst {
+    ui.engine.QuadInst { flags: q.flags | ui.engine.QUAD_GLASS_MATERIAL, ..q }
 }
 
 /// Rounded 2-stop linear gradient quad (`QUAD_GRADIENT`): interpolates `from` -> `to` along X

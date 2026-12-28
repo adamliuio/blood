@@ -1,0 +1,163 @@
+namespace ui.glass_optics_tests
+
+@derive(Copy)
+struct GlassApp {}
+
+priv fn glass_app_draw(s: GlassApp, mut v: ui.View<u64>) {
+    let _ = s
+    let opt1 = ui.GlassOptics {
+        blur: 7.0
+        thickness: 24.0
+        refractive_index: 1.3
+        chromatic_aberration: 0.02
+        saturation: 1.75
+        light_angle: 1.5707963
+        light_intensity: 0.8
+        ambient_strength: 0.1
+        fresnel: 1.2
+        glow: 0.5
+        specular_sharpness: 2.0
+        rim_shade: 0.3
+        rim_shade_ends: 0.4
+        rim_light: 0.6
+        body_shade: 0.2
+        crystal: 0.5
+        edge_absorption: 0.4
+        frost: 0.25
+        frost_weight: 1.5
+        whiten: 0.1
+        clear: true
+        paraxial: true
+        press: 0.75
+        press_x: 33.0
+        press_y: 21.0
+        press_radius: 80.0
+    }
+    let gst1 = v.style(ui.Style {
+        radius: 18.0
+        glass: .Pill
+        glass_rim: .Some(ui.GlassRim { width: 0.8, sheen: 0.4, corner: 0.3, wash: 0.02 })
+        bg: .Some(ui.Color.from_rgb(0x336699u32, 0.35))
+        border: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.45))
+        border_w: 0.8
+        glass_optics: .Some(opt1)
+        glass_group: 7u32
+    })
+    let gst2 = v.style(ui.Style { radius: 16.0, glass: .Surface, glass_optics: .Some(opt1), glass_group: 7u32 })
+    let gst3 = v.style(ui.Style { radius: 14.0, glass: .Surface, glass_optics: .Some(opt1), glass_group: 9u32 })
+    let ov_st = v.style(ui.Style { overlay: true, blocks_input: false, glass: .Pill, radius: 22.0, glass_optics: .Some(opt1) })
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x333333u32, 1.0)), radius: 12.0 })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }, |mut v| {
+        v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+            v.col("bg", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, style: bg_st }, |mut v| {
+                v.spacer("s0", .Fill, .Fixed { pt: 4.0 })
+            })
+            v.col("g1", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, style: gst1 }, |mut v| {
+                v.text("l1", "First", ui.StyleId.none())
+            })
+            v.col("g2", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, style: gst2 }, |mut v| {
+                v.text("l2", "Same group", ui.StyleId.none())
+            })
+            v.col("g3", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, style: gst3 }, |mut v| {
+                v.text("l3", "New group", ui.StyleId.none())
+            })
+        })
+        v.col("ov", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, style: ov_st }, |mut v| {
+            v.text("ol", "Overlay", ui.StyleId.none())
+        })
+    })
+}
+
+test "glass optics encode a zero-area companion before each material glass quad with band splits" {
+    let app = GlassApp {}
+    let w = ui.Scene.open<u64>(64, 240.0, 180.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, glass_app_draw)
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    assert fb.quads.len() >= 9u64
+    let n = fb.quads.len()
+    let base_bg_band = 999u32
+    let base_glass_band = 0u32
+    let group_glass_band = 0u32
+    let other_glass_band = 0u32
+    let overlay_glass_band = 0u32
+    let companions = 0u64
+    let glasses = 0u64
+    let base_seen = 0u64
+    let overlay_found = false
+    for i in 0..n {
+        let q = fb.quads[i]
+        let band: u32 = (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
+        let is_ov = (q.flags & ui.engine.QUAD_OVERLAY) != 0u32
+        if q.kind == ui.engine.QUAD_RECT && !is_ov && base_bg_band == 999u32 {
+            base_bg_band = band
+        }
+        if q.kind == ui.engine.QUAD_GLASS_OPTICS {
+            companions += 1u64
+            // Companion record: hosts skip kind 6 (QUAD_GLASS_OPTICS) as draw data; parsers read its lanes.
+            let qr = std.simd.f32x4.to_array(q.rect)
+            let qc = std.simd.f32x4.to_array(q.clip)
+            assert i + 1u64 < n
+            let g = fb.quads[i + 1u64]
+            assert g.kind == ui.engine.QUAD_GLASS || g.kind == ui.engine.QUAD_GLASS_PILL
+            assert (g.flags & ui.engine.QUAD_GLASS_MATERIAL) != 0u32
+            // Same layer and draw band: stable band partitioning keeps the companion directly before
+            // its glass quad in every host.
+            assert (q.flags & (ui.engine.QUAD_OVERLAY | ui.engine.QUAD_DRAW_BAND_MASK))
+                == (g.flags & (ui.engine.QUAD_OVERLAY | ui.engine.QUAD_DRAW_BAND_MASK))
+            // Packed optics parity: rect = blur, thickness, IOR, CA; clip = saturation, cos, -sin, light.
+            assert (qr[0] - 7.0f32).abs() < 0.001f32 && (qr[1] - 24.0f32).abs() < 0.001f32
+            assert (qr[2] - 1.3f32).abs() < 0.001f32 && (qr[3] - 0.02f32).abs() < 0.001f32
+            assert (qc[0] - 1.75f32).abs() < 0.001f32
+            assert qc[1].abs() < 0.001f32 && (qc[2] + 1.0f32).abs() < 0.001f32
+            assert (qc[3] - 0.8f32).abs() < 0.001f32
+            let rd = std.simd.f16x4.to_array(q.radii)
+            assert (rd[0].to_f32() - 0.1f32).abs() < 0.002f32 && (rd[1].to_f32() - 1.2f32).abs() < 0.002f32
+            assert (rd[2].to_f32() - 0.5f32).abs() < 0.002f32 && (rd[3].to_f32() - 2.0f32).abs() < 0.002f32
+            let bd = std.simd.f16x4.to_array(q.border)
+            assert (bd[0].to_f32() - 0.3f32).abs() < 0.002f32 && (bd[1].to_f32() - 0.4f32).abs() < 0.002f32
+            assert (bd[2].to_f32() - 0.6f32).abs() < 0.002f32 && (bd[3].to_f32() - 0.2f32).abs() < 0.002f32
+            let fl = std.simd.f16x4.to_array(q.fill)
+            assert (fl[0].to_f32() - 0.5f32).abs() < 0.002f32 && (fl[1].to_f32() - 0.4f32).abs() < 0.002f32
+            assert (fl[2].to_f32() - 0.25f32).abs() < 0.002f32 && (fl[3].to_f32() - 1.5f32).abs() < 0.002f32
+            let si = std.simd.f16x4.to_array(q.second_ink)
+            assert (si[0].to_f32() - 33.0f32).abs() < 0.05f32 && (si[1].to_f32() - 21.0f32).abs() < 0.05f32
+            assert (si[2].to_f32() - 0.75f32).abs() < 0.002f32 && (si[3].to_f32() - 80.0f32).abs() < 0.05f32
+            let shd = std.simd.f16x4.to_array(q.shadow)
+            assert (shd[0].to_f32() - 3.0f32).abs() < 0.002f32
+            assert (shd[1].to_f32() - 0.15f32).abs() < 0.002f32
+            assert (shd[2].to_f32() - 0.1f32).abs() < 0.002f32
+            assert (shd[3].to_f32() - 1.0f32).abs() < 0.002f32
+        }
+        if (q.flags & ui.engine.QUAD_GLASS_MATERIAL) != 0u32 {
+            glasses += 1u64
+            // No legacy QUAD_FROST flag on real material glass.
+            assert (q.flags & ui.engine.QUAD_FROST) == 0u32
+            if is_ov {
+                overlay_found = true
+                overlay_glass_band = band
+            } else {
+                base_seen += 1u64
+                if base_seen == 1u64 {
+                    base_glass_band = band
+                } else if base_seen == 2u64 {
+                    group_glass_band = band
+                } else if base_seen == 3u64 {
+                    other_glass_band = band
+                }
+            }
+        }
+    }
+    assert companions == 4u64 && glasses == 4u64 && base_seen == 3u64 && overlay_found
+    assert base_bg_band == 0u32
+    assert base_glass_band == 1u32
+    // Same nonzero glass_group shares the opened snapshot band.
+    assert group_glass_band == base_glass_band
+    // A different group opens a fresh band after the previous glass.
+    assert other_glass_band == 2u32
+    // Overlay glass opens its own band on the overlay layer.
+    assert overlay_glass_band == 1u32
+}

@@ -554,6 +554,12 @@ pub struct DrawBands {
     rotation_run: u64 = 0u64
     base: LayerBand = LayerBand {}
     ov: LayerBand = LayerBand {}
+    base_glass_open: bool = false
+    base_glass_group: u32 = 0u32
+    base_glass_band: u32 = 0u32
+    ov_glass_open: bool = false
+    ov_glass_group: u32 = 0u32
+    ov_glass_band: u32 = 0u32
     img_cur: u64 = 0u64
     icon_cur: u64 = 0u64
     ghost_icon_cur: u64 = 0u64
@@ -683,6 +689,39 @@ fn LayerBand.place(mut lb: LayerBand, rank: u8, x0: f32, y0: f32, x1: f32, y1: f
         }
     }
     lb.band
+}
+
+/// Opens (or reuses, for a repeated nonzero `group`) the draw band of a real-material glass body.
+/// A fresh group advances the layer's band and clears its overlap boxes, so everything drawn
+/// before the glass sits in lower bands (and is captured as its backdrop) while later primitives
+/// stay in the glass band and draw after the glass material.
+@budget(max_heap_allocs: 0)
+pub fn open_glass_band(mut bands: DrawBands, overlay: bool, group: u32) -> u32 {
+    if overlay {
+        if group != 0u32 && bands.ov_glass_open && bands.ov_glass_group == group {
+            return bands.ov_glass_band
+        }
+        let lb = bands.ov
+        let cap = if lb.reserved < ui.engine.MAX_DRAW_BAND { ui.engine.MAX_DRAW_BAND - lb.reserved } else { 0u32 }
+        let next: u32 = if lb.band < cap { lb.band + 1u32 } else { lb.band }
+        bands.ov = LayerBand { band: next, count: 0u32, reserved: lb.reserved, boxes: lb.boxes }
+        bands.ov_glass_open = true
+        bands.ov_glass_group = group
+        bands.ov_glass_band = next
+        next
+    } else {
+        if group != 0u32 && bands.base_glass_open && bands.base_glass_group == group {
+            return bands.base_glass_band
+        }
+        let lb = bands.base
+        let cap = if lb.reserved < ui.engine.MAX_DRAW_BAND { ui.engine.MAX_DRAW_BAND - lb.reserved } else { 0u32 }
+        let next: u32 = if lb.band < cap { lb.band + 1u32 } else { lb.band }
+        bands.base = LayerBand { band: next, count: 0u32, reserved: lb.reserved, boxes: lb.boxes }
+        bands.base_glass_open = true
+        bands.base_glass_group = group
+        bands.base_glass_band = next
+        next
+    }
 }
 
 @inline(always)
@@ -977,8 +1016,14 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
     let eff_radius: f32 = eff_radii[0u64]
     let asym = shown.style[i].radii is .Some(_)
     let reach = surface_reach(shown.style[i], at, alpha, if draw_focus { .On } else { .Off }, if has_body { .Present } else { .Absent })
-    let flags: u32 = (if eff_squircle { ui.engine.QUAD_SQUIRCLE } else { 0u32 })
-        | quad_band_flags(mut bands, overlay, reach, clip, alpha > 0.0)
+    let real_glass = is_glass && alpha > 0.0 && shown.style[i].glass_optics is .Some(_)
+    let band_flags: u32 = if real_glass {
+        let gb = open_glass_band(mut bands, overlay, shown.style[i].glass_group)
+        quad_flags_for_band(gb, overlay)
+    } else {
+        quad_band_flags(mut bands, overlay, reach, clip, alpha > 0.0)
+    }
+    let flags: u32 = (if eff_squircle { ui.engine.QUAD_SQUIRCLE } else { 0u32 }) | band_flags
     if draw_focus {
         // Leave two points of the surface between the control and its
         // 1.5 pt ring. Both contours have the same corner centers.
@@ -1046,7 +1091,15 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
             ui.engine.glass_quad(at, clip, kind, flags, eff_radius, fill, rim_ink, rim, alpha)
         }
         let q2 = if asym { q.with_radii(eff_radii[0u64], eff_radii[1u64], eff_radii[2u64], eff_radii[3u64]) } else { q }
-        if frost > 0.0 {
+        if real_glass {
+            if shown.style[i].glass_optics is .Some(opt) {
+                let lx: f32 = std.f32.cos(opt.light_angle)
+                let ly: f32 = -std.f32.sin(opt.light_angle)
+                let body_luma: f32 = if theme is .Dark { 0.15 } else { 0.85 }
+                fb.quads.push(ui.engine.glass_optics_quad(opt, lx, ly, body_luma, alpha, quad_flags_for_band((flags >> ui.engine.QUAD_DRAW_BAND_SHIFT) & 0xFFu32, overlay)))
+                fb.quads.push(apply_quad_clip(ui.engine.glass_material(q2), clip, clip_r, mut fb))
+            }
+        } else if frost > 0.0 {
             fb.quads.push(apply_quad_clip(ui.engine.frosted(q2, frost), clip, clip_r, mut fb))
         } else {
             fb.quads.push(apply_quad_clip(q2, clip, clip_r, mut fb))
