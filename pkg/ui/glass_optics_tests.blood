@@ -1046,3 +1046,306 @@ test "Style.page_wave emits two kind 9 then kind 11 in the current band and supp
     assert base_bg_band == 0u32 && base_wave_band == 0u32 && ov_wave_band == 0u32
     assert base_wave_index > base_bg_index
 }
+
+@derive(Copy)
+struct GlassShadowApp {}
+
+priv fn glass_shadow_draw(s: GlassShadowApp, mut v: ui.View<u64>) {
+    let _ = s
+    let opt_a = ui.GlassOptics { blur: 8.0, thickness: 14.0, activity: 0.5 }
+    let opt_b = ui.GlassOptics { blur: 9.0, thickness: 14.0 }
+    let opt_c = ui.GlassOptics { blur: 10.0, thickness: 14.0 }
+    let opt_d = ui.GlassOptics { blur: 11.0, thickness: 14.0 }
+    let opt_f = ui.GlassOptics { blur: 12.0, thickness: 14.0 }
+    let opt_ov = ui.GlassOptics { blur: 13.0, thickness: 14.0, activity: 0.25 }
+    let shapes = ui.GlassShapes {
+        count: 2u8
+        blend: 6.0
+        shapes: [
+            ui.GlassShape { cx: 30.0, cy: 18.0, w: 40.0, h: 24.0, r_top: 8.0, r_bottom: 8.0, kind: 3u32 },
+            ui.GlassShape { cx: 80.0, cy: 18.0, w: 50.0, h: 30.0, r_top: 10.0, r_bottom: 6.0, kind: 1u32 },
+            ui.GlassShape {},
+            ui.GlassShape {},
+        ]
+    }
+    let a_st = v.style(ui.Style {
+        radius: 16.0
+        radii: .Some(ui.CornerRadii.new(16.0, 10.0, 6.0, 14.0))
+        squircle: true
+        glass: .Pill
+        glass_rim: .Some(ui.GlassRim { width: 1.0, sheen: 0.35, corner: 0.25, wash: 0.05 })
+        bg: .Some(ui.Color.from_rgb(0x336699u32, 0.35))
+        border: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.45))
+        border_w: 1.0
+        glass_optics: .Some(opt_a)
+        glass_group: 21u32
+        shadow_blur: 12.0
+        shadow_dy: 5.0
+        shadow_alpha: 0.4
+    })
+    let b_st = v.style(ui.Style {
+        radius: 12.0
+        glass: .Surface
+        glass_optics: .Some(opt_b)
+        glass_group: 21u32
+        opacity: 0.5
+        shadow_blur: 6.0
+        shadow_dy: -2.0
+        shadow_alpha: 0.25
+    })
+    let c_st = v.style(ui.Style {
+        radius: 10.0
+        glass: .Surface
+        glass_optics: .Some(opt_c)
+        shadow_blur: 0.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.5
+    })
+    let d_st = v.style(ui.Style {
+        radius: 10.0
+        glass: .Surface
+        glass_optics: .Some(opt_d)
+        shadow_blur: 10.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.0
+    })
+    let e_st = v.style(ui.Style {
+        radius: 10.0
+        glass: .Surface
+        bg: .Some(ui.Color.from_rgb(0x445566u32, 0.6))
+        shadow_blur: 10.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.5
+    })
+    let f_st = v.style(ui.Style {
+        radius: 10.0
+        glass: .Surface
+        glass_optics: .Some(opt_f)
+        shadow_blur: std.f32.INFINITY
+        shadow_dy: 4.0
+        shadow_alpha: 0.5
+    })
+    let ov_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        radius: 12.0
+        glass: .Pill
+        glass_optics: .Some(opt_ov)
+        glass_shapes: .Some(shapes)
+        shadow_blur: 9.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.3
+    })
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x222222u32, 1.0)), radius: 8.0 })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }, |mut v| {
+        v.col("shadow_cases", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+            v.col("bg", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, style: bg_st }, |mut v| {
+                v.spacer("sb", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("a", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, style: a_st }, |mut v| {
+                v.spacer("sa", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("b", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, style: b_st }, |mut v| {
+                v.spacer("sb2", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("c", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, style: c_st }, |mut v| {
+                v.spacer("sc", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("d", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, style: d_st }, |mut v| {
+                v.spacer("sd", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("e", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, style: e_st }, |mut v| {
+                v.spacer("se", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("f", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, style: f_st }, |mut v| {
+                v.spacer("sf", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("ov", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, style: ov_st }, |mut v| {
+                v.spacer("sov", .Fill, .Fixed { pt: 2.0 })
+            })
+        })
+    })
+}
+
+priv fn shadow_only_quad(q: ui.engine.QuadInst) -> bool {
+    if q.kind != ui.engine.QUAD_RECT { return false }
+    let f = std.simd.f16x4.to_array(q.fill)
+    let sh = std.simd.f16x4.to_array(q.shadow)
+    f[3u64].to_f32() == 0.0f32 && sh[0u64].to_f32() > 0.01f32 && sh[3u64].to_f32() > 0.001f32
+}
+
+priv fn assert_clear_shadow_quad(fb: ui.engine.FrameBuffers, idx: u64, glass: ui.engine.QuadInst) {
+    let q = fb.quads[idx]
+    assert q.kind == ui.engine.QUAD_RECT
+    assert (q.flags | ui.engine.QUAD_GLASS_MATERIAL) == glass.flags
+    let b = std.simd.f16x4.to_array(q.border)
+    let f = std.simd.f16x4.to_array(q.fill)
+    let si = std.simd.f16x4.to_array(q.second_ink)
+    for k in 0..4u64 {
+        assert b[k].to_f32() == 0.0f32
+        assert f[k].to_f32() == 0.0f32
+        assert si[k].to_f32() == 0.0f32
+    }
+}
+
+test "real glass surfaces cast a clear shadow rect before companions; no-shadow and legacy glass unchanged" {
+    let app = GlassShadowApp {}
+    let w = ui.Scene.open<u64>(64, 240.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, glass_shadow_draw)
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let n = fb.quads.len()
+    let saw_a = false
+    let saw_b = false
+    let saw_c = false
+    let saw_d = false
+    let saw_f = false
+    let saw_ov = false
+    let group_a_band = 99u32
+    let group_b_band = 99u32
+    let legacy_count = 0u64
+    let shadow_total = 0u64
+    for i in 0..n {
+        let q = fb.quads[i]
+        if shadow_only_quad(q) { shadow_total += 1u64 }
+        if (q.kind == ui.engine.QUAD_GLASS || q.kind == ui.engine.QUAD_GLASS_PILL)
+            && (q.flags & ui.engine.QUAD_GLASS_MATERIAL) == 0u32 {
+            legacy_count += 1u64
+            assert i > 0u64 && fb.quads[i - 1u64].kind != ui.engine.QUAD_RECT
+        }
+        if q.kind == ui.engine.QUAD_GLASS_OPTICS {
+            let opt_r = std.simd.f32x4.to_array(q.rect)
+            let blur = opt_r[0u64]
+            assert i + 1u64 < n
+            let g = fb.quads[i + 1u64]
+            assert g.kind == ui.engine.QUAD_GLASS || g.kind == ui.engine.QUAD_GLASS_PILL
+            assert (g.flags & ui.engine.QUAD_GLASS_MATERIAL) != 0u32
+            let first = i
+            while first > 0u64 {
+                let pk = fb.quads[first - 1u64].kind
+                if pk == ui.engine.QUAD_GLASS_SHAPE || pk == ui.engine.QUAD_GLASS_INDICATOR {
+                    first -= 1u64
+                } else {
+                    break
+                }
+            }
+            let prev_shadow = first > 0u64 && shadow_only_quad(fb.quads[first - 1u64])
+            let band = (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
+            if (blur - 8.0f32).abs() < 0.001f32 {
+                // a: shadow -> kind 8 indicator -> kind 6 optics -> kind 3 pill.
+                assert first == i - 1u64 && fb.quads[first].kind == ui.engine.QUAD_GLASS_INDICATOR
+                assert prev_shadow
+                let s = fb.quads[first - 1u64]
+                assert_clear_shadow_quad(fb, first - 1u64, g)
+                assert g.kind == ui.engine.QUAD_GLASS_PILL
+                assert (s.flags & ui.engine.QUAD_SQUIRCLE) != 0u32
+                let sr = std.simd.f32x4.to_array(s.rect)
+                let gr = std.simd.f32x4.to_array(g.rect)
+                for k in 0..4u64 { assert (sr[k] - gr[k]).abs() < 0.01f32 }
+                let srd = std.simd.f16x4.to_array(s.radii)
+                assert (srd[0u64].to_f32() - 16.0f32).abs() < 0.01f32
+                assert (srd[1u64].to_f32() - 10.0f32).abs() < 0.01f32
+                assert (srd[2u64].to_f32() - 6.0f32).abs() < 0.01f32
+                assert (srd[3u64].to_f32() - 14.0f32).abs() < 0.01f32
+                let ss = std.simd.f16x4.to_array(s.shadow)
+                assert (ss[0u64].to_f32() - 12.0f32).abs() < 0.01f32
+                assert (ss[1u64].to_f32() - 5.0f32).abs() < 0.01f32
+                assert ss[2u64].to_f32() == 0.0f32
+                assert (ss[3u64].to_f32() - 0.4f32).abs() < 0.002f32
+                // The material glass quad still carries rim sheen/corner/wash in its shadow lanes.
+                let gs = std.simd.f16x4.to_array(g.shadow)
+                assert (gs[0u64].to_f32() - 0.35f32).abs() < 0.002f32
+                assert (gs[1u64].to_f32() - 0.25f32).abs() < 0.002f32
+                assert (gs[2u64].to_f32() - 0.05f32).abs() < 0.002f32
+                assert gs[3u64].to_f32() == 0.0f32
+                group_a_band = band
+                saw_a = true
+            } else if (blur - 9.0f32).abs() < 0.001f32 {
+                // b: same glass group shares the band; shadow alpha follows node opacity.
+                assert first == i && prev_shadow
+                let s = fb.quads[first - 1u64]
+                assert_clear_shadow_quad(fb, first - 1u64, g)
+                assert g.kind == ui.engine.QUAD_GLASS
+                let sr = std.simd.f32x4.to_array(s.rect)
+                let gr = std.simd.f32x4.to_array(g.rect)
+                for k in 0..4u64 { assert (sr[k] - gr[k]).abs() < 0.01f32 }
+                let srd = std.simd.f16x4.to_array(s.radii)
+                for k in 0..4u64 { assert (srd[k].to_f32() - 12.0f32).abs() < 0.01f32 }
+                let ss = std.simd.f16x4.to_array(s.shadow)
+                assert (ss[0u64].to_f32() - 6.0f32).abs() < 0.01f32
+                assert (ss[1u64].to_f32() + 2.0f32).abs() < 0.01f32
+                assert ss[2u64].to_f32() == 0.0f32
+                assert (ss[3u64].to_f32() - 0.125f32).abs() < 0.002f32
+                group_b_band = band
+                saw_b = true
+            } else if (blur - 10.0f32).abs() < 0.001f32 {
+                // c: zero shadow_blur emits no shadow rect.
+                assert first == i && !prev_shadow
+                saw_c = true
+            } else if (blur - 11.0f32).abs() < 0.001f32 {
+                // d: zero shadow_alpha emits no shadow rect.
+                assert first == i && !prev_shadow
+                saw_d = true
+            } else if (blur - 12.0f32).abs() < 0.001f32 {
+                // f: infinite blur normalizes to no visible shadow, matching normal quads.
+                assert first == i && !prev_shadow
+                saw_f = true
+            } else if (blur - 13.0f32).abs() < 0.001f32 {
+                // ov: shadow -> kind 7 shapes -> kind 8 indicator -> kind 6 optics -> kind 3 pill,
+                // with the shadow placed around the tight shape union (not the expanded quad rect).
+                assert first + 3u64 == i
+                assert fb.quads[first].kind == ui.engine.QUAD_GLASS_SHAPE
+                assert fb.quads[first + 1u64].kind == ui.engine.QUAD_GLASS_SHAPE
+                assert fb.quads[first + 2u64].kind == ui.engine.QUAD_GLASS_INDICATOR
+                assert prev_shadow
+                let s = fb.quads[first - 1u64]
+                assert_clear_shadow_quad(fb, first - 1u64, g)
+                let sr = std.simd.f32x4.to_array(s.rect)
+                let gr = std.simd.f32x4.to_array(g.rect)
+                // Shapes union is 95 x 30 at (10, 3) node-relative; glass rect adds blend 6 + thickness 14.
+                assert (sr[0u64] - (gr[0u64] + 20.0f32)).abs() < 0.01f32
+                assert (sr[1u64] - (gr[1u64] + 20.0f32)).abs() < 0.01f32
+                assert (sr[2u64] - 95.0f32).abs() < 0.01f32
+                assert (sr[3u64] - 30.0f32).abs() < 0.01f32
+                assert (gr[2u64] - 135.0f32).abs() < 0.01f32
+                assert (gr[3u64] - 70.0f32).abs() < 0.01f32
+                let srd = std.simd.f16x4.to_array(s.radii)
+                for k in 0..4u64 { assert (srd[k].to_f32() - 12.0f32).abs() < 0.01f32 }
+                let ss = std.simd.f16x4.to_array(s.shadow)
+                assert (ss[0u64].to_f32() - 9.0f32).abs() < 0.01f32
+                assert (ss[1u64].to_f32() - 4.0f32).abs() < 0.01f32
+                assert ss[2u64].to_f32() == 0.0f32
+                assert (ss[3u64].to_f32() - 0.3f32).abs() < 0.002f32
+                let omask: u32 = ui.engine.QUAD_OVERLAY | ui.engine.QUAD_DRAW_BAND_MASK
+                for j in first - 1u64..i + 1u64 {
+                    assert (fb.quads[j].flags & omask) == (g.flags & omask)
+                }
+                assert (s.flags & ui.engine.QUAD_OVERLAY) != 0u32
+                saw_ov = true
+            }
+        }
+    }
+    assert saw_a && saw_b && saw_c && saw_d && saw_f && saw_ov
+    assert legacy_count == 1u64
+    assert shadow_total == 3u64
+    assert group_a_band == 1u32 && group_b_band == 1u32
+}
+
+test "FrameBuffers.ensure_for reserves real glass shadows and companions so encode_gpu stays allocation-free" {
+    let app = GlassShadowApp {}
+    let w = ui.Scene.open<u64>(64, 240.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, glass_shadow_draw)
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    let before = std.perf.heap_allocs()
+    for _i in 0..4 {
+        ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    }
+    assert std.perf.heap_allocs() == before
+    assert fb.quads.len() > 0u64
+}

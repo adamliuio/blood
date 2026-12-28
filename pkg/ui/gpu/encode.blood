@@ -294,6 +294,37 @@ priv fn has_gradient_shadow(st: ui.Style) -> bool {
     !st.vibrancy && st.gradient is .Some(_) && has_visible_shadow(st, 1.0)
 }
 
+/// True when a real-material glass surface casts its declared drop shadow. Real glass quads keep
+/// rim sheen/corner/wash in the `QuadInst.shadow` lanes, so the encoder emits a separate clear-fill
+/// shadow rect before the companion chain; legacy glass quads are unchanged.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn has_glass_shadow(st: ui.Style, alpha: f32) -> bool {
+    !st.vibrancy && st.gradient is .None && is_glass_style(st)
+        && st.glass_optics is .Some(_) && has_visible_shadow(st, alpha)
+}
+
+/// Upper bound on the extra `QUAD_RECT`/companion records emitted for one real-material glass
+/// surface beyond the node's own material quad: optional shadow, optics companion, indicator
+/// companion, and up to four shape companions.
+@budget(max_heap_allocs: 0)
+priv fn glass_extra_quads(st: ui.Style) -> u64 {
+    if !(st.glass_optics is .Some(_)) || !is_glass_style(st) { return 0u64 }
+    if st.vibrancy || st.gradient is .Some(_) || st.page_gather is .Some(_) || st.page_wave is .Some(_) {
+        return 0u64
+    }
+    let extra: u64 = 1u64
+    if st.glass_optics is .Some(opt) {
+        if opt.activity < 0.999 || opt.ambient_rim > 0.0 { extra += 1u64 }
+    }
+    if st.glass_shapes is .Some(gs) {
+        let sc: u64 = if gs.count > 4u8 { 4u64 } else { gs.count.to_u64() }
+        extra += sc
+    }
+    if has_glass_shadow(st, 1.0) { extra += 1u64 }
+    extra
+}
+
 /// Size to the upper bounds before clipping. Scrolling more of the same
 /// declaration into view and moving the one focus ring stay allocation-free.
 pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown: ui.engine.Shown) {
@@ -301,6 +332,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     let ax_run_clips: u64 = 0
     let grad_borders: u64 = 0
     let grad_shadows: u64 = 0
+    let glass_extras: u64 = 0
     for i in 0..shown.id.len() {
         let has_rr = ui.has_clip_radii(shown.clip_radii_at(i))
         if has_rr { rounded_clips += 1 }
@@ -311,9 +343,10 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
         }
         if i < shown.style.len() && has_gradient_border(shown.style[i]) { grad_borders += 1 }
         if i < shown.style.len() && has_gradient_shadow(shown.style[i]) { grad_shadows += 1 }
+        if i < shown.style.len() { glass_extras += glass_extra_quads(shown.style[i]) }
     }
     // +2 for active/fading focus rings, +MAX_CARDS for optional rotation/stretch card markers.
-    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + 2u64 + ui.engine.MAX_CARDS)
+    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + glass_extras + decl.paints.len() + shown.field_paints.len() + 2u64 + ui.engine.MAX_CARDS)
     ui.engine.grow_vec(mut fb.live_targets, decl.live_boxes.len())
     let gt_from = shown.ghost_texts_from.to_u64()
     let gi_from = shown.ghost_icons_from.to_u64()
@@ -987,7 +1020,7 @@ pub enum SurfaceBody { Absent, Present }
 pub fn surface_reach(st: ui.Style, at: ui.Rect, alpha: f32, focus: FocusRing, body: SurfaceBody) -> ui.Rect {
     let reach = if focus is .On { at.inset(-FOCUS_OUTSET) } else { at }
     let is_glass = is_glass_style(st)
-    if body is .Present && !st.vibrancy && (st.gradient is .Some(_) || !is_glass) {
+    if body is .Present && !st.vibrancy && (st.gradient is .Some(_) || !is_glass || has_glass_shadow(st, alpha)) {
         if has_visible_shadow(st, alpha) {
             let sblur_raw = half_border_w(st.shadow_blur)
             let sblur_q = sblur_raw.to_f16().to_f32()
@@ -1013,13 +1046,12 @@ pub fn surface_reach(st: ui.Style, at: ui.Rect, alpha: f32, focus: FocusRing, bo
     reach
 }
 
-/// Union bounding box of `gs.shapes[0..count]` expanded by `blend + thickness` margin, or
-/// `.None` when the list is empty or non-finite. Shape `(cx, cy)` is the centre and `(w, h)` the
-/// extent relative to the glass node's top-left origin `(origin_x, origin_y)`; the returned rect is
-/// in absolute points (same space as the glass quad rect and `QUAD_GLASS_SHAPE` records).
-@inline
+/// Finite absolute-point union extents `(min_x, min_y, max_x, max_y)` of
+/// `gs.shapes[0..count]`, or `.None` when the list is empty or non-finite. Shape `(cx, cy)` is
+/// the centre and `(w, h)` the extent relative to the glass node's top-left origin
+/// `(origin_x, origin_y)`.
 @budget(max_heap_allocs: 0)
-priv fn glass_shapes_bbox(gs: ui.GlassShapes, origin_x: f32, origin_y: f32, thickness: f32) -> Option<ui.Rect> {
+priv fn glass_shapes_extents(gs: ui.GlassShapes, origin_x: f32, origin_y: f32) -> Option<(f32, f32, f32, f32)> {
     let count: u32 = if gs.count > 4u8 { 4u32 } else { gs.count.to_u32() }
     if count == 0u32 { return Option.None }
     let s0 = gs.shapes[0u64]
@@ -1046,11 +1078,39 @@ priv fn glass_shapes_bbox(gs: ui.GlassShapes, origin_x: f32, origin_y: f32, thic
         && std.f32.is_finite(min_y) && std.f32.is_finite(max_y)) {
         return Option.None
     }
+    Option.Some((min_x, min_y, max_x, max_y))
+}
+
+/// Union bounding box of `gs.shapes[0..count]` expanded by `blend + thickness` margin, or
+/// `.None` when the list is empty or non-finite. The returned rect is in absolute points (same
+/// space as the glass quad rect and `QUAD_GLASS_SHAPE` records).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn glass_shapes_bbox(gs: ui.GlassShapes, origin_x: f32, origin_y: f32, thickness: f32) -> Option<ui.Rect> {
+    let (min_x, min_y, max_x, max_y) = match glass_shapes_extents(gs, origin_x, origin_y) {
+        .Some(e) => e
+        .None => return Option.None
+    }
     let margin = ui.nonneg_f32(gs.blend) + ui.nonneg_f32(thickness)
     let w = max_x - min_x + margin * 2.0
     let h = max_y - min_y + margin * 2.0
     if !(w > 0.0 && h > 0.0 && std.f32.is_finite(w) && std.f32.is_finite(h)) { return Option.None }
     Option.Some(ui.Rect.new(min_x - margin, min_y - margin, w, h))
+}
+
+/// Tight union bounding box of `gs.shapes[0..count]` (no blend/thickness margin), used to place a
+/// real-material glass drop shadow around the visible shape body rather than the expanded material
+/// quad bounds. `.None` when empty, non-finite, or zero-area.
+@budget(max_heap_allocs: 0)
+priv fn glass_shapes_tight_bbox(gs: ui.GlassShapes, origin_x: f32, origin_y: f32) -> Option<ui.Rect> {
+    let (min_x, min_y, max_x, max_y) = match glass_shapes_extents(gs, origin_x, origin_y) {
+        .Some(e) => e
+        .None => return Option.None
+    }
+    let w = max_x - min_x
+    let h = max_y - min_y
+    if !(w > 0.0 && h > 0.0 && std.f32.is_finite(w) && std.f32.is_finite(h)) { return Option.None }
+    Option.Some(ui.Rect.new(min_x, min_y, w, h))
 }
 
 /// A live binding needs a body even when its initial fill is clear.
@@ -1198,11 +1258,34 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
                 let companion_flags = quad_flags_for_band((flags >> ui.engine.QUAD_DRAW_BAND_SHIFT) & 0xFFu32, overlay)
                 let has_shapes = false
                 let shapes_rect = at
+                let shadow_rect = at
                 if shown.style[i].glass_shapes is .Some(gs) {
                     let sc: u32 = if gs.count > 4u8 { 4u32 } else { gs.count.to_u32() }
                     if sc > 0u32 && glass_shapes_bbox(gs, at.x, at.y, opt.thickness) is .Some(r) {
                         has_shapes = true
                         shapes_rect = r
+                        if glass_shapes_tight_bbox(gs, at.x, at.y) is .Some(tr) {
+                            shadow_rect = tr
+                        } else {
+                            shadow_rect = r
+                        }
+                    }
+                }
+                // Real-material glass reuses the quad shadow lanes for rim sheen/corner/wash, so cast
+                // the declared drop shadow from a clear-fill QUAD_RECT emitted first. Hosts draw it in
+                // the glass band after the backdrop capture and before the companion chain (kind 7
+                // shapes, kind 8 indicator, kind 6 optics) and the material quad.
+                if has_glass_shadow(shown.style[i], alpha) {
+                    let sq = ui.engine.quad(shadow_rect, clip, ui.engine.QUAD_RECT, flags, eff_radius, 0.0,
+                        clear, clear, shown.style[i].shadow_blur, shown.style[i].shadow_dy, shadow_alpha, alpha)
+                    let sq2 = if asym {
+                        sq.with_radii(eff_radii[0u64], eff_radii[1u64], eff_radii[2u64], eff_radii[3u64])
+                    } else { sq }
+                    fb.quads.push(apply_quad_clip(sq2, clip, clip_r, mut fb))
+                }
+                if has_shapes {
+                    if shown.style[i].glass_shapes is .Some(gs) {
+                        let sc: u32 = if gs.count > 4u8 { 4u32 } else { gs.count.to_u32() }
                         for idx in 0u64..sc.to_u64() {
                             let abs_shape = ui.GlassShape {
                                 cx: gs.shapes[idx].cx + at.x
