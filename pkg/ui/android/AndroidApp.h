@@ -39,7 +39,8 @@ extern "C" {
 #define BLOOD_ANDROID_EV_KEY_UP      18u
 
 // Request bitfield returned by blood_android_event (matching ui.android.Surface.requests).
-// Bits 8..31 carry the active editor's UTF-8 byte budget (0 closes the IME session).
+// Bits 8..30 carry the active editor's UTF-8 byte budget (0 closes the IME session); bit 31
+// is BLOOD_ANDROID_REQ_HAPTIC.
 #define BLOOD_ANDROID_REQ_WANTS_FRAME    1u
 #define BLOOD_ANDROID_REQ_WANTS_KEYBOARD 2u
 #define BLOOD_ANDROID_REQ_SNAPSHOT       4u
@@ -55,8 +56,10 @@ extern "C" {
 // A SCROLL reply can absorb momentum independently of frame requests.
 #define BLOOD_ANDROID_REQ_STOP_FLING     BLOOD_ANDROID_REQ_CAPTURE
 #define BLOOD_ANDROID_REQ_BACK_PREVIEW   128u
+// One light selection haptic tick (Effect.Haptic); bit 31 outside the low request byte.
+#define BLOOD_ANDROID_REQ_HAPTIC         0x80000000u
 #define BLOOD_ANDROID_EDITOR_BYTES_SHIFT 8u
-#define BLOOD_ANDROID_MAX_EDITOR_BYTES   0x00FFFFFFu
+#define BLOOD_ANDROID_MAX_EDITOR_BYTES   0x007FFFFFu
 
 // Open a surface instance, optionally restoring from `snapshot[0..snapshot_len]`.
 // Pass `(NULL, 0)` when no snapshot is provided. Returns an opaque non-zero generational

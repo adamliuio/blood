@@ -16,6 +16,7 @@ import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Choreographer;
 import android.view.DisplayCutout;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -58,7 +59,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6;
     private static final int BLUR = 12, FOCUS = 13;
     private static final int EDGES = 257, PINCH = 259, IME = 268, DISPLAY_RATE = 272;
-    private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16, BACK = 32, CAPTURE = 64;
+    private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16, BACK = 32, CAPTURE = 64, HAPTIC = 1 << 31;
     private static final int PREVIEW = 128, BACK_GESTURE = 267;
     private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
     private static final int PRECISE = 1 << 22;
@@ -1271,6 +1272,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private int dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes, boolean request) {
         int flags = event(token, kind, mods, a, b, ns, bytes, null, reduced);
+        if ((flags & HAPTIC) != 0) {
+            main.post(() -> { if (worker == owner) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); });
+        }
         final long wakeNs = nextWakeDelayNs(token);
         final long wakeSampleNs = wakeNs > 0L ? System.nanoTime() : 0L;
         if ((flags & SNAPSHOT) != 0) snapshot();

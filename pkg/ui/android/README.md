@@ -184,7 +184,7 @@ the bit clear elsewhere so the enclosing list can scroll.
 
 `Surface.requests` reports an active `View.on_drag` gesture (such as `ui.kit.slider`) in `REQ_DRAGGING` (`BLOOD_ANDROID_REQ_DRAGGING`). When that bit is set on press, sideways movement past touch slop stays with the control as `EV_MOVE` / `EV_UP`, while vertical movement still scrolls the enclosing list. Touch-down on a plain text field defers focus until release so starting a scroll on a field never focuses it or opens the soft keyboard.
 
-An app that pushes `cmds.haptic()` (`ui.Effect.Haptic`) gets one light selection tick: `Surface.requests` reports `REQ_HAPTIC` (`BLOOD_ANDROID_REQ_HAPTIC`) for that turn, and `BloodView` calls `performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)`. The next routed event clears the pending request, so a haptic is never replayed by later frames.
+An app that pushes `cmds.haptic()` (`ui.Effect.Haptic`) gets one light selection tick: `Surface.requests` reports `REQ_HAPTIC` (`BLOOD_ANDROID_REQ_HAPTIC`, bit 31, the top bit of the editor budget field) for that turn, and `BloodView` calls `performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)`. Bits 8..30 carry the editor UTF-8 budget (`MAX_EDITOR_BYTES` is 23 bits). The next routed event clears the pending request, so a haptic is never replayed by later frames.
 
 ## Keys and Back
 

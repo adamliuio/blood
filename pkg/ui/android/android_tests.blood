@@ -401,16 +401,22 @@ test "Surface.requests packs frame, keyboard budget, and snapshot flags" {
     assert s.requests(0u32, true) == ui.android.REQ_SNAPSHOT
     assert s.requests(1u32, false) == (ui.android.REQ_WANTS_KEYBOARD | (1u32 << 8))
 
-    // A pending haptic request is reported in the low flag byte (bit 5) until the next route.
-    assert ui.android.REQ_HAPTIC == 32u32
-    assert (s.requests(0u32, false) & ui.android.REQ_HAPTIC) == 0u32
+    // A pending haptic request is reported in bit 31 (the top bit of the editor budget field)
+    // until the next route; bit 5 is Android's REQ_BACK and must never appear from a haptic.
+    assert ui.android.REQ_HAPTIC == 0x8000_0000u32
+    assert (ui.android.REQ_HAPTIC & ui.ios.REQ_HAPTIC) == 0u32
+    assert (s.requests(0u32, false) & (ui.android.REQ_HAPTIC | ui.android.REQ_BACK)) == 0u32
     s.inner.window.haptic = true
     assert (s.requests(0u32, false) & ui.android.REQ_HAPTIC) == ui.android.REQ_HAPTIC
-    assert (s.requests(1u32, false) & ui.android.REQ_HAPTIC) == ui.android.REQ_HAPTIC
+    assert (s.requests(0u32, false) & ui.android.REQ_BACK) == 0u32
+    let packed_h = s.requests(1u32, false)
+    assert (packed_h & ui.android.REQ_HAPTIC) == ui.android.REQ_HAPTIC
+    assert (packed_h & ui.android.REQ_WANTS_KEYBOARD) == ui.android.REQ_WANTS_KEYBOARD
+    assert ((packed_h >> 8) & ui.android.MAX_EDITOR_BYTES) == 1u32
     s.inner.window.haptic = false
 
     let max = ui.android.MAX_EDITOR_BYTES
-    assert max == 0xFF_FFFFu32
+    assert max == 0x7F_FFFFu32
     let packed = s.requests(max, true)
     assert (packed & ui.android.REQ_WANTS_FRAME) == 0u32
     assert (packed & ui.android.REQ_WANTS_KEYBOARD) == ui.android.REQ_WANTS_KEYBOARD

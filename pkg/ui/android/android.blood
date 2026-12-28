@@ -27,11 +27,14 @@ pub const REQ_HANDLED: u32 = 8u32
 /// Request bit reporting an active `View.on_drag` gesture on `Surface.window`
 /// (matching `ui.ios.REQ_DRAGGING`).
 pub const REQ_DRAGGING: u32 = ui.ios.REQ_DRAGGING
-/// Request bit asking the host for one light selection haptic (`Effect.Haptic`, matching
-/// `ui.ios.REQ_HAPTIC`).
-pub const REQ_HAPTIC: u32 = ui.ios.REQ_HAPTIC
-/// Maximum UTF-8 byte budget packed into the upper 24 bits of `Surface.requests`.
-pub const MAX_EDITOR_BYTES: u32 = 0xFF_FFFFu32
+/// Request bit asking the host for one light selection haptic (`Effect.Haptic`). The low byte
+/// is fully allocated on Android (bits 0..7: frame, keyboard, snapshot, handled, dragging,
+/// Back, capture, Back preview), so the haptic uses bit 31, the top bit of the editor budget
+/// field (leaving 23 bits = 8 MiB for editor bytes).
+pub const REQ_HAPTIC: u32 = 0x8000_0000u32
+/// Maximum UTF-8 byte budget packed into the upper editor budget bits (bits 8..30) of
+/// `Surface.requests`; bit 31 is `REQ_HAPTIC`.
+pub const MAX_EDITOR_BYTES: u32 = 0x7F_FFFFu32
 /// Maximum physical-pixel width of one emitted `TextRun` (half of
 /// `BLOOD_ANDROID_ATLAS_DEFAULT_DIM = 4096` px, leaving margin for glyph overhang).
 pub const MAX_TEXT_RUN_PX: f32 = 2048.0
@@ -397,12 +400,15 @@ pub fn Surface.frame_with<A, Msg: std.Storable>(
 
 /// Low bits drive Choreographer framing, keyboard (IME) visibility, snapshot
 /// persistence, Back key handling, and active `View.on_drag` state (`REQ_DRAGGING`).
-/// The upper 24 bits are the active editor's UTF-8 budget; zero closes the input session.
-/// `REQ_HANDLED` reports whether the latest key press did anything; it stays clear once
-/// the scene has quit, so a Back that quits also finishes the activity.
+/// Bits 8..30 are the active editor's UTF-8 budget; zero closes the input session. Bit 31 is
+/// `REQ_HAPTIC` (one light selection tick). `REQ_HANDLED` reports whether the latest key press
+/// did anything; it stays clear once the scene has quit, so a Back that quits also finishes the
+/// activity.
 pub fn Surface.requests<Msg>(s: Surface<Msg>, editor_bytes: u32, dirty: bool) -> u32 requires editor_bytes <= MAX_EDITOR_BYTES {
-    let flags = s.inner.requests(editor_bytes, dirty)
-    if s.focus_fade.busy() { flags = flags | REQ_WANTS_FRAME }
+    // The shared iOS surface paints its haptic bit into bit 5, which is Android's REQ_BACK.
+    let flags = s.inner.requests(editor_bytes, dirty) & (0xFFFF_FFFFu32 ^ ui.ios.REQ_HAPTIC)
+    let flags = if s.inner.window.haptic { flags | REQ_HAPTIC } else { flags }
+    let flags = if s.focus_fade.busy() { flags | REQ_WANTS_FRAME } else { flags }
     if s.inner.window.key_handled && !s.inner.window.quit { flags | REQ_HANDLED } else { flags }
 }
 

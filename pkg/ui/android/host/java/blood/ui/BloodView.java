@@ -51,7 +51,7 @@ public class BloodView extends FrameLayout implements SurfaceHolder.Callback, Ch
     static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6, KEY = 7, BLUR = 12, FOCUS = 13,
             PREEDIT = 15, COMMIT = 16, A11Y_ACTION = 17;
     private static final int KEY_ENTER = 13, KEY_ESCAPE = 27;
-    private static final long WANTS_FRAME = 1, WANTS_KEYBOARD = 2, HANDLED = 8, GRABBED = 16, HAPTIC = 32,
+    private static final long WANTS_FRAME = 1, WANTS_KEYBOARD = 2, HANDLED = 8, GRABBED = 16, HAPTIC = 0x80000000L,
             RETRY = 1L << 32, NODES = 1L << 33, TRAPPED = 1L << 34, LOST = 1L << 35, SPEECH = 1L << 36;
     private static final int ROLE_GROUP = 0, ROLE_GRID = 1, ROLE_SCROLL_VIEW = 2, ROLE_LIST = 3, ROLE_HEADING = 5,
             ROLE_BUTTON = 7, ROLE_TEXT_FIELD = 8, ROLE_SWITCH = 9;
