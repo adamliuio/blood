@@ -249,7 +249,7 @@ fragment QuadFOut quad_fs(
     constant float2 &target_px     [[buffer(4)]]
 ) {
     device const QuadInst &q = quads[in.iid];
-    if (q.kind == 6u) discard_fragment();
+    if (q.kind == 6u || q.kind == 8u) discard_fragment();
     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
     float aa = 0.5f / max(u.scale, 1.0f);
     // Per-instance clip: bit 5 (UI_FLAG_CLIP_INDEX) selects clips[flags >> 16] (rounded);
@@ -1098,6 +1098,8 @@ struct GlassUniforms {
     float4 p4;        // crystal, edge_absorption, frost, frost_weight
     float4 p5;        // press_x, press_y, press, press_radius
     float4 p6;        // modes (bit0 clear, bit1 paraxial), body_luma, whiten, alpha_mul
+    float4 ind;       // kind-8 indicator lanes: activity, rim_thickness, rim_smoothing, ambient_rim
+    float4 ind_present; // x = 1 when a QUAD_GLASS_INDICATOR companion is present, 0 when absent
     float4 tint;      // straight linear rgba tint (glassColor)
     float4 rim_ink;   // straight linear rim ink (reserved)
     float2 viewport_pt;
@@ -1208,6 +1210,19 @@ fragment GlassFOut fs_glass(
     float backdropLuma = clamp(g.p6.y, 0.0f, 1.0f);
     float whiten = clamp(g.p6.z, 0.0f, 1.0f);
     float alphaMul = clamp(g.p6.w, 0.0f, 1.0f);
+
+    // Lifted-lens indicator companion (QUAD_GLASS_INDICATOR, kind 8): when present, gate rim
+    // light/shade and the classic rim contribution by activity and allow an optional ambient ring.
+    // Absent leaves activity 1, no ring and pixel-identical output to the no-indicator material.
+    bool hasIndicator = g.ind_present.x > 0.5f;
+    float indActivity = hasIndicator ? clamp(g.ind.x, 0.0f, 1.0f) : 1.0f;
+    float indRimThickness = hasIndicator ? max(g.ind.y, 0.0f) : 0.5f;
+    float indRimSmoothing = hasIndicator ? max(g.ind.z, 0.0f) : 1.5f;
+    float indAmbientRim = hasIndicator ? clamp(g.ind.w, 0.0f, 1.0f) : 0.0f;
+    if (hasIndicator) {
+        rimShade *= indActivity;
+        rimLightAmt *= indActivity;
+    }
 
     float2 rect_xy = g.rect.xy;
     float2 size = max(g.rect.zw, float2(0.001f));
@@ -1403,6 +1418,7 @@ fragment GlassFOut fs_glass(
     } else {
         rimAlphaBase = clamp(rimAlphaBase, 0.0f, 1.0f);
     }
+    if (hasIndicator) rimAlphaBase *= indActivity;
 
     // ---- Compose body + rim ----
     float3 adaptiveRimColor = mix(bgRgb, float3(1.0f), 0.7f);
@@ -1423,6 +1439,16 @@ fragment GlassFOut fs_glass(
     }
     finalColor = clamp(finalColor + float3(nativeRimLight), float3(0.0f), float3(1.0f));
     finalColor = max(finalColor - float3(nativeRimShade), float3(0.0f));
+
+    // Ambient rim ring (kind 8): ring = (1 - smoothstep(0, 1.5*rimSmoothing, |d| - rimThickness))
+    // * clamp(ambientRim, 0, 1). Over-composite the adaptive rim colour as an extra rim alpha:
+    // finalColor = mix(finalColor, adaptiveRimColor, ring), equivalent to scaling the body by
+    // (1 - rimAlphaBase)(1 - ring) and giving the rim alpha `rimAlphaBase + ring*(1 - rimAlphaBase)`.
+    if (hasIndicator && indAmbientRim > 0.0f) {
+        float ringEdge = max(1.5f * indRimSmoothing, 1e-4f);
+        float ring = (1.0f - smoothstep(0.0f, ringEdge, distFromEdge - indRimThickness)) * indAmbientRim;
+        finalColor = mix(finalColor, adaptiveRimColor, ring);
+    }
 
     // Active/interactive glow and press light.
     if (glowIntensity > 0.01f && press > 0.001f) {

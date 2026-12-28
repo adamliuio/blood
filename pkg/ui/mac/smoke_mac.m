@@ -498,6 +498,108 @@ static bool verify_glass_material(void) {
     return ok;
 }
 
+// Lifted-lens indicator companion (QUAD_GLASS_INDICATOR, kind 8): activity=1 matches the
+// no-indicator render pixel-for-pixel, activity=0 removes rim light/shade and classic rim, and
+// ambient_rim adds a soft edge ring without changing the interior.
+static bool verify_glass_indicator(void) {
+    enum { IW = 120, IH = 48 };
+    UiMetal *m = ui_metal_create(NULL, IW, IH, 1, true);
+    if (!m) return false;
+    static uint8_t base[IH][IW][4], act1[IH][IW][4], act0[IH][IW][4], ring[IH][IW][4];
+    memset(base, 0, sizeof(base));
+    QuadInst q[5];
+    memset(q, 0, sizeof(q));
+    // Band 0 backdrop: red left half, blue right half with a sharp seam at x = 60.
+    q[0] = quad(0, 0, 60, 48, 1, 0, 0);
+    q[0].radii = (blood_f16x4){ 0, 0, 0, 0 };
+    q[1] = quad(60, 0, 60, 48, 0, 0, 1);
+    q[1].radii = (blood_f16x4){ 0, 0, 0, 0 };
+    uint32_t band1 = 1u << 8u;
+    QuadInst optic;
+    memset(&optic, 0, sizeof(optic));
+    optic.kind = 6u;
+    optic.flags = band1;
+    optic.rect = (blood_f32x4){ 8.0f, 24.0f, 1.24f, 0.0f };
+    optic.clip = (blood_f32x4){ 1.5f, 0.0f, -1.0f, 0.5f };
+    optic.radii = (blood_f16x4){ 0.0f, 1.0f, 0.0f, 1.0f };
+    // rimShade 1, ends 0.5, rimLight 1, bodyShade 0: native rim terms active for gating checks.
+    optic.border = (blood_f16x4){ 1.0f, 0.5f, 1.0f, 0.0f };
+    optic.fill = (blood_f16x4){ 0.0f, 0.0f, 0.0f, 1.0f };
+    optic.second_ink = (blood_f16x4){ 0.0f, 0.0f, 0.0f, 0.0f };
+    optic.shadow = (blood_f16x4){ 0.0f, 0.85f, 0.0f, 1.0f };
+    QuadInst gq = quad(30, 8, 60, 32, 0.12f, 0.12f, 0.12f);
+    gq.radii = (blood_f16x4){ 16, 16, 16, 16 };
+    gq.kind = 2u;
+    gq.flags = band1 | 128u;
+    gq.fill = (blood_f16x4){ 0.12f, 0.12f, 0.12f, 0.12f };
+    QuadInst ind;
+    memset(&ind, 0, sizeof(ind));
+    ind.kind = 8u;
+    ind.flags = band1;
+    ind.rect = (blood_f32x4){ 1.0f, 0.5f, 1.5f, 0.0f };
+    ind.clip = (blood_f32x4){ 1.0f, 1.0f, 1.0f, 0.0f };
+
+    // 1. No indicator companion (legacy chain: kind 6 + glass).
+    q[2] = optic;
+    q[3] = gq;
+    bool ok = ui_metal_render(m, q, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+        ui_metal_read_pixels(m, &base[0][0][0], sizeof(base)) == sizeof(base);
+    // 2. Present indicator with activity 1, no ring: pixel-identical to the no-indicator render.
+    if (ok) {
+        q[2] = ind;
+        q[3] = optic;
+        q[4] = gq;
+        ok = ui_metal_render(m, q, 5, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+            ui_metal_read_pixels(m, &act1[0][0][0], sizeof(act1)) == sizeof(act1) &&
+            memcmp(base, act1, sizeof(base)) == 0;
+    }
+    // 3. activity 0 suppresses rim light/shade and the classic rim contribution.
+    if (ok) {
+        ind.rect = (blood_f32x4){ 0.0f, 0.5f, 1.5f, 0.0f };
+        q[2] = ind;
+        ok = ui_metal_render(m, q, 5, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+            ui_metal_read_pixels(m, &act0[0][0][0], sizeof(act0)) == sizeof(act0);
+        int changed = 0, maxd = 0;
+        for (int y = 8; y < 40; y++) {
+            for (int x = 30; x < 90; x++) {
+                bool diff = false;
+                for (int c = 0; c < 3; c++) {
+                    int d = abs((int)act0[y][x][c] - (int)base[y][x][c]);
+                    if (d > 2) diff = true;
+                    if (d > maxd) maxd = d;
+                }
+                if (diff) changed++;
+            }
+        }
+        ok = ok && changed >= 20 && maxd >= 8;
+    }
+    // 4. ambient_rim adds an edge ring while the interior stays identical to activity 0.
+    if (ok) {
+        ind.rect = (blood_f32x4){ 0.0f, 0.5f, 1.5f, 0.8f };
+        q[2] = ind;
+        ok = ui_metal_render(m, q, 5, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+            ui_metal_read_pixels(m, &ring[0][0][0], sizeof(ring)) == sizeof(ring);
+        int changed = 0, maxd = 0;
+        for (int y = 8; y < 40; y++) {
+            for (int x = 30; x < 90; x++) {
+                bool diff = false;
+                for (int c = 0; c < 3; c++) {
+                    int d = abs((int)ring[y][x][c] - (int)act0[y][x][c]);
+                    if (d > 2) diff = true;
+                    if (d > maxd) maxd = d;
+                }
+                if (diff) changed++;
+            }
+        }
+        bool center_same = abs((int)ring[24][60][0] - (int)act0[24][60][0]) <= 1 &&
+            abs((int)ring[24][60][1] - (int)act0[24][60][1]) <= 1 &&
+            abs((int)ring[24][60][2] - (int)act0[24][60][2]) <= 1;
+        ok = ok && changed >= 10 && maxd >= 8 && center_same;
+    }
+    ui_metal_destroy(m);
+    return ok;
+}
+
 // Verify pixel-level shader fixes (#3 AA width, #13 frosted clip/radii, #14 dither,
 // #20 single-mask bordered quad AA, #28 quadratic Bezier arc-length parameterization).
 static bool verify_shader_fixes(void) {
@@ -5587,6 +5689,8 @@ int main(int argc, char **argv) {
             bool shaders = verify_shader_startup() && verify_shader_fixes();
             bool glass = verify_glass_material();
             printf("glass_material=%s\n", glass ? "ok" : "FAILED");
+            bool glass_ind = verify_glass_indicator();
+            printf("glass_indicator=%s\n", glass_ind ? "ok" : "FAILED");
             bool growth = verify_instance_growth();
             bool system_mono = verify_system_mono();
             printf("metallib_reload=%s instance_growth=%s system_mono=%s\n", shaders ? "ok" : "FAILED", growth ? "ok" : "FAILED", system_mono ? "ok" : "FAILED");
@@ -5615,7 +5719,7 @@ int main(int argc, char **argv) {
                    glyph_budget ? "ok" : "FAILED", icon_wake ? "ok" : "FAILED",
                    ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
-            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
+            return shaders && glass && glass_ind && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
         }
     }
 #endif

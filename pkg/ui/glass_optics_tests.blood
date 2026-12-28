@@ -68,6 +68,165 @@ priv fn glass_app_draw(s: GlassApp, mut v: ui.View<u64>) {
     })
 }
 
+test "GlassOptics activity/ambient_rim default off and kind-8 indicator lanes pack with clamped activity" {
+    let d = ui.GlassOptics {}
+    assert d.activity == 1.0f32 && d.ambient_rim == 0.0f32
+    assert ui.engine.QUAD_GLASS_INDICATOR == 8u32
+    let q = ui.engine.glass_indicator_quad(ui.GlassOptics { activity: 0.25f32, ambient_rim: 0.6f32 }, 0x0703u32)
+    assert q.kind == ui.engine.QUAD_GLASS_INDICATOR && q.flags == 0x0703u32
+    // rect = [activity, rimThickness 0.5, rimSmoothing 1.5, ambient_rim raw]
+    let r = std.simd.f32x4.to_array(q.rect)
+    assert (r[0] - 0.25f32).abs() < 0.0001f32 && (r[1] - 0.5f32).abs() < 0.0001f32
+    assert (r[2] - 1.5f32).abs() < 0.0001f32 && (r[3] - 0.6f32).abs() < 0.0001f32
+    // clip = [baseAlphaMultiplier 1, edgeAlphaMultiplier 1, scale 1, 0]
+    let c = std.simd.f32x4.to_array(q.clip)
+    assert c[0] == 1.0f32 && c[1] == 1.0f32 && c[2] == 1.0f32 && c[3] == 0.0f32
+    let rd = std.simd.f16x4.to_array(q.radii)
+    let bd = std.simd.f16x4.to_array(q.border)
+    let fl = std.simd.f16x4.to_array(q.fill)
+    let si = std.simd.f16x4.to_array(q.second_ink)
+    let sh = std.simd.f16x4.to_array(q.shadow)
+    for k in 0..4u64 {
+        assert rd[k].to_f32() == 0.0f32 && bd[k].to_f32() == 0.0f32 && fl[k].to_f32() == 0.0f32
+        assert si[k].to_f32() == 0.0f32 && sh[k].to_f32() == 0.0f32
+    }
+    // Activity clamps to 0..1 in the lane; ambient_rim is stored raw (shaders clamp it).
+    let hi = ui.engine.glass_indicator_quad(ui.GlassOptics { activity: 2.5f32, ambient_rim: -0.5f32 }, 0u32)
+    let hr = std.simd.f32x4.to_array(hi.rect)
+    assert hr[0] == 1.0f32 && hr[3] == -0.5f32
+    let lo = ui.engine.glass_indicator_quad(ui.GlassOptics { activity: -3.0f32 }, 0u32)
+    assert std.simd.f32x4.to_array(lo.rect)[0] == 0.0f32
+}
+
+@derive(Copy)
+struct GlassIndicatorApp {}
+
+priv fn glass_indicator_draw(s: GlassIndicatorApp, mut v: ui.View<u64>) {
+    let _ = s
+    let a_st = v.style(ui.Style {
+        radius: 12.0
+        glass: .Surface
+        glass_optics: .Some(ui.GlassOptics { blur: 3.0, activity: 0.5 })
+    })
+    let b_st = v.style(ui.Style {
+        radius: 12.0
+        glass: .Surface
+        glass_optics: .Some(ui.GlassOptics { blur: 4.0, ambient_rim: 0.3 })
+    })
+    let c_st = v.style(ui.Style {
+        radius: 12.0
+        glass: .Surface
+        glass_optics: .Some(ui.GlassOptics { blur: 5.0 })
+    })
+    let d_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        radius: 14.0
+        glass: .Pill
+        glass_optics: .Some(ui.GlassOptics { blur: 6.0, activity: 0.2, ambient_rim: 0.1 })
+    })
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x222222u32, 1.0)), radius: 8.0 })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }, |mut v| {
+        v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+            v.col("bg", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, style: bg_st }, |mut v| {
+                v.spacer("s0", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("a", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, style: a_st }, |mut v| {
+                v.spacer("sa", .Fill, .Fixed { pt: 2.0 })
+            })
+        })
+        v.col("b", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, style: b_st }, |mut v| {
+            v.spacer("sb", .Fill, .Fixed { pt: 2.0 })
+        })
+        v.col("c", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, style: c_st }, |mut v| {
+            v.spacer("sc", .Fill, .Fixed { pt: 2.0 })
+        })
+        v.col("d", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, style: d_st }, |mut v| {
+            v.spacer("sd", .Fill, .Fixed { pt: 2.0 })
+        })
+    })
+}
+
+test "kind 8 indicator companion emits once before kind 6 only when activity < 0.999 or ambient_rim > 0" {
+    let app = GlassIndicatorApp {}
+    let w = ui.Scene.open<u64>(64, 240.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, glass_indicator_draw)
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let n = fb.quads.len()
+    let indicators = 0u64
+    let companions = 0u64
+    let glasses = 0u64
+    let has_a = false
+    let has_b = false
+    let has_c = false
+    let has_d = false
+    for i in 0..n {
+        let q = fb.quads[i]
+        if q.kind == ui.engine.QUAD_GLASS_INDICATOR {
+            indicators += 1u64
+            assert i + 2u64 < n
+            let opt = fb.quads[i + 1u64]
+            let g = fb.quads[i + 2u64]
+            assert opt.kind == ui.engine.QUAD_GLASS_OPTICS
+            assert g.kind == ui.engine.QUAD_GLASS || g.kind == ui.engine.QUAD_GLASS_PILL
+            assert (g.flags & ui.engine.QUAD_GLASS_MATERIAL) != 0u32
+            let mask: u32 = ui.engine.QUAD_OVERLAY | ui.engine.QUAD_DRAW_BAND_MASK
+            assert (q.flags & mask) == (g.flags & mask)
+            assert (opt.flags & mask) == (g.flags & mask)
+            let r = std.simd.f32x4.to_array(q.rect)
+            let c = std.simd.f32x4.to_array(q.clip)
+            assert (r[1] - 0.5f32).abs() < 0.0001f32 && (r[2] - 1.5f32).abs() < 0.0001f32
+            assert c[0] == 1.0f32 && c[1] == 1.0f32 && c[2] == 1.0f32 && c[3] == 0.0f32
+            let rd = std.simd.f16x4.to_array(q.radii)
+            let bd = std.simd.f16x4.to_array(q.border)
+            let fl = std.simd.f16x4.to_array(q.fill)
+            let si = std.simd.f16x4.to_array(q.second_ink)
+            let shd = std.simd.f16x4.to_array(q.shadow)
+            for k in 0..4u64 {
+                assert rd[k].to_f32() == 0.0f32 && bd[k].to_f32() == 0.0f32 && fl[k].to_f32() == 0.0f32
+                assert si[k].to_f32() == 0.0f32 && shd[k].to_f32() == 0.0f32
+            }
+            let cr = std.simd.f32x4.to_array(opt.rect)
+            if (cr[0] - 3.0f32).abs() < 0.001f32 {
+                assert (r[0] - 0.5f32).abs() < 0.001f32 && r[3] == 0.0f32
+                assert (q.flags & ui.engine.QUAD_OVERLAY) == 0u32
+                has_a = true
+            } else if (cr[0] - 4.0f32).abs() < 0.001f32 {
+                assert r[0] == 1.0f32 && (r[3] - 0.3f32).abs() < 0.001f32
+                has_b = true
+            } else if (cr[0] - 6.0f32).abs() < 0.001f32 {
+                assert (r[0] - 0.2f32).abs() < 0.001f32 && (r[3] - 0.1f32).abs() < 0.001f32
+                assert (q.flags & ui.engine.QUAD_OVERLAY) != 0u32
+                assert (g.flags & ui.engine.QUAD_OVERLAY) != 0u32
+                has_d = true
+            } else {
+                assert false
+            }
+        }
+        if q.kind == ui.engine.QUAD_GLASS_OPTICS {
+            companions += 1u64
+            assert i + 1u64 < n
+            let g = fb.quads[i + 1u64]
+            assert g.kind == ui.engine.QUAD_GLASS || g.kind == ui.engine.QUAD_GLASS_PILL
+            let cr = std.simd.f32x4.to_array(q.rect)
+            if (cr[0] - 5.0f32).abs() < 0.001f32 {
+                // Default activity 1.0 + ambient_rim 0.0: no kind 8 companion before kind 6.
+                assert i == 0u64 || fb.quads[i - 1u64].kind != ui.engine.QUAD_GLASS_INDICATOR
+                has_c = true
+            }
+        }
+        if (q.flags & ui.engine.QUAD_GLASS_MATERIAL) != 0u32 {
+            glasses += 1u64
+        }
+    }
+    assert companions == 4u64 && glasses == 4u64 && indicators == 3u64
+    assert has_a && has_b && has_c && has_d
+}
+
 test "glass optics encode a zero-area companion before each material glass quad with band splits" {
     let app = GlassApp {}
     let w = ui.Scene.open<u64>(64, 240.0, 180.0)

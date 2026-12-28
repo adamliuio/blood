@@ -1096,7 +1096,11 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
                 let lx: f32 = std.f32.cos(opt.light_angle)
                 let ly: f32 = -std.f32.sin(opt.light_angle)
                 let body_luma: f32 = if theme is .Dark { 0.15 } else { 0.85 }
-                fb.quads.push(ui.engine.glass_optics_quad(opt, lx, ly, body_luma, alpha, quad_flags_for_band((flags >> ui.engine.QUAD_DRAW_BAND_SHIFT) & 0xFFu32, overlay)))
+                let companion_flags = quad_flags_for_band((flags >> ui.engine.QUAD_DRAW_BAND_SHIFT) & 0xFFu32, overlay)
+                if opt.activity < 0.999 || opt.ambient_rim > 0.0 {
+                    fb.quads.push(ui.engine.glass_indicator_quad(opt, companion_flags))
+                }
+                fb.quads.push(ui.engine.glass_optics_quad(opt, lx, ly, body_luma, alpha, companion_flags))
                 fb.quads.push(apply_quad_clip(ui.engine.glass_material(q2), clip, clip_r, mut fb))
             }
         } else if frost > 0.0 {

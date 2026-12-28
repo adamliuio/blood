@@ -111,6 +111,7 @@ _Static_assert((size_t)GLYPH_MAX_PX * (size_t)GLYPH_MAX_PX * 4u <= LARGE_GLYPH_B
 #define MAX_FROSTED      8
 #define QUAD_FROST       16u
 #define QUAD_GLASS_OPTICS   6u
+#define QUAD_GLASS_INDICATOR 8u
 #define QUAD_GLASS_MATERIAL 128u
 
 typedef struct {
@@ -336,13 +337,15 @@ typedef struct {
     float p4[4];
     float p5[4];
     float p6[4];
+    float ind[4];
+    float ind_present[4];
     float tint[4];
     float rim_ink[4];
     float viewport_pt[2];
     float scale;
     float pad;
 } GlassUniforms;
-_Static_assert(sizeof(GlassUniforms) == 192, "GlassUniforms: size");
+_Static_assert(sizeof(GlassUniforms) == 224, "GlassUniforms: size");
 
 typedef enum {
     PIPE_QUAD, PIPE_TRI, PIPE_GLYPH, PIPE_GLYPH_COLOR, PIPE_ICON, PIPE_STROKE, PIPE_IMAGE, PIPE_BLUR, PIPE_FROST, PIPE_GLASS, PIPE_COUNT
@@ -6367,13 +6370,15 @@ static inline bool is_glass_material_quad(const QuadInst *q) {
 }
 
 // Real-material Liquid Glass quad: geometry/tint from the glass quad, optics from the preceding
-// zero-draw QUAD_GLASS_OPTICS companion record, backdrop from the band's capture + blur textures.
+// zero-draw QUAD_GLASS_OPTICS companion record (and optional QUAD_GLASS_INDICATOR before it),
+// backdrop from the band's capture + blur textures.
 static void draw_glass_quad(
     id<MTLRenderCommandEncoder> enc,
     id<MTLBuffer> quad_buf,
     id<MTLBuffer> clip_buf,
     const QuadInst *gq,
     const QuadInst *oq,
+    const QuadInst *iq,
     uint32_t quad_ix,
     const FrameUniforms *u,
     id<MTLRenderPipelineState> pso,
@@ -6382,6 +6387,9 @@ static void draw_glass_quad(
 ) {
     GlassUniforms gu = {0};
     gu.rect[0] = gq->rect[0]; gu.rect[1] = gq->rect[1]; gu.rect[2] = gq->rect[2]; gu.rect[3] = gq->rect[3];
+    // Indicator defaults when no kind-8 companion is present (present flag 0).
+    gu.ind[0] = 1.0f; gu.ind[1] = 0.5f; gu.ind[2] = 1.5f; gu.ind[3] = 0.0f;
+    gu.ind_present[0] = iq != NULL ? 1.0f : 0.0f;
     for (int i = 0; i < 4; i++) {
         gu.radii[i] = (float)gq->radii[i];
         gu.p0[i] = oq->rect[i];
@@ -6391,6 +6399,10 @@ static void draw_glass_quad(
         gu.p4[i] = (float)oq->fill[i];
         gu.p5[i] = (float)oq->second_ink[i];
         gu.p6[i] = (float)oq->shadow[i];
+        if (iq != NULL) {
+            gu.ind[i] = iq->rect[i];
+            gu.ind_present[i] = i == 0 ? 1.0f : 0.0f;
+        }
     }
     float ta = (float)gq->fill[3];
     if (!(ta > 0.0f)) ta = 0.0f;
@@ -6611,9 +6623,19 @@ static bool encode_glass_layer(
         if (q_end > qi && slot->quads.buffer && slot->clips.buffer) {
             uint32_t k = qi;
             const QuadInst *pending_opt = NULL;
+            const QuadInst *pending_ind = NULL;
             uint32_t run_start = UINT32_MAX;
             while (k < q_end) {
                 const QuadInst *qk = &qdst[k];
+                if (qk->kind == QUAD_GLASS_INDICATOR) {
+                    if (run_start != UINT32_MAX) {
+                        draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, run_start, k - run_start);
+                        run_start = UINT32_MAX;
+                    }
+                    pending_ind = qk;
+                    k++;
+                    continue;
+                }
                 if (qk->kind == QUAD_GLASS_OPTICS) {
                     if (run_start != UINT32_MAX) {
                         draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, run_start, k - run_start);
@@ -6628,12 +6650,15 @@ static bool encode_glass_layer(
                         draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, run_start, k - run_start);
                         run_start = UINT32_MAX;
                     }
-                    draw_glass_quad(enc, slot->quads.buffer, slot->clips.buffer, qk, pending_opt, k, u,
+                    draw_glass_quad(enc, slot->quads.buffer, slot->clips.buffer, qk, pending_opt, pending_ind, k, u,
                         psos->state[PIPE_GLASS], glass_blur_tex, m->capture_tex);
                     pending_opt = NULL;
+                    pending_ind = NULL;
                     k++;
                     continue;
                 }
+                pending_opt = NULL;
+                pending_ind = NULL;
                 if (run_start == UINT32_MAX) run_start = k;
                 k++;
             }
@@ -7300,7 +7325,7 @@ uint64_t ui_metal_render_frame(
         }
         if (has_glass) {
             for (uint32_t i = 0; i < qn; i++) {
-                if (qdst[i].kind != QUAD_GLASS_OPTICS) continue;
+                if (qdst[i].kind != QUAD_GLASS_OPTICS && qdst[i].kind != QUAD_GLASS_INDICATOR) continue;
                 uint32_t b = ui_draw_band(qdst[i].flags);
                 if ((qdst[i].flags & UI_FLAG_OVERLAY) != 0u) ui_band_mask_set(ov_q_mask, b);
                 else ui_band_mask_set(base_q_mask, b);

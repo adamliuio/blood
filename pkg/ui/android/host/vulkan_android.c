@@ -83,6 +83,7 @@
 #define UI_KIND_GLASS                       2u
 #define UI_KIND_GLASS_PILL                  3u
 #define UI_KIND_GLASS_OPTICS                6u
+#define UI_KIND_GLASS_INDICATOR             8u
 #define UI_FLAG_GLASS_MATERIAL              128u
 #define BLOOD_VK_MAX_BLUR_ITERS             4u
 
@@ -117,7 +118,22 @@ _Static_assert(offsetof(VkGlassPushConstants, opt) == 16u, "VkGlassPushConstants
 typedef struct VkBlurPushConstants { float dir[2], sigma, step; } VkBlurPushConstants;
 _Static_assert(sizeof(VkBlurPushConstants) == 16u, "VkBlurPushConstants must be 16 bytes");
 
-typedef struct VkGlassItem { uint32_t quad; float opt[7][4]; } VkGlassItem;
+// Dynamic UBO record for one glass draw's QUAD_GLASS_INDICATOR (kind 8) companion, bound at
+// glass descriptor set binding 2. Mirrors GLSL: vec4 ind; vec4 flags (flags.x = presence 1/0).
+typedef struct VkGlassIndicator {
+    float ind[4];   // activity, rim_thickness, rim_smoothing, ambient_rim
+    float flags[4]; // x = presence flag (1 present, 0 absent), yzw = 0
+} VkGlassIndicator;
+_Static_assert(sizeof(VkGlassIndicator) == 32u, "VkGlassIndicator must be 32 bytes");
+_Static_assert(offsetof(VkGlassIndicator, ind) == 0u, "VkGlassIndicator.ind offset");
+_Static_assert(offsetof(VkGlassIndicator, flags) == 16u, "VkGlassIndicator.flags offset");
+
+typedef struct VkGlassItem {
+    uint32_t quad;
+    float opt[7][4];
+    float ind[4];
+    bool has_ind;
+} VkGlassItem;
 
 typedef struct VkChosenFormat {
     VkFormat swapchain_format;
@@ -262,7 +278,7 @@ typedef struct Glass {
     VkPipelineLayout glass_layout, blur_layout;
     VkPipeline glass_pipeline, blur_pipeline;
     VkRenderPass blur_pass;
-    VkDescriptorSet glass_set;
+    VkDescriptorSet glass_sets[BLOOD_VK_FRAMES];
     VkDescriptorSet blur_sets[3];
     VkImage capture_image;
     VkDeviceMemory capture_memory;
@@ -273,6 +289,12 @@ typedef struct Glass {
     VkImageView blur_view[2];
     VkFramebuffer blur_fb[2];
     VkExtent2D blur_size;
+    // Per-frame host-visible, mapped indicator UBO buffers (one dynamic-aligned slot per glass item).
+    VkBuffer ind_buf[BLOOD_VK_FRAMES];
+    VkDeviceMemory ind_mem[BLOOD_VK_FRAMES];
+    VkGlassIndicator *ind_mapped[BLOOD_VK_FRAMES];
+    uint32_t ind_cap[BLOOD_VK_FRAMES];
+    uint32_t ind_stride;
     bool pipeline_ready;
     bool textures_ready;
 } Glass;
@@ -287,7 +309,7 @@ struct BloodAndroidRenderer {
     BloodVkDispatch vk;
     ANativeWindow *window;
     uint32_t width_px, height_px, queue_family, image_count, frame_index, max_image_dim_2d;
-    uint32_t max_fb_width, max_fb_height;
+    uint32_t max_fb_width, max_fb_height, min_ubo_align;
     uint32_t recreate_fails, text_prepare_fails, quad_scratch_cap;
     float scale;
     VkInstance instance;
@@ -569,6 +591,22 @@ static void vk_unpack_glass_optics(const QuadInst *companion, float opt[7][4]) {
     }
 }
 
+// Decodes a QUAD_GLASS_INDICATOR (kind 8) companion record into the four indicator lanes.
+// Absent/NULL leaves neutral defaults (activity 1, rimThickness 0.5, rimSmoothing 1.5, ambientRim 0)
+// with has_ind false. Non-finite lanes fall back to those defaults; activity and ambientRim clamp 0..1.
+static void vk_unpack_glass_indicator(const QuadInst *companion, float ind[4], bool *has_ind) {
+    ind[0] = 1.0f; ind[1] = 0.5f; ind[2] = 1.5f; ind[3] = 0.0f;
+    *has_ind = false;
+    if (companion == NULL) return;
+    float raw[4];
+    memcpy(raw, &companion->rect, sizeof(raw));
+    if (isfinite(raw[0])) ind[0] = raw[0] < 0.0f ? 0.0f : (raw[0] > 1.0f ? 1.0f : raw[0]);
+    if (isfinite(raw[1])) ind[1] = raw[1] > 0.0f ? raw[1] : 0.0f;
+    if (isfinite(raw[2])) ind[2] = raw[2] > 0.0f ? raw[2] : 0.0f;
+    if (isfinite(raw[3])) ind[3] = raw[3] < 0.0f ? 0.0f : (raw[3] > 1.0f ? 1.0f : raw[3]);
+    *has_ind = true;
+}
+
 static uint32_t vk_unpack_quads(
     VkQuadGpu *dst, const QuadInst *q, uint32_t nq, const ClipRect *clips, uint32_t fb_cn,
     uint32_t quad_band_counts[BLOOD_VK_TEXT_BUCKETS], CardMarkers *markers,
@@ -579,6 +617,8 @@ static uint32_t vk_unpack_quads(
     uint32_t out_n = 0u;
     bool has_companion = false;
     QuadInst companion = {0};
+    bool has_indicator = false;
+    QuadInst indicator = {0};
     for (uint32_t i = 0u; i < nq; i++) {
         uint32_t kind = q[i].kind;
         if (kind == VK_CARD_ROTATE || kind == VK_CARD_STRETCH) {
@@ -601,6 +641,11 @@ static uint32_t vk_unpack_quads(
             }
             continue;
         }
+        if (kind == UI_KIND_GLASS_INDICATOR) {
+            indicator = q[i];
+            has_indicator = true;
+            continue;
+        }
         if (kind == UI_KIND_GLASS_OPTICS) {
             companion = q[i];
             has_companion = true;
@@ -608,6 +653,8 @@ static uint32_t vk_unpack_quads(
         }
         bool pending_companion = has_companion;
         has_companion = false;
+        bool pending_indicator = has_indicator;
+        has_indicator = false;
         float rect[4], clip[4], clip_radii[4];
         memcpy(rect, &q[i].rect, sizeof(rect));
         if (!vk_finite4(rect)) continue;
@@ -656,6 +703,8 @@ static uint32_t vk_unpack_quads(
             if (gi < glass_cap) {
                 glass[gi].quad = out_n - 1u;
                 vk_unpack_glass_optics(&companion, glass[gi].opt);
+                vk_unpack_glass_indicator(pending_indicator ? &indicator : NULL,
+                    glass[gi].ind, &glass[gi].has_ind);
                 *glass_n = gi + 1u;
                 g->pad[0] = gi + 1u;
                 uint32_t bucket = ((flags & UI_FLAG_OVERLAY) ? 256u : 0u) | ui_draw_band(flags);
@@ -766,6 +815,7 @@ static bool vk_pick_physical_device(BloodAndroidRenderer *r) {
     int best_score = -1;
     VkPhysicalDevice best_pd = VK_NULL_HANDLE;
     uint32_t best_qf = UINT32_MAX, best_max_dim = 0u, best_max_fb_w = 0u, best_max_fb_h = 0u;
+    uint32_t best_min_ubo = 0u;
     bool best_mutable = false;
     for (uint32_t i = 0u; i < n; i++) {
         VkPhysicalDeviceProperties props;
@@ -789,6 +839,7 @@ static bool vk_pick_physical_device(BloodAndroidRenderer *r) {
                 best_max_dim = props.limits.maxImageDimension2D;
                 best_max_fb_w = props.limits.maxFramebufferWidth;
                 best_max_fb_h = props.limits.maxFramebufferHeight;
+                best_min_ubo = props.limits.minUniformBufferOffsetAlignment;
                 best_mutable = has_mut;
                 break;
             }
@@ -802,6 +853,7 @@ static bool vk_pick_physical_device(BloodAndroidRenderer *r) {
     r->max_image_dim_2d = best_max_dim;
     r->max_fb_width = best_max_fb_w;
     r->max_fb_height = best_max_fb_h;
+    r->min_ubo_align = best_min_ubo;
     r->has_mutable_swapchain = best_mutable;
     r->vk.GetPhysicalDeviceMemoryProperties(best_pd, &r->mem_props);
     return true;
@@ -1272,8 +1324,37 @@ static void vk_glass_destroy_textures(BloodAndroidRenderer *r) {
     g->textures_ready = false;
 }
 
+// Dynamic UBO offset stride for one VkGlassIndicator slot: sizeof(VkGlassIndicator) rounded up to
+// the device's minUniformBufferOffsetAlignment (256 when unknown, per common desktop/mobile limit).
+static uint32_t vk_glass_ind_stride(const BloodAndroidRenderer *r) {
+    uint32_t align = r->min_ubo_align > 0u ? r->min_ubo_align : 256u;
+    if (align < 16u) align = 16u;
+    if (align > 4096u) align = 4096u;
+    uint32_t base = (uint32_t)sizeof(VkGlassIndicator);
+    uint32_t stride = (base + align - 1u) / align * align;
+    return stride < base ? base : stride;
+}
+
+static void vk_glass_destroy_ind(BloodAndroidRenderer *r, uint32_t slot) {
+    Glass *g = &r->glass;
+    if (g->ind_mem[slot] != VK_NULL_HANDLE) {
+        if (g->ind_mapped[slot] != NULL && r->vk.UnmapMemory != NULL)
+            r->vk.UnmapMemory(r->device, g->ind_mem[slot]);
+        if (r->vk.FreeMemory != NULL) r->vk.FreeMemory(r->device, g->ind_mem[slot], NULL);
+        g->ind_mem[slot] = VK_NULL_HANDLE;
+    }
+    g->ind_mapped[slot] = NULL;
+    if (g->ind_buf[slot] != VK_NULL_HANDLE) {
+        if (r->vk.DestroyBuffer != NULL) r->vk.DestroyBuffer(r->device, g->ind_buf[slot], NULL);
+        g->ind_buf[slot] = VK_NULL_HANDLE;
+    }
+    g->ind_cap[slot] = 0u;
+}
+
 static void vk_glass_destroy_pipeline(BloodAndroidRenderer *r) {
     Glass *g = &r->glass;
+    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) vk_glass_destroy_ind(r, i);
+    g->ind_stride = 0u;
     if (g->glass_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL)
         r->vk.DestroyPipeline(r->device, g->glass_pipeline, NULL);
     if (g->blur_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL)
@@ -1298,7 +1379,7 @@ static void vk_glass_destroy_pipeline(BloodAndroidRenderer *r) {
     g->glass_dsl = g->blur_dsl = VK_NULL_HANDLE;
     g->sampler = VK_NULL_HANDLE;
     g->blur_pass = VK_NULL_HANDLE;
-    g->glass_set = VK_NULL_HANDLE;
+    g->glass_sets[0] = g->glass_sets[1] = VK_NULL_HANDLE;
     g->blur_sets[0] = g->blur_sets[1] = g->blur_sets[2] = VK_NULL_HANDLE;
     g->pipeline_ready = false;
 }
@@ -1667,6 +1748,90 @@ static uint32_t vk_pick_vb_memory_type(const VkPhysicalDeviceMemoryProperties *p
         if (mt == UINT32_MAX && (flags & want) == want) mt = i;
     }
     return mt;
+}
+
+// Ensures the current frame slot's mapped indicator UBO can hold `needed` dynamic-offset slots
+// and (re)writes binding 2 of that frame's glass descriptor set after any grow.
+static bool vk_glass_ensure_ind_buf(BloodAndroidRenderer *r, uint32_t slot, uint32_t needed) {
+    if (slot >= BLOOD_VK_FRAMES) return false;
+    Glass *g = &r->glass;
+    if (needed == 0u) needed = 1u;
+    if (needed > BLOOD_VK_MAX_QUADS) return false;
+    uint32_t stride = vk_glass_ind_stride(r);
+    if (g->ind_buf[slot] != VK_NULL_HANDLE && g->ind_mapped[slot] != NULL &&
+        needed <= g->ind_cap[slot] && g->ind_stride == stride) {
+        return true;
+    }
+    uint32_t cap = g->ind_cap[slot] == 0u ? 16u : g->ind_cap[slot];
+    while (cap < needed) cap = cap > BLOOD_VK_MAX_QUADS / 2u ? BLOOD_VK_MAX_QUADS : cap * 2u;
+    if (cap < needed || (size_t)cap > SIZE_MAX / (size_t)stride) return false;
+    VkDeviceSize size = (VkDeviceSize)cap * (VkDeviceSize)stride;
+
+    const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkBuffer buf_tmp = VK_NULL_HANDLE;
+    VkResult rc = r->vk.CreateBuffer(r->device, &bci, NULL, &buf_tmp);
+    if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+    VkBuffer buf = buf_tmp;
+
+    VkMemoryRequirements req;
+    r->vk.GetBufferMemoryRequirements(r->device, buf, &req);
+    uint32_t mt = vk_pick_vb_memory_type(&r->mem_props, req.memoryTypeBits);
+    if (mt == UINT32_MAX) { r->vk.DestroyBuffer(r->device, buf, NULL); return false; }
+
+    const VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = mt };
+    VkDeviceMemory mem_tmp = VK_NULL_HANDLE;
+    rc = r->vk.AllocateMemory(r->device, &mai, NULL, &mem_tmp);
+    if (rc != VK_SUCCESS) {
+        vk_note_err(r, rc);
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        return false;
+    }
+    VkDeviceMemory mem = mem_tmp;
+
+    rc = r->vk.BindBufferMemory(r->device, buf, mem, 0u);
+    if (rc != VK_SUCCESS) {
+        vk_note_err(r, rc);
+        r->vk.FreeMemory(r->device, mem, NULL);
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        return false;
+    }
+    void *mapped_tmp = NULL;
+    rc = r->vk.MapMemory(r->device, mem, 0u, req.size, 0u, &mapped_tmp);
+    if (rc != VK_SUCCESS || mapped_tmp == NULL) {
+        if (rc == VK_SUCCESS && r->vk.UnmapMemory != NULL) r->vk.UnmapMemory(r->device, mem);
+        else if (rc != VK_SUCCESS) vk_note_err(r, rc);
+        r->vk.FreeMemory(r->device, mem, NULL);
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        return false;
+    }
+    memset(mapped_tmp, 0, (size_t)req.size);
+
+    vk_glass_destroy_ind(r, slot);
+    g->ind_buf[slot] = buf;
+    g->ind_mem[slot] = mem;
+    g->ind_mapped[slot] = (VkGlassIndicator *)mapped_tmp;
+    g->ind_cap[slot] = cap;
+    g->ind_stride = stride;
+
+    VkDescriptorBufferInfo info = { .buffer = buf, .offset = 0u, .range = (VkDeviceSize)sizeof(VkGlassIndicator) };
+    VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = g->glass_sets[slot], .dstBinding = 2u, .descriptorCount = 1u,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &info };
+    r->vk.UpdateDescriptorSets(r->device, 1u, &write, 0u, NULL);
+    return true;
+}
+
+// Copies one glass item's indicator lanes into its mapped dynamic UBO slot: absent items write the
+// neutral defaults (activity 1, rimThickness 0.5, rimSmoothing 1.5, ambientRim 0, presence 0).
+static void vk_pack_glass_indicator(const VkGlassItem *item, VkGlassIndicator *out) {
+    out->ind[0] = 1.0f; out->ind[1] = 0.5f; out->ind[2] = 1.5f; out->ind[3] = 0.0f;
+    out->flags[0] = 0.0f; out->flags[1] = 0.0f; out->flags[2] = 0.0f; out->flags[3] = 0.0f;
+    if (item != NULL && item->has_ind) {
+        memcpy(out->ind, item->ind, sizeof(out->ind));
+        out->flags[0] = 1.0f;
+    }
 }
 
 static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t needed) {
@@ -2384,12 +2549,13 @@ static bool vk_glass_ensure_pipeline(BloodAndroidRenderer *r) {
         GLASS_CREATE(CreateSampler, sampler, sampler);
     }
     if (g->glass_dsl == VK_NULL_HANDLE) {
-        VkDescriptorSetLayoutBinding bindings[2] = {
+        VkDescriptorSetLayoutBinding bindings[3] = {
             { 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 2u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
         };
         VkDescriptorSetLayoutCreateInfo dsl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 2u, .pBindings = bindings };
+            .bindingCount = 3u, .pBindings = bindings };
         GLASS_CREATE(CreateDescriptorSetLayout, dsl, glass_dsl);
     }
     if (g->blur_dsl == VK_NULL_HANDLE) {
@@ -2399,19 +2565,27 @@ static bool vk_glass_ensure_pipeline(BloodAndroidRenderer *r) {
         GLASS_CREATE(CreateDescriptorSetLayout, dsl, blur_dsl);
     }
     if (g->pool == VK_NULL_HANDLE) {
-        VkDescriptorPoolSize count = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5u };
+        VkDescriptorPoolSize sizes[2] = {
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u * BLOOD_VK_FRAMES + 3u },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, BLOOD_VK_FRAMES },
+        };
         VkDescriptorPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = 4u, .poolSizeCount = 1u, .pPoolSizes = &count };
+            .maxSets = BLOOD_VK_FRAMES + 3u, .poolSizeCount = 2u, .pPoolSizes = sizes };
         GLASS_CREATE(CreateDescriptorPool, pool, pool);
         VkDescriptorSetAllocateInfo sets = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = g->pool, .descriptorSetCount = 1u, .pSetLayouts = &g->glass_dsl };
-        rc = r->vk.AllocateDescriptorSets(r->device, &sets, &g->glass_set);
-        if (rc != VK_SUCCESS) { g->glass_set = VK_NULL_HANDLE; goto fail; }
+        for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
+            rc = r->vk.AllocateDescriptorSets(r->device, &sets, &g->glass_sets[i]);
+            if (rc != VK_SUCCESS) { g->glass_sets[i] = VK_NULL_HANDLE; goto fail; }
+        }
         sets.pSetLayouts = &g->blur_dsl;
         for (uint32_t i = 0u; i < 3u; i++) {
             rc = r->vk.AllocateDescriptorSets(r->device, &sets, &g->blur_sets[i]);
             if (rc != VK_SUCCESS) { g->blur_sets[i] = VK_NULL_HANDLE; goto fail; }
         }
+    }
+    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
+        if (!vk_glass_ensure_ind_buf(r, i, 1u)) goto fail;
     }
     if (g->glass_layout == VK_NULL_HANDLE) {
         VkPushConstantRange range = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(VkGlassPushConstants) };
@@ -2482,10 +2656,14 @@ static bool vk_glass_ensure_textures(BloodAndroidRenderer *r) {
     const VkDescriptorImageInfo cap = { g->sampler, g->capture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     const VkDescriptorImageInfo blur_a = { g->sampler, g->blur_view[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     const VkDescriptorImageInfo blur_b = { g->sampler, g->blur_view[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkWriteDescriptorSet writes[5] = {
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->glass_set, .dstBinding = 0u,
+    VkWriteDescriptorSet writes[7] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->glass_sets[0], .dstBinding = 0u,
           .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &cap },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->glass_set, .dstBinding = 1u,
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->glass_sets[0], .dstBinding = 1u,
+          .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &blur_b },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->glass_sets[1], .dstBinding = 0u,
+          .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &cap },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->glass_sets[1], .dstBinding = 1u,
           .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &blur_b },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->blur_sets[0], .dstBinding = 0u,
           .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &cap },
@@ -2494,7 +2672,7 @@ static bool vk_glass_ensure_textures(BloodAndroidRenderer *r) {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->blur_sets[2], .dstBinding = 0u,
           .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &blur_b },
     };
-    r->vk.UpdateDescriptorSets(r->device, 5u, writes, 0u, NULL);
+    r->vk.UpdateDescriptorSets(r->device, 7u, writes, 0u, NULL);
     g->capture_size = r->extent;
     g->blur_size = blur_ext;
     g->textures_ready = true;
@@ -2822,6 +3000,9 @@ static bool vk_record_frame(
         if (glass_ready && (r->scene_load_pass == VK_NULL_HANDLE || r->scene.fb_load == VK_NULL_HANDLE)) {
             glass_ready = false;
         }
+        if (glass_ready && frame_idx < BLOOD_VK_FRAMES && draws->glass_count > 0u) {
+            if (!vk_glass_ensure_ind_buf(r, frame_idx, draws->glass_count)) glass_ready = false;
+        }
     }
 
     // Main scene pass on the offscreen target; split with load passes around glass captures.
@@ -2902,10 +3083,15 @@ static bool vk_record_frame(
                     const VkDeviceSize g_off = f->pixel_capacity;
                     r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, r->glass.glass_pipeline);
                     r->vk.CmdBindVertexBuffers(f->cmd_buf, 0u, 1u, &f->vb, &g_off);
-                    r->vk.CmdBindDescriptorSets(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                        r->glass.glass_layout, 0u, 1u, &r->glass.glass_set, 0u, NULL);
                     bound = 3u;
                 }
+                const VkGlassItem *gitem = &draws->glass[glass_ix - 1u];
+                uint32_t gslot = glass_ix - 1u;
+                VkGlassIndicator *ind_dst = &r->glass.ind_mapped[frame_idx][gslot];
+                vk_pack_glass_indicator(gitem, ind_dst);
+                uint32_t ind_off = gslot * r->glass.ind_stride;
+                r->vk.CmdBindDescriptorSets(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    r->glass.glass_layout, 0u, 1u, &r->glass.glass_sets[frame_idx], 1u, &ind_off);
                 VkGlassPushConstants gpc;
                 gpc.viewport_dp[0] = vp_w;
                 gpc.viewport_dp[1] = vp_h;

@@ -46,7 +46,7 @@ void main() {
     v_clip_radii = in_clip_radii;
 
     uint kind = in_meta.x;
-    if (!(in_rect.z > 0.0 && in_rect.w > 0.0) || kind == 1u || kind == 6u ||
+    if (!(in_rect.z > 0.0 && in_rect.w > 0.0) || kind == 1u || kind == 6u || kind == 8u ||
         !(pc.viewport_dp.x > 0.0 && pc.viewport_dp.y > 0.0)) {
         v_pt = vec2(0.0);
         gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);

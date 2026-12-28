@@ -146,6 +146,12 @@ pub const QUAD_GRADIENT: u32 = 5u32
 /// `ui.GlassOptics` parameters (see `glass_optics_quad`) and draws nothing itself. Legacy hosts
 /// treat it as a zero-area rect (invisible).
 pub const QUAD_GLASS_OPTICS: u32 = 6u32
+/// Zero-area companion record emitted immediately before a `QUAD_GLASS_OPTICS` record when a
+/// `ui.GlassOptics` body sets `activity < 0.999` or `ambient_rim > 0.0` (see
+/// `glass_indicator_quad`): carries the lifted-lens indicator lanes (activity, rim thickness, rim
+/// smoothing, ambient rim) in `rect` and identity scale lanes in `clip`, and draws nothing itself.
+/// Hosts that predate the indicator skip it like `QUAD_GLASS_OPTICS`.
+pub const QUAD_GLASS_INDICATOR: u32 = 8u32
 /// Base `QuadInst.kind` for user-registered per-material fragment pipelines (`1..=MAX_MATERIALS`).
 pub const QUAD_MATERIAL_BASE: u32 = 64u32
 /// Maximum custom per-material fragment pipeline slots (`1..=8`).
@@ -340,6 +346,14 @@ pub struct GlassOptics {
     press_y: f32 = 0.0
     /// Press light falloff radius in points (0 uses 90).
     press_radius: f32 = 0.0
+    /// Lifted-lens indicator activity in `0..1` (default `1.0`): scales the material's rim light,
+    /// rim shade and classic rim/specular contribution; `0.0` leaves the lens at rest with no rim
+    /// light or shade. Values below `0.999` emit a `QUAD_GLASS_INDICATOR` companion.
+    activity: f32 = 1.0
+    /// Optional constant ambient rim ring strength in `0..1` (default `0.0`): a soft inner ring of
+    /// `0.5` pt thickness fading over `1.5 * 1.5` pt, independent of `activity`. Values above `0.0`
+    /// emit a `QUAD_GLASS_INDICATOR` companion.
+    ambient_rim: f32 = 0.0
 }
 
 namespace ui.engine
@@ -1016,6 +1030,28 @@ pub fn glass_optics_quad(o: ui.GlassOptics, lx: f32, ly: f32, body_luma: f32, al
         fill: half4(o.crystal, o.edge_absorption, o.frost, o.frost_weight)
         second_ink: half4(o.press_x, o.press_y, o.press, o.press_radius)
         shadow: half4(modes, body_luma, o.whiten, ui.clamp01(alpha_mul))
+    }
+}
+
+/// Packs the lifted-lens indicator companion (`QUAD_GLASS_INDICATOR`) for a glass quad whose
+/// `ui.GlassOptics` sets `activity < 0.999` or `ambient_rim > 0.0`. Emitted immediately before the
+/// `QUAD_GLASS_OPTICS` companion record, with the same layer/band `flags` as the glass quad.
+/// Lanes: `rect = [clamp01(activity), 0.5 (rim thickness pt), 1.5 (rim smoothing), ambient_rim]`
+/// (activity is clamped `0..1` here and again by hosts; `ambient_rim` is stored raw and clamped by
+/// the shaders), `clip = [1.0 (base alpha multiplier), 1.0 (edge alpha multiplier), 1.0 (scale),
+/// 0.0]`, and `radii/border/fill/second_ink/shadow = 0`.
+@budget(max_heap_allocs: 0)
+pub fn glass_indicator_quad(o: ui.GlassOptics, flags: u32) -> ui.engine.QuadInst {
+    ui.engine.QuadInst {
+        rect: std.simd.f32x4.from_array([ui.clamp01(o.activity), 0.5, 1.5, o.ambient_rim])
+        clip: std.simd.f32x4.from_array([1.0, 1.0, 1.0, 0.0])
+        kind: ui.engine.QUAD_GLASS_INDICATOR
+        flags
+        radii: half4(0.0, 0.0, 0.0, 0.0)
+        border: half4(0.0, 0.0, 0.0, 0.0)
+        fill: half4(0.0, 0.0, 0.0, 0.0)
+        second_ink: half4(0.0, 0.0, 0.0, 0.0)
+        shadow: half4(0.0, 0.0, 0.0, 0.0)
     }
 }
 

@@ -9,6 +9,12 @@ layout(push_constant) uniform Pc {
 
 layout(set = 0, binding = 0) uniform sampler2D u_capture;
 layout(set = 0, binding = 1) uniform sampler2D u_blur;
+// Kind-8 lifted-lens indicator companion (dynamic UBO at binding 2, 32 bytes):
+// ind = activity, rim_thickness, rim_smoothing, ambient_rim; flags.x = presence (1 present, 0 absent).
+layout(set = 0, binding = 2) uniform GlassIndicator {
+    vec4 ind;
+    vec4 flags;
+} glass_ind;
 
 layout(location = 0) in vec2 v_pt;
 layout(location = 1) flat in vec4 v_rect;
@@ -273,6 +279,23 @@ void main() {
         discard;
     }
 
+    // Lifted-lens indicator companion (QUAD_GLASS_INDICATOR, kind 8): when present, gate rim
+    // light/shade and the classic rim contribution by activity and allow an optional ambient ring.
+    // Absent leaves activity 1, no ring and output identical to the no-indicator material.
+    bool has_indicator = glass_ind.flags.x > 0.5;
+    float ind_activity = 1.0;
+    float ind_rim_thickness = 0.5;
+    float ind_rim_smoothing = 1.5;
+    float ind_ambient_rim = 0.0;
+    if (has_indicator) {
+        ind_activity = clamp(glass_ind.ind.x, 0.0, 1.0);
+        ind_rim_thickness = max(glass_ind.ind.y, 0.0);
+        ind_rim_smoothing = max(glass_ind.ind.z, 0.0);
+        ind_ambient_rim = clamp(glass_ind.ind.w, 0.0, 1.0);
+        rim_shade *= ind_activity;
+        rim_light *= ind_activity;
+    }
+
     // ---- SDF gradient / bevel surface normal (Foundation geometry pass) ----
     float eps = 1.0 / 3.0;
     float dx = glass_sdf(p + vec2(eps, 0.0), half_sz, v_radii, squircle)
@@ -467,6 +490,9 @@ void main() {
     rim_alpha_base += total_specular * 0.5 * rim_fade;
     rim_alpha_base *= (1.0 + thickness_offset * 0.15);
     rim_alpha_base = clamp(rim_alpha_base * border_mask, 0.0, 1.0);
+    if (has_indicator) {
+        rim_alpha_base *= ind_activity;
+    }
     vec3 adaptive_rim_color = mix(bg_rgb, vec3(1.0), 0.7);
     vec3 rim_color = mix(adaptive_rim_color, clamp(rim_color_base, 0.0, 1.0), 0.5);
     body = body * (1.0 - rim_alpha_base) + rim_color * rim_alpha_base;
@@ -537,6 +563,15 @@ void main() {
         float across = pow(across_raw, 1.75);
         float shade = rim_shade * 0.314 * mix(rim_shade_ends, 1.0, across) * hairline;
         body = max(body - vec3(shade), 0.0);
+    }
+
+    // ---- Ambient rim ring (kind 8) ----
+    // ring = (1 - smoothstep(0, 1.5*rimSmoothing, |d| - rimThickness)) * clamp(ambientRim, 0, 1);
+    // over-composite the adaptive rim colour as an extra rim alpha: body = mix(body, rimColor, ring).
+    if (has_indicator && ind_ambient_rim > 0.0) {
+        float ring_edge = max(1.5 * ind_rim_smoothing, 1e-4);
+        float ring = (1.0 - smoothstep(0.0, ring_edge, dist_from_edge - ind_rim_thickness)) * ind_ambient_rim;
+        body = mix(body, adaptive_rim_color, ring);
     }
 
     body = clamp(body, 0.0, 1.0);

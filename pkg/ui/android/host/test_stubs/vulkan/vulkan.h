@@ -356,6 +356,7 @@ typedef enum VkDescriptorType {
     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE = 3,
     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER = 6,
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7,
+    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC = 8,
     VK_DESCRIPTOR_TYPE_MAX_ENUM = 0x7FFFFFFF
 } VkDescriptorType;
 
@@ -709,6 +710,7 @@ typedef struct VkPhysicalDeviceLimits {
     uint32_t maxImageDimension2D;
     uint32_t maxFramebufferWidth;
     uint32_t maxFramebufferHeight;
+    uint32_t minUniformBufferOffsetAlignment;
 } VkPhysicalDeviceLimits;
 
 // WARNING: partial, source-only, non-ABI-compatible subset of VkPhysicalDeviceProperties
