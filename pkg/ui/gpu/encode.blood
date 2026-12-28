@@ -724,6 +724,34 @@ pub fn open_glass_band(mut bands: DrawBands, overlay: bool, group: u32) -> u32 {
     }
 }
 
+/// Opens a fresh draw band on the layer for a full-page effect (such as `QUAD_PAGE_GATHER`):
+/// advances the layer's band and clears its overlap boxes so everything drawn earlier stays in
+/// lower bands (and is snapshotted as the page before this band draws), while later primitives
+/// stay in this band. Also closes any open glass snapshot group so a following glass body opens
+/// its own band instead of reusing the pre-effect one.
+@budget(max_heap_allocs: 0)
+pub fn open_page_gather_band(mut bands: DrawBands, overlay: bool) -> u32 {
+    if overlay {
+        let lb = bands.ov
+        let cap = if lb.reserved < ui.engine.MAX_DRAW_BAND { ui.engine.MAX_DRAW_BAND - lb.reserved } else { 0u32 }
+        let next: u32 = if lb.band < cap { lb.band + 1u32 } else { lb.band }
+        bands.ov = LayerBand { band: next, count: 0u32, reserved: lb.reserved, boxes: lb.boxes }
+        bands.ov_glass_open = false
+        bands.ov_glass_group = 0u32
+        bands.ov_glass_band = next
+        next
+    } else {
+        let lb = bands.base
+        let cap = if lb.reserved < ui.engine.MAX_DRAW_BAND { ui.engine.MAX_DRAW_BAND - lb.reserved } else { 0u32 }
+        let next: u32 = if lb.band < cap { lb.band + 1u32 } else { lb.band }
+        bands.base = LayerBand { band: next, count: 0u32, reserved: lb.reserved, boxes: lb.boxes }
+        bands.base_glass_open = false
+        bands.base_glass_group = 0u32
+        bands.base_glass_band = next
+        next
+    }
+}
+
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn band_current(bands: DrawBands, overlay: bool) -> u32 {
@@ -1037,6 +1065,25 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
     if !touches_clip(at, clip, quad_reach(shown.style[i], focus)) { return false }
     let clear = ui.Color.clear()
     let overlay = shown.style[i].overlay
+    // Page gather: a full-page effect owns a fresh snapshot band and draws only through the
+    // page-fx pipeline; the declaring node's normal fill/border/shadow/focus are suppressed.
+    if shown.style[i].page_gather is .Some(pg) && alpha > 0.0 {
+        let gb = open_page_gather_band(mut bands, overlay)
+        let gflags = quad_flags_for_band(gb, overlay)
+        fb.quads.push(ui.engine.page_gather_quad(pg, at.x, at.y, gflags))
+        fb.quads.push(ui.engine.QuadInst {
+            rect: rect4(at)
+            clip: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+            kind: ui.engine.QUAD_PAGE_GATHER
+            flags: gflags
+            radii: half4(0.0, 0.0, 0.0, 0.0)
+            border: half4(0.0, 0.0, 0.0, 0.0)
+            fill: half4(0.0, 0.0, 0.0, 0.0)
+            second_ink: half4(0.0, 0.0, 0.0, 0.0)
+            shadow: half4(0.0, 0.0, 0.0, 0.0)
+        })
+        return true
+    }
     let frost: f32 = if overlay { shown.style[i].frost * alpha } else { 0.0 }
     let is_glass = is_glass_style(shown.style[i])
     let vibrancy = shown.style[i].vibrancy

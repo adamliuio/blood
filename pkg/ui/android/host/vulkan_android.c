@@ -70,6 +70,7 @@
 #include "shaders_spv.h"
 #include "shaders_card_spv.h"
 #include "shaders_glass_spv.h"
+#include "shaders_pagefx_spv.h"
 #include "vulkan_text_android.h"
 
 #define BLOOD_VK_FRAMES                     2u
@@ -85,7 +86,10 @@
 #define UI_KIND_GLASS_OPTICS                6u
 #define UI_KIND_GLASS_SHAPE                 7u
 #define UI_KIND_GLASS_INDICATOR             8u
+#define UI_KIND_PAGE_PARAMS                 9u
+#define UI_KIND_PAGE_GATHER                 10u
 #define UI_FLAG_GLASS_MATERIAL              128u
+#define UI_PAGE_GATHER_MIPS                 5u
 #define BLOOD_VK_MAX_BLUR_ITERS             4u
 
 typedef struct VkQuadGpu {
@@ -162,6 +166,30 @@ typedef struct VkGlassItem {
     uint32_t shape_count;
     uint32_t shape_first;
 } VkGlassItem;
+
+// Parsed QUAD_PAGE_PARAMS (kind 9) companion for one QUAD_PAGE_GATHER (kind 10) draw.
+// p[0..6] = rect, clip, radii, border, fill, second_ink, shadow lanes (28 floats).
+typedef struct VkGatherItem {
+    uint32_t quad;
+    float p[7][4];
+} VkGatherItem;
+
+// Page-gather push constants: 16 B header (viewport_dp, dpr, rotation/encoded flags) plus
+// the 28 companion lanes = 128 bytes, the Vulkan 1.1 minimum push-constant limit.
+typedef struct VkGatherPushConstants {
+    float viewport_dp[2];
+    float dpr;
+    uint32_t flags;
+    float p[7][4];
+} VkGatherPushConstants;
+_Static_assert(sizeof(VkGatherPushConstants) == 128u, "VkGatherPushConstants must be 128 bytes");
+_Static_assert(offsetof(VkGatherPushConstants, p) == 16u, "VkGatherPushConstants.p offset");
+
+typedef struct VkMipPushConstants {
+    float texel[2];
+    float pad[2];
+} VkMipPushConstants;
+_Static_assert(sizeof(VkMipPushConstants) == 16u, "VkMipPushConstants must be 16 bytes");
 
 typedef struct VkChosenFormat {
     VkFormat swapchain_format;
@@ -333,9 +361,32 @@ typedef struct Glass {
     bool textures_ready;
 } Glass;
 
+typedef struct PageFx {
+    VkSampler sampler;
+    VkDescriptorSetLayout gather_dsl, mip_dsl;
+    VkDescriptorPool pool;
+    VkPipelineLayout gather_layout, mip_layout;
+    VkPipeline gather_pipeline, mip_pipeline;
+    VkRenderPass mip_pass;
+    VkDescriptorSet gather_set;
+    VkDescriptorSet mip_sets[UI_PAGE_GATHER_MIPS];
+    VkImage capture_image;
+    VkDeviceMemory capture_memory;
+    VkImageView capture_view;
+    VkExtent2D capture_size;
+    VkImage mip_image[UI_PAGE_GATHER_MIPS];
+    VkDeviceMemory mip_memory[UI_PAGE_GATHER_MIPS];
+    VkImageView mip_view[UI_PAGE_GATHER_MIPS];
+    VkFramebuffer mip_fb[UI_PAGE_GATHER_MIPS];
+    VkExtent2D mip_size[UI_PAGE_GATHER_MIPS];
+    bool pipeline_ready;
+    bool textures_ready;
+} PageFx;
+
 struct BloodAndroidRenderer {
     Card card;
     Glass glass;
+    PageFx pagefx;
     SceneTarget scene;
     VkRenderPass scene_load_pass;
     VkImage *swapchain_images;
@@ -373,6 +424,8 @@ struct BloodAndroidRenderer {
     QuadInst *quad_scratch;
     VkGlassItem *glass_scratch;
     uint32_t glass_scratch_cap;
+    VkGatherItem *gather_scratch;
+    uint32_t gather_scratch_cap;
     TextRun *text_run_scratch;
     uint8_t *text_byte_scratch;
     ClipRect *text_clip_scratch;
@@ -658,11 +711,43 @@ static void vk_unpack_glass_shape(const QuadInst *companion, VkGlassShape *out) 
     vk_unpack_f16x4(out->radii, &companion->radii);
 }
 
-static uint32_t vk_unpack_quads(
+// Foundation page-gather defaults (ui.PageGather): span 420, reach 483, scale 1, width
+// 0.5*reach/sqrt(28), pull 0.16, falloff 0.45, wave 40/22/8/14, split 2, keep softness 14.
+static void vk_page_gather_defaults(float p[7][4]) {
+    memset(p, 0, sizeof(float) * 7u * 4u);
+    p[0][2] = 420.0f; p[0][3] = 483.0f;
+    p[1][0] = 1.0f;
+    p[2][0] = 45.63921f; p[2][2] = 0.16f; p[2][3] = 0.45f;
+    p[3][0] = 40.0f; p[3][1] = 22.0f; p[3][2] = 8.0f; p[3][3] = 14.0f;
+    p[4][0] = 2.0f; p[4][2] = 14.0f;
+}
+
+// Decodes a QUAD_PAGE_PARAMS (kind 9) companion into its seven vec4 lanes. Non-finite float
+// lanes become 0 and non-finite f16 lanes are already 0 from vk_unpack_f16x4.
+static void vk_unpack_page_params(const QuadInst *companion, float p[7][4]) {
+    vk_page_gather_defaults(p);
+    if (companion == NULL) return;
+    memcpy(p[0], &companion->rect, sizeof(p[0]));
+    memcpy(p[1], &companion->clip, sizeof(p[1]));
+    vk_unpack_f16x4(p[2], &companion->radii);
+    vk_unpack_f16x4(p[3], &companion->border);
+    vk_unpack_f16x4(p[4], &companion->fill);
+    vk_unpack_f16x4(p[5], &companion->second_ink);
+    vk_unpack_f16x4(p[6], &companion->shadow);
+    for (uint32_t s = 0u; s < 7u; s++) {
+        for (uint32_t k = 0u; k < 4u; k++) {
+            if (!isfinite(p[s][k])) p[s][k] = 0.0f;
+        }
+    }
+}
+
+static uint32_t vk_unpack_quads_ex(
     VkQuadGpu *dst, const QuadInst *q, uint32_t nq, const ClipRect *clips, uint32_t fb_cn,
     uint32_t quad_band_counts[BLOOD_VK_TEXT_BUCKETS], CardMarkers *markers,
     VkGlassItem *glass, uint32_t glass_cap, uint32_t *glass_n,
-    uint8_t glass_bands[BLOOD_VK_TEXT_BUCKETS], float glass_blur[BLOOD_VK_TEXT_BUCKETS]) {
+    uint8_t glass_bands[BLOOD_VK_TEXT_BUCKETS], float glass_blur[BLOOD_VK_TEXT_BUCKETS],
+    VkGatherItem *gather, uint32_t gather_cap, uint32_t *gather_n,
+    uint8_t gather_bands[BLOOD_VK_TEXT_BUCKETS]) {
     static const float k_hidden_clip[4] = { -1.0f, -1.0f, 0.0f, 0.0f };
     static const float k_zero_radii[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     uint32_t out_n = 0u;
@@ -673,6 +758,9 @@ static uint32_t vk_unpack_quads(
     VkGlassShape pending_shapes[4];
     memset(pending_shapes, 0, sizeof(pending_shapes));
     uint32_t pending_shape_n = 0u;
+    float pending_page_lanes[7][4];
+    vk_page_gather_defaults(pending_page_lanes);
+    bool has_page_params = false;
     for (uint32_t i = 0u; i < nq; i++) {
         uint32_t kind = q[i].kind;
         if (kind == VK_CARD_ROTATE || kind == VK_CARD_STRETCH) {
@@ -695,6 +783,11 @@ static uint32_t vk_unpack_quads(
             }
             continue;
         }
+        if (kind == UI_KIND_PAGE_PARAMS) {
+            vk_unpack_page_params(&q[i], pending_page_lanes);
+            has_page_params = true;
+            continue;
+        }
         if (kind == UI_KIND_GLASS_SHAPE) {
             if (pending_shape_n < 4u) {
                 vk_unpack_glass_shape(&q[i], &pending_shapes[pending_shape_n]);
@@ -712,6 +805,8 @@ static uint32_t vk_unpack_quads(
             has_companion = true;
             continue;
         }
+        bool use_page_params = has_page_params;
+        has_page_params = false;
         bool pending_companion = has_companion;
         has_companion = false;
         bool pending_indicator = has_indicator;
@@ -788,6 +883,23 @@ static uint32_t vk_unpack_quads(
                 }
             }
         }
+        if (kind == UI_KIND_PAGE_GATHER && gather != NULL && gather_n != NULL) {
+            uint32_t gi = *gather_n;
+            if (gi < gather_cap) {
+                gather[gi].quad = out_n - 1u;
+                if (use_page_params) {
+                    memcpy(gather[gi].p, pending_page_lanes, sizeof(gather[gi].p));
+                } else {
+                    vk_page_gather_defaults(gather[gi].p);
+                }
+                *gather_n = gi + 1u;
+                g->pad[0] = gi + 1u;
+                if (gather_bands != NULL) {
+                    uint32_t bucket = ((flags & UI_FLAG_OVERLAY) ? 256u : 0u) | ui_draw_band(flags);
+                    gather_bands[bucket] = 1u;
+                }
+            }
+        }
         memcpy(g->clip_radii, clip_radii, sizeof(clip_radii));
         if (quad_band_counts != NULL) {
             quad_band_counts[((flags & UI_FLAG_OVERLAY) != 0u ? 256u : 0u) | ui_draw_band(flags)]++;
@@ -795,6 +907,17 @@ static uint32_t vk_unpack_quads(
     }
     return out_n;
 }
+
+#if defined(TEST_VK_RENDERER)
+static uint32_t vk_unpack_quads(
+    VkQuadGpu *dst, const QuadInst *q, uint32_t nq, const ClipRect *clips, uint32_t fb_cn,
+    uint32_t quad_band_counts[BLOOD_VK_TEXT_BUCKETS], CardMarkers *markers,
+    VkGlassItem *glass, uint32_t glass_cap, uint32_t *glass_n,
+    uint8_t glass_bands[BLOOD_VK_TEXT_BUCKETS], float glass_blur[BLOOD_VK_TEXT_BUCKETS]) {
+    return vk_unpack_quads_ex(dst, q, nq, clips, fb_cn, quad_band_counts, markers,
+        glass, glass_cap, glass_n, glass_bands, glass_blur, NULL, 0u, NULL, NULL);
+}
+#endif
 
 static bool vk_has_ext(const VkExtensionProperties *exts, uint32_t n, const char *name) {
     for (uint32_t i = 0u; i < n; i++) {
@@ -1490,11 +1613,62 @@ static void vk_glass_destroy(BloodAndroidRenderer *r) {
     vk_glass_destroy_pipeline(r);
 }
 
+static void vk_pagefx_destroy_textures(BloodAndroidRenderer *r) {
+    PageFx *p = &r->pagefx;
+    for (uint32_t i = 0u; i < UI_PAGE_GATHER_MIPS; i++) {
+        if (p->mip_fb[i] != VK_NULL_HANDLE && r->vk.DestroyFramebuffer != NULL)
+            r->vk.DestroyFramebuffer(r->device, p->mip_fb[i], NULL);
+        p->mip_fb[i] = VK_NULL_HANDLE;
+        vk_destroy_image_resource(r, &p->mip_image[i], &p->mip_memory[i], &p->mip_view[i]);
+        p->mip_size[i] = (VkExtent2D){ 0u, 0u };
+    }
+    vk_destroy_image_resource(r, &p->capture_image, &p->capture_memory, &p->capture_view);
+    p->capture_size = (VkExtent2D){ 0u, 0u };
+    p->textures_ready = false;
+}
+
+static void vk_pagefx_destroy_pipeline(BloodAndroidRenderer *r) {
+    PageFx *p = &r->pagefx;
+    if (p->gather_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL)
+        r->vk.DestroyPipeline(r->device, p->gather_pipeline, NULL);
+    if (p->mip_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL)
+        r->vk.DestroyPipeline(r->device, p->mip_pipeline, NULL);
+    if (p->gather_layout != VK_NULL_HANDLE && r->vk.DestroyPipelineLayout != NULL)
+        r->vk.DestroyPipelineLayout(r->device, p->gather_layout, NULL);
+    if (p->mip_layout != VK_NULL_HANDLE && r->vk.DestroyPipelineLayout != NULL)
+        r->vk.DestroyPipelineLayout(r->device, p->mip_layout, NULL);
+    if (p->pool != VK_NULL_HANDLE && r->vk.DestroyDescriptorPool != NULL)
+        r->vk.DestroyDescriptorPool(r->device, p->pool, NULL);
+    if (p->gather_dsl != VK_NULL_HANDLE && r->vk.DestroyDescriptorSetLayout != NULL)
+        r->vk.DestroyDescriptorSetLayout(r->device, p->gather_dsl, NULL);
+    if (p->mip_dsl != VK_NULL_HANDLE && r->vk.DestroyDescriptorSetLayout != NULL)
+        r->vk.DestroyDescriptorSetLayout(r->device, p->mip_dsl, NULL);
+    if (p->sampler != VK_NULL_HANDLE && r->vk.DestroySampler != NULL)
+        r->vk.DestroySampler(r->device, p->sampler, NULL);
+    if (p->mip_pass != VK_NULL_HANDLE && r->vk.DestroyRenderPass != NULL)
+        r->vk.DestroyRenderPass(r->device, p->mip_pass, NULL);
+    p->gather_pipeline = p->mip_pipeline = VK_NULL_HANDLE;
+    p->gather_layout = p->mip_layout = VK_NULL_HANDLE;
+    p->pool = VK_NULL_HANDLE;
+    p->gather_dsl = p->mip_dsl = VK_NULL_HANDLE;
+    p->sampler = VK_NULL_HANDLE;
+    p->mip_pass = VK_NULL_HANDLE;
+    p->gather_set = VK_NULL_HANDLE;
+    for (uint32_t i = 0u; i < UI_PAGE_GATHER_MIPS; i++) p->mip_sets[i] = VK_NULL_HANDLE;
+    p->pipeline_ready = false;
+}
+
+static void vk_pagefx_destroy(BloodAndroidRenderer *r) {
+    vk_pagefx_destroy_textures(r);
+    vk_pagefx_destroy_pipeline(r);
+}
+
 // Caller must ensure the device is idle (or lost) before calling.
 static void vk_destroy_swapchain(BloodAndroidRenderer *r) {
     card_free_all_textures(r);
     vk_scene_destroy(r);
     vk_glass_destroy_textures(r);
+    vk_pagefx_destroy_textures(r);
     for (uint32_t i = 0u; i < r->image_count; i++) {
         if (r->framebuffers && r->framebuffers[i] != VK_NULL_HANDLE) r->vk.DestroyFramebuffer(r->device, r->framebuffers[i], NULL);
         if (r->image_views && r->image_views[i] != VK_NULL_HANDLE) r->vk.DestroyImageView(r->device, r->image_views[i], NULL);
@@ -1517,6 +1691,7 @@ static bool vk_ensure_pipeline(BloodAndroidRenderer *r, VkFormat view_fmt) {
     bool had_card = r->card.pipeline != VK_NULL_HANDLE;
     card_destroy(r);
     vk_glass_destroy(r);
+    vk_pagefx_destroy(r);
     vk_scene_destroy(r);
     if (r->pipeline != VK_NULL_HANDLE) { r->vk.DestroyPipeline(r->device, r->pipeline, NULL); r->pipeline = VK_NULL_HANDLE; }
     if (r->scene_load_pass != VK_NULL_HANDLE) {
@@ -1825,6 +2000,21 @@ static bool vk_ensure_glass_scratch(BloodAndroidRenderer *r, uint32_t needed) {
     return true;
 }
 
+static bool vk_ensure_gather_scratch(BloodAndroidRenderer *r, uint32_t needed) {
+    if (needed == 0u || needed <= r->gather_scratch_cap) return true;
+    if (needed > BLOOD_VK_MAX_QUADS) return false;
+    uint32_t cap = r->gather_scratch_cap == 0u ? BLOOD_VK_INITIAL_QUADS : r->gather_scratch_cap;
+    while (cap < needed) cap = cap > BLOOD_VK_MAX_QUADS / 2u ? BLOOD_VK_MAX_QUADS : cap * 2u;
+    if ((size_t)cap > SIZE_MAX / sizeof(VkGatherItem)) return false;
+    size_t align = _Alignof(VkGatherItem) < sizeof(void *) ? sizeof(void *) : _Alignof(VkGatherItem);
+    void *mem = NULL;
+    if (posix_memalign(&mem, align, (size_t)cap * sizeof(VkGatherItem)) != 0 || mem == NULL) return false;
+    free(r->gather_scratch);
+    r->gather_scratch = (VkGatherItem *)mem;
+    r->gather_scratch_cap = cap;
+    return true;
+}
+
 static void vk_destroy_vb(const BloodAndroidRenderer *r, BloodVkFrame *f) {
     if (f->vb_mem != VK_NULL_HANDLE) {
         if (f->vb_mapped != NULL) { r->vk.UnmapMemory(r->device, f->vb_mem); f->vb_mapped = NULL; }
@@ -2094,6 +2284,9 @@ typedef struct VkDraws {
     float glass_blur[BLOOD_VK_TEXT_BUCKETS];
     VkGlassItem *glass;
     uint32_t glass_count;
+    uint8_t gather_band[BLOOD_VK_TEXT_BUCKETS];
+    VkGatherItem *gather;
+    uint32_t gather_count;
 } VkDraws;
 
 // Additional kinds use the existing instance layout. Only the vertex shader
@@ -2115,8 +2308,12 @@ static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws 
     ui_partition_quads_banded(q, nq, nc, scratch, nq, &base, NULL, NULL, &ov, NULL, NULL);
     draws->glass = r->glass_scratch;
     draws->glass_count = 0u;
-    uint32_t n = vk_unpack_quads(dst, scratch, base + ov, clips, nc, draws->counts[RECT], &draws->cards,
-        draws->glass, r->glass_scratch_cap, &draws->glass_count, draws->glass_band, draws->glass_blur);
+    draws->gather = r->gather_scratch;
+    draws->gather_count = 0u;
+    memset(draws->gather_band, 0, sizeof(draws->gather_band));
+    uint32_t n = vk_unpack_quads_ex(dst, scratch, base + ov, clips, nc, draws->counts[RECT], &draws->cards,
+        draws->glass, r->glass_scratch_cap, &draws->glass_count, draws->glass_band, draws->glass_blur,
+        draws->gather, r->gather_scratch_cap, &draws->gather_count, draws->gather_band);
     for (uint32_t mi = 0u; mi < draws->cards.count; mi++) {
         const QuadInst *mk = &draws->cards.items[mi];
         if (mk->kind == VK_CARD_STRETCH && (mk->flags & UI_FLAG_CLIP_INDEX) != 0u) {
@@ -2970,6 +3167,238 @@ static void vk_record_glass_capture(BloodAndroidRenderer *r, VkCommandBuffer cmd
     }
 }
 
+// Compiles the page-fx gather/mip pipelines and their descriptor layouts. Set 0 bindings 0..5
+// are the page snapshot pyramid (capture + 5 mip levels); the mip pass binds one source image at
+// binding 0. Push constants carry the 28 kind-9 lanes plus the 16-byte header (128 B total).
+static bool vk_pagefx_ensure_pipeline(BloodAndroidRenderer *r) {
+    PageFx *p = &r->pagefx;
+    if (p->pipeline_ready) return true;
+    if (r->view_format == VK_FORMAT_UNDEFINED || r->render_pass == VK_NULL_HANDLE) return false;
+    VkFormatProperties fp;
+    r->vk.GetPhysicalDeviceFormatProperties(r->phys_device, r->view_format, &fp);
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if ((fp.optimalTilingFeatures & need) != need) return false;
+    if (!vk_create_scene_load_pass(r, r->view_format)) return false;
+    if (r->scene.view != VK_NULL_HANDLE && r->scene.fb_load == VK_NULL_HANDLE &&
+        !vk_create_framebuffer(r, r->scene_load_pass, r->scene.view, r->extent, &r->scene.fb_load)) {
+        return false;
+    }
+    if (p->mip_pass == VK_NULL_HANDLE &&
+        !vk_make_render_pass(r, r->view_format, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            &p->mip_pass)) {
+        vk_pagefx_destroy_pipeline(r);
+        return false;
+    }
+    VkResult rc = VK_SUCCESS;
+#define PAGEFX_CREATE(fn, info, field) do { \
+    rc = r->vk.fn(r->device, &info, NULL, &p->field); \
+    if (rc != VK_SUCCESS) { p->field = VK_NULL_HANDLE; goto fail; } \
+} while (0)
+    if (p->sampler == VK_NULL_HANDLE) {
+        VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .minLod = 0.0f, .maxLod = 0.0f };
+        PAGEFX_CREATE(CreateSampler, sampler, sampler);
+    }
+    if (p->gather_dsl == VK_NULL_HANDLE) {
+        VkDescriptorSetLayoutBinding bindings[6];
+        for (uint32_t i = 0u; i < 6u; i++) {
+            bindings[i] = (VkDescriptorSetLayoutBinding){
+                i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+        }
+        VkDescriptorSetLayoutCreateInfo dsl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 6u, .pBindings = bindings };
+        PAGEFX_CREATE(CreateDescriptorSetLayout, dsl, gather_dsl);
+    }
+    if (p->mip_dsl == VK_NULL_HANDLE) {
+        VkDescriptorSetLayoutBinding binding = { 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
+            VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+        VkDescriptorSetLayoutCreateInfo dsl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1u, .pBindings = &binding };
+        PAGEFX_CREATE(CreateDescriptorSetLayout, dsl, mip_dsl);
+    }
+    if (p->pool == VK_NULL_HANDLE) {
+        VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6u + UI_PAGE_GATHER_MIPS };
+        VkDescriptorPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = 1u + UI_PAGE_GATHER_MIPS, .poolSizeCount = 1u, .pPoolSizes = &size };
+        PAGEFX_CREATE(CreateDescriptorPool, pool, pool);
+        VkDescriptorSetAllocateInfo sets = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = p->pool, .descriptorSetCount = 1u, .pSetLayouts = &p->gather_dsl };
+        rc = r->vk.AllocateDescriptorSets(r->device, &sets, &p->gather_set);
+        if (rc != VK_SUCCESS) { p->gather_set = VK_NULL_HANDLE; goto fail; }
+        sets.pSetLayouts = &p->mip_dsl;
+        for (uint32_t i = 0u; i < UI_PAGE_GATHER_MIPS; i++) {
+            rc = r->vk.AllocateDescriptorSets(r->device, &sets, &p->mip_sets[i]);
+            if (rc != VK_SUCCESS) { p->mip_sets[i] = VK_NULL_HANDLE; goto fail; }
+        }
+    }
+    if (p->gather_layout == VK_NULL_HANDLE) {
+        VkPushConstantRange range = { VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(VkGatherPushConstants) };
+        VkPipelineLayoutCreateInfo layout = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1u, .pSetLayouts = &p->gather_dsl,
+            .pushConstantRangeCount = 1u, .pPushConstantRanges = &range };
+        PAGEFX_CREATE(CreatePipelineLayout, layout, gather_layout);
+    }
+    if (p->mip_layout == VK_NULL_HANDLE) {
+        VkPushConstantRange range = { VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(VkMipPushConstants) };
+        VkPipelineLayoutCreateInfo layout = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1u, .pSetLayouts = &p->mip_dsl,
+            .pushConstantRangeCount = 1u, .pPushConstantRanges = &range };
+        PAGEFX_CREATE(CreatePipelineLayout, layout, mip_layout);
+    }
+    if (p->gather_pipeline == VK_NULL_HANDLE) {
+        if (!vk_create_material_pipeline(r,
+                k_blood_android_pagefx_gather_vert_spv, sizeof(k_blood_android_pagefx_gather_vert_spv),
+                k_blood_android_pagefx_gather_frag_spv, sizeof(k_blood_android_pagefx_gather_frag_spv),
+                p->gather_layout, r->render_pass, false, true, &p->gather_pipeline)) {
+            goto fail;
+        }
+    }
+    if (p->mip_pipeline == VK_NULL_HANDLE) {
+        if (!vk_create_material_pipeline(r,
+                k_blood_android_blur_vert_spv, sizeof(k_blood_android_blur_vert_spv),
+                k_blood_android_pagefx_mip_frag_spv, sizeof(k_blood_android_pagefx_mip_frag_spv),
+                p->mip_layout, p->mip_pass, false, false, &p->mip_pipeline)) {
+            goto fail;
+        }
+    }
+#undef PAGEFX_CREATE
+    p->pipeline_ready = true;
+    return true;
+fail:
+    if (rc != VK_SUCCESS) vk_note_err(r, rc);
+    vk_pagefx_destroy_pipeline(r);
+    return false;
+}
+
+static bool vk_pagefx_ensure_textures(BloodAndroidRenderer *r) {
+    PageFx *p = &r->pagefx;
+    if (!p->pipeline_ready) return false;
+    if (p->textures_ready && p->capture_size.width == r->extent.width &&
+        p->capture_size.height == r->extent.height) return true;
+    vk_pagefx_destroy_textures(r);
+    if (r->extent.width == 0u || r->extent.height == 0u ||
+        r->extent.width > r->max_image_dim_2d || r->extent.height > r->max_image_dim_2d) return false;
+    if (!vk_create_image_resource(r, r->extent, r->view_format,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            &p->capture_image, &p->capture_memory, &p->capture_view)) {
+        goto fail;
+    }
+    VkExtent2D size = r->extent;
+    for (uint32_t i = 0u; i < UI_PAGE_GATHER_MIPS; i++) {
+        size.width = size.width > 1u ? (size.width + 1u) / 2u : 1u;
+        size.height = size.height > 1u ? (size.height + 1u) / 2u : 1u;
+        if (size.width > r->max_image_dim_2d || size.height > r->max_image_dim_2d ||
+            size.width > r->max_fb_width || size.height > r->max_fb_height) goto fail;
+        if (!vk_create_image_resource(r, size, r->view_format,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                &p->mip_image[i], &p->mip_memory[i], &p->mip_view[i])) {
+            goto fail;
+        }
+        if (!vk_create_framebuffer(r, p->mip_pass, p->mip_view[i], size, &p->mip_fb[i])) goto fail;
+        p->mip_size[i] = size;
+    }
+    VkDescriptorImageInfo images[6];
+    images[0] = (VkDescriptorImageInfo){ p->sampler, p->capture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    for (uint32_t i = 0u; i < UI_PAGE_GATHER_MIPS; i++) {
+        images[i + 1u] = (VkDescriptorImageInfo){ p->sampler, p->mip_view[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    }
+    VkWriteDescriptorSet writes[6 + UI_PAGE_GATHER_MIPS];
+    memset(writes, 0, sizeof(writes));
+    for (uint32_t i = 0u; i < 6u; i++) {
+        writes[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = p->gather_set, .dstBinding = i,
+            .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &images[i] };
+    }
+    for (uint32_t i = 0u; i < UI_PAGE_GATHER_MIPS; i++) {
+        writes[6u + i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = p->mip_sets[i], .dstBinding = 0u,
+            .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &images[i] };
+    }
+    r->vk.UpdateDescriptorSets(r->device, 6u + UI_PAGE_GATHER_MIPS, writes, 0u, NULL);
+    p->capture_size = r->extent;
+    p->textures_ready = true;
+    return true;
+fail:
+    vk_pagefx_destroy_textures(r);
+    return false;
+}
+
+static void vk_record_mip_pass(BloodAndroidRenderer *r, VkCommandBuffer cmd, uint32_t level,
+    VkExtent2D src_size) {
+    PageFx *p = &r->pagefx;
+    VkImage target = p->mip_image[level];
+    VkExtent2D size = p->mip_size[level];
+    vk_barrier_image(r, cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    const VkClearValue clear = { .color = { .float32 = { 0, 0, 0, 0 } } };
+    const VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = p->mip_pass, .framebuffer = p->mip_fb[level],
+        .renderArea = { .extent = size }, .clearValueCount = 1u, .pClearValues = &clear };
+    const VkViewport vp = { 0.0f, 0.0f, (float)size.width, (float)size.height, 0.0f, 1.0f };
+    const VkRect2D sc = { .extent = size };
+    const VkMipPushConstants pc = {
+        { 1.0f / (float)src_size.width, 1.0f / (float)src_size.height }, { 0.0f, 0.0f } };
+    r->vk.CmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+    r->vk.CmdSetViewport(cmd, 0u, 1u, &vp);
+    r->vk.CmdSetScissor(cmd, 0u, 1u, &sc);
+    r->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->mip_pipeline);
+    r->vk.CmdPushConstants(cmd, p->mip_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(pc), &pc);
+    r->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->mip_layout,
+        0u, 1u, &p->mip_sets[level], 0u, NULL);
+    r->vk.CmdDraw(cmd, 3u, 1u, 0u, 0u);
+    r->vk.CmdEndRenderPass(cmd);
+    vk_barrier_image(r, cmd, target, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+}
+
+// Copies the whole offscreen scene into pagefx.capture_image and builds its 5-level mip chain.
+// Unlike glass capture this is never region-scoped: a kind-10 band always snapshots the full target.
+static void vk_record_pagefx_capture(BloodAndroidRenderer *r, VkCommandBuffer cmd) {
+    PageFx *p = &r->pagefx;
+    VkExtent2D full = r->extent;
+    const VkImageCopy region = {
+        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .srcOffset = { 0, 0, 0u },
+        .dstOffset = { 0, 0, 0u },
+        .extent = { full.width, full.height, 1u },
+    };
+    vk_barrier_image(r, cmd, r->scene.image,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    vk_barrier_image(r, cmd, p->capture_image,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    r->vk.CmdCopyImage(cmd, r->scene.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        p->capture_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+    vk_barrier_image(r, cmd, p->capture_image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    vk_barrier_image(r, cmd, r->scene.image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    VkExtent2D src_size = p->capture_size;
+    for (uint32_t i = 0u; i < UI_PAGE_GATHER_MIPS; i++) {
+        vk_record_mip_pass(r, cmd, i, src_size);
+        src_size = p->mip_size[i];
+    }
+}
+
 // Maps logical points through the glass/quad vertex shader's rotation + viewport onto
 // offscreen-target pixels (Vulkan top-left origin).
 static void vk_pt_to_target(float x, float y, float vp_w, float vp_h, uint32_t rot,
@@ -3001,8 +3430,15 @@ static float vk_glass_margin_pt(const VkQuadGpu *g, const float opt[7][4]) {
 static bool vk_band_glass_region(const VkQuadGpu *verts, const VkDraws *draws, uint32_t band,
     float scale, float vp_w, float vp_h, uint32_t rot, VkExtent2D ext, VkRect2D *out) {
     (void)scale;
-    if (verts == NULL || draws == NULL || draws->glass == NULL) return false;
+    if (draws == NULL) return false;
     if (!(vp_w > 0.0f) || !(vp_h > 0.0f) || ext.width == 0u || ext.height == 0u) return false;
+    if (band < BLOOD_VK_TEXT_BUCKETS && draws->gather_band[band]) {
+        // A kind-10 page-fx band always snapshots the full target, never a glass-quad region.
+        out->offset = (VkOffset2D){ 0, 0 };
+        out->extent = ext;
+        return true;
+    }
+    if (verts == NULL || draws->glass == NULL) return false;
     bool any = false;
     float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
     for (uint32_t i = 0u; i < draws->glass_count; i++) {
@@ -3053,6 +3489,18 @@ static bool vk_band_glass_region(const VkQuadGpu *verts, const VkDraws *draws, u
 static bool vk_draws_have_glass(const VkDraws *draws, const CardRange ranges[], uint32_t card_n) {
     for (uint32_t b = 0u; b < BLOOD_VK_TEXT_BUCKETS; b++) {
         if (!draws->glass_band[b]) continue;
+        bool covered = false;
+        for (uint32_t k = 0u; k < card_n; k++) {
+            if (b >= ranges[k].first && b <= ranges[k].last) { covered = true; break; }
+        }
+        if (!covered) return true;
+    }
+    return false;
+}
+
+static bool vk_draws_have_gather(const VkDraws *draws, const CardRange ranges[], uint32_t card_n) {
+    for (uint32_t b = 0u; b < BLOOD_VK_TEXT_BUCKETS; b++) {
+        if (!draws->gather_band[b]) continue;
         bool covered = false;
         for (uint32_t k = 0u; k < card_n; k++) {
             if (b >= ranges[k].first && b <= ranges[k].last) { covered = true; break; }
@@ -3193,6 +3641,13 @@ static bool vk_record_frame(
             if (glass_ready && !vk_glass_ensure_shape_buf(r, frame_idx, draws->glass_count)) glass_ready = false;
         }
     }
+    bool gather_ready = false;
+    if (vk_draws_have_gather(draws, ranges, card_n)) {
+        gather_ready = vk_pagefx_ensure_pipeline(r) && vk_pagefx_ensure_textures(r);
+        if (gather_ready && (r->scene_load_pass == VK_NULL_HANDLE || r->scene.fb_load == VK_NULL_HANDLE)) {
+            gather_ready = false;
+        }
+    }
 
     // Main scene pass on the offscreen target; split with load passes around glass captures.
     VkExtent2D size = r->extent;
@@ -3247,6 +3702,16 @@ static bool vk_record_frame(
             vk_scene_begin(r, f->cmd_buf, true, &clear_main, size);
             bound = 0u;
         }
+        if (draws->gather_band[b] && gather_ready) {
+            // Page gather always snapshots the full target (never a glass region) and builds its
+            // own capture + mip pyramid, so glass and gather captures never clobber each other.
+            // Both captures run before this band draws: toast glass in the same band refracts the
+            // pre-gather page; draw toast glass in a later band to refract the gathered page.
+            r->vk.CmdEndRenderPass(f->cmd_buf);
+            vk_record_pagefx_capture(r, f->cmd_buf);
+            vk_scene_begin(r, f->cmd_buf, true, &clear_main, size);
+            bound = 0u;
+        }
         uint32_t rect_count = draws->counts[RECT][b];
         if (rect_count > 0u) {
             uint32_t rect_first = first[RECT];
@@ -3254,6 +3719,34 @@ static bool vk_record_frame(
             for (uint32_t qi = 0u; qi < rect_count; qi++) {
                 uint32_t gi = rect_first + qi;
                 VkQuadGpu *g = &verts[gi];
+                uint32_t gather_ix = gather_ready && draws->gather != NULL ? g->pad[0] : 0u;
+                bool is_gather = g->meta[0] == UI_KIND_PAGE_GATHER && gather_ix != 0u &&
+                                 gather_ix - 1u < draws->gather_count &&
+                                 draws->gather[gather_ix - 1u].quad == gi;
+                if (is_gather) {
+                    if (run_count > 0u) {
+                        if (bound != 1u) { vk_scene_bind_quad(r, f->cmd_buf, f, &pc); bound = 1u; }
+                        r->vk.CmdDraw(f->cmd_buf, 6u, run_count, 0u, run_start);
+                        run_count = 0u;
+                    }
+                    if (bound != 4u) {
+                        r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pagefx.gather_pipeline);
+                        bound = 4u;
+                    }
+                    const VkGatherItem *gitem = &draws->gather[gather_ix - 1u];
+                    VkGatherPushConstants gpc;
+                    gpc.viewport_dp[0] = vp_w;
+                    gpc.viewport_dp[1] = vp_h;
+                    gpc.dpr = s;
+                    gpc.flags = rot | (vk_encoded(r->view_format) ? 4u : 0u);
+                    memcpy(gpc.p, gitem->p, sizeof(gpc.p));
+                    r->vk.CmdPushConstants(f->cmd_buf, r->pagefx.gather_layout,
+                        VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(gpc), &gpc);
+                    r->vk.CmdBindDescriptorSets(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        r->pagefx.gather_layout, 0u, 1u, &r->pagefx.gather_set, 0u, NULL);
+                    r->vk.CmdDraw(f->cmd_buf, 3u, 1u, 0u, 0u);
+                    continue;
+                }
                 uint32_t glass_ix = glass_ready ? g->pad[0] : 0u;
                 bool is_glass = glass_ix != 0u && draws->glass != NULL &&
                                 glass_ix - 1u < draws->glass_count &&
@@ -3449,6 +3942,7 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
             vk_destroy_swapchain(r);
             card_destroy(r);
             vk_glass_destroy(r);
+            vk_pagefx_destroy(r);
             if (r->scene_load_pass != VK_NULL_HANDLE && r->vk.DestroyRenderPass != NULL) {
                 r->vk.DestroyRenderPass(r->device, r->scene_load_pass, NULL);
                 r->scene_load_pass = VK_NULL_HANDLE;
@@ -3491,6 +3985,7 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
     free(r->text_run_scratch);
     free(r->quad_scratch);
     free(r->glass_scratch);
+    free(r->gather_scratch);
     free(r->swapchain_images);
     free(r);
 }
@@ -3820,15 +4315,19 @@ static uint64_t blood_vk_present(
         // frame can contain at most nq / 2 glass items. Only allocate for frames
         // that actually carry glass records; allocation failure falls back to legacy.
         bool has_glass_records = false;
-        for (uint32_t i = 0u; i < nq && !has_glass_records; i++) {
+        uint32_t page_needed = 0u;
+        for (uint32_t i = 0u; i < nq; i++) {
             uint32_t kind = q[i].kind;
-            if (kind == UI_KIND_GLASS_OPTICS || kind == UI_KIND_GLASS_SHAPE ||
-                ((q[i].flags & UI_FLAG_GLASS_MATERIAL) != 0u &&
-                 (kind == UI_KIND_GLASS || kind == UI_KIND_GLASS_PILL))) {
+            if (!has_glass_records &&
+                (kind == UI_KIND_GLASS_OPTICS || kind == UI_KIND_GLASS_SHAPE ||
+                 ((q[i].flags & UI_FLAG_GLASS_MATERIAL) != 0u &&
+                  (kind == UI_KIND_GLASS || kind == UI_KIND_GLASS_PILL)))) {
                 has_glass_records = true;
             }
+            if (kind == UI_KIND_PAGE_GATHER) page_needed++;
         }
         if (has_glass_records) (void)vk_ensure_glass_scratch(r, (nq + 1u) / 2u);
+        if (page_needed > 0u) (void)vk_ensure_gather_scratch(r, page_needed);
         if (nm) vk_upload_images(f, r->images);
         (void)vk_pack_scene(r, f, &draws, q, nq, tri, nt, images, nm, lines, nl, clips, fb_cn);
     }

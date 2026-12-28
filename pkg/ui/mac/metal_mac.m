@@ -113,6 +113,8 @@ _Static_assert((size_t)GLYPH_MAX_PX * (size_t)GLYPH_MAX_PX * 4u <= LARGE_GLYPH_B
 #define QUAD_GLASS_OPTICS   6u
 #define QUAD_GLASS_SHAPE    7u
 #define QUAD_GLASS_INDICATOR 8u
+#define QUAD_PAGE_PARAMS    9u
+#define QUAD_PAGE_GATHER    10u
 #define QUAD_GLASS_MATERIAL 128u
 
 typedef struct {
@@ -322,6 +324,7 @@ typedef struct {
     bool            has_color_glyphs;
     uint32_t        frost_n;
     bool            has_glass;
+    bool            has_gather;
     FrostUniforms   frost[MAX_FROSTED];
     uint32_t        frost_quad[MAX_FROSTED];
     FrameUniforms   uniforms;
@@ -349,8 +352,21 @@ typedef struct {
 } GlassUniforms;
 _Static_assert(sizeof(GlassUniforms) == 240, "GlassUniforms: size");
 
+// Mirrors GatherUniforms in shaders.metal.inc (Foundation page gather/ripple lanes).
+typedef struct {
+    float rect[4];
+    float clip[4];
+    float radii[4];
+    float wave[4];
+    float fill[4];
+    float keep[4];
+    float shadow[4];
+    float viewport[4];
+} GatherUniforms;
+_Static_assert(sizeof(GatherUniforms) == 128, "GatherUniforms: size");
+
 typedef enum {
-    PIPE_QUAD, PIPE_TRI, PIPE_GLYPH, PIPE_GLYPH_COLOR, PIPE_ICON, PIPE_STROKE, PIPE_IMAGE, PIPE_BLUR, PIPE_FROST, PIPE_GLASS, PIPE_COUNT
+    PIPE_QUAD, PIPE_TRI, PIPE_GLYPH, PIPE_GLYPH_COLOR, PIPE_ICON, PIPE_STROKE, PIPE_IMAGE, PIPE_BLUR, PIPE_FROST, PIPE_GLASS, PIPE_GATHER, PIPE_MIP, PIPE_COUNT
 } UiPipeline;
 
 // One retained snapshot per encode: a frame never mixes a reloaded shader with an old one.
@@ -474,6 +490,12 @@ struct UiMetal {
     id<MTLTexture>             capture_tex;
     uint32_t                   capture_w;
     uint32_t                   capture_h;
+    // Page gather owns a separate full-res capture and five half-resolution mip levels so glass
+    // bands and gather bands never share or overwrite each other's snapshots.
+    id<MTLTexture>             gather_capture_tex;
+    id<MTLTexture>             gather_mip_tex[5];
+    uint32_t                   gather_capture_w;
+    uint32_t                   gather_capture_h;
     CAMetalLayer              *layer;
     // Optional transparent overlay CAMetalLayer drawn above hosted sibling NSViews when live.
     CAMetalLayer              *overlay_layer;
@@ -5608,6 +5630,42 @@ static bool ensure_glass_texture(UiMetal *m, id<MTLTexture> target) {
     return m->capture_tex != nil;
 }
 
+// Page gather full-res capture + five half-resolution mip levels (levels 1..5 halve with ceil).
+static void release_gather_textures(UiMetal *m) {
+    if (!m) return;
+    m->gather_capture_tex = nil;
+    for (uint32_t i = 0; i < 5u; i++) m->gather_mip_tex[i] = nil;
+    m->gather_capture_w = 0u;
+    m->gather_capture_h = 0u;
+}
+
+static bool ensure_gather_textures(UiMetal *m, id<MTLTexture> target) {
+    if (!m || !target) return false;
+    if (m->gather_capture_tex && m->gather_capture_w == target.width && m->gather_capture_h == target.height
+        && m->gather_capture_tex.pixelFormat == target.pixelFormat) return true;
+    release_gather_textures(m);
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
+        width:target.width height:target.height mipmapped:NO];
+    cd.usage = MTLTextureUsageShaderRead;
+    cd.storageMode = MTLStorageModePrivate;
+    m->gather_capture_tex = [m->device newTextureWithDescriptor:cd];
+    if (!m->gather_capture_tex) return false;
+    uint32_t w = target.width, h = target.height;
+    for (uint32_t i = 0; i < 5u; i++) {
+        w = (w + 1u) / 2u; if (w < 1u) w = 1u;
+        h = (h + 1u) / 2u; if (h < 1u) h = 1u;
+        MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
+            width:w height:h mipmapped:NO];
+        md.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        md.storageMode = MTLStorageModePrivate;
+        m->gather_mip_tex[i] = [m->device newTextureWithDescriptor:md];
+        if (!m->gather_mip_tex[i]) { release_gather_textures(m); return false; }
+    }
+    m->gather_capture_w = target.width;
+    m->gather_capture_h = target.height;
+    return true;
+}
+
 static void copy_shader_diag(const char *raw, char *dst, size_t cap) {
     if (!dst || cap == 0) return;
     if (!raw || !raw[0]) {
@@ -5679,6 +5737,8 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
         [PIPE_BLUR]        = { @"vs_fullscreen", @"fs_blur" },
         [PIPE_FROST]       = { @"vs_frosted", @"fs_frosted" },
         [PIPE_GLASS]       = { @"vs_glass", @"fs_glass" },
+        [PIPE_GATHER]      = { @"vs_fullscreen", @"fs_gather" },
+        [PIPE_MIP]         = { @"vs_fullscreen", @"fs_mip" },
     };
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [p->library newFunctionWithName:names[pass][0]];
@@ -5690,7 +5750,7 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
 
     MTLRenderPipelineColorAttachmentDescriptor *color = pd.colorAttachments[0];
     color.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
-    if (pass != PIPE_BLUR) {
+    if (pass != PIPE_BLUR && pass != PIPE_MIP) {
         // Premultiplied source-over except for the dual-source mask of vibrancy
         // quads (punch a hole) and the alpha of a frosted composite.
         MTLBlendFactor dst = pass == PIPE_QUAD ? MTLBlendFactorOneMinusSource1Alpha : MTLBlendFactorOneMinusSourceAlpha;
@@ -5752,6 +5812,8 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMeta
         [PIPE_BLUR] = frost || f->has_glass,
         [PIPE_FROST] = frost,
         [PIPE_GLASS] = f->has_glass,
+        [PIPE_GATHER] = f->has_gather,
+        [PIPE_MIP] = f->has_gather,
     };
     pthread_mutex_lock(&m->pso_mu);
     *out = m->pipelines;
@@ -6229,6 +6291,7 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
     m->capture_tex = nil;
     m->capture_w = 0u;
     m->capture_h = 0u;
+    release_gather_textures(m);
     if (!m->headless) {
         if (m->layer) {
             m->layer.contentsScale = m->scale;
@@ -6560,6 +6623,102 @@ static bool glass_capture_and_blur(
     return true;
 }
 
+// Downsamples `src` into `dst` (ceil-half dimensions) with four bilinear taps at the source
+// texel centers of each 2x2 block. Writes dst as a render target (Color attachment DontCare).
+static bool encode_mip_pass(
+    id<MTLRenderPipelineState> mip_pso,
+    id<MTLCommandBuffer> cb,
+    id<MTLTexture> src,
+    id<MTLTexture> dst,
+    float src_w,
+    float src_h
+) {
+    MTLRenderPassDescriptor *mp = [MTLRenderPassDescriptor renderPassDescriptor];
+    mp.colorAttachments[0].texture = dst;
+    mp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    mp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> me = [cb renderCommandEncoderWithDescriptor:mp];
+    if (!me) return false;
+    float texel[2] = { 1.0f / src_w, 1.0f / src_h };
+    [me setRenderPipelineState:mip_pso];
+    [me setFragmentTexture:src atIndex:0];
+    [me setFragmentBytes:texel length:sizeof(texel) atIndex:0];
+    [me drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [me endEncoding];
+    return true;
+}
+
+// Copies the current layer target into gather_capture_tex and builds the 5-level mip chain
+// (levels 1..5 halve the page snapshot), then reopens the encoder on target_tex with Load.
+// Used only for bands containing a QUAD_PAGE_GATHER record; capture is always full-target.
+static bool gather_capture_and_mips(
+    UiMetal *m,
+    id<MTLCommandBuffer> cb,
+    id<MTLTexture> target_tex,
+    id<MTLRenderPipelineState> mip_pso,
+    id<MTLRenderCommandEncoder> *enc_io
+) {
+    if (!m || !cb || !target_tex || !mip_pso) return false;
+    if (!ensure_gather_textures(m, target_tex)) return false;
+    if (*enc_io) {
+        [*enc_io endEncoding];
+        *enc_io = nil;
+    }
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return false;
+    [blit copyFromTexture:target_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+        sourceSize:MTLSizeMake(target_tex.width, target_tex.height, 1)
+        toTexture:m->gather_capture_tex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    id<MTLTexture> src = m->gather_capture_tex;
+    for (uint32_t i = 0; i < 5u; i++) {
+        id<MTLTexture> dst = m->gather_mip_tex[i];
+        if (!encode_mip_pass(mip_pso, cb, src, dst, (float)src.width, (float)src.height)) return false;
+        src = dst;
+    }
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target_tex;
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    *enc_io = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!*enc_io) return false;
+    bind_target_px(*enc_io, target_tex);
+    return true;
+}
+
+// Draws one QUAD_PAGE_GATHER fullscreen effect with its preceding QUAD_PAGE_PARAMS lanes.
+// Fullscreen vertex stage ignores the quad rect; the six textures are capture + mip levels 1..5.
+static void draw_gather_quad(
+    UiMetal *m,
+    id<MTLRenderCommandEncoder> enc,
+    const QuadInst *params,
+    const FrameUniforms *u,
+    id<MTLRenderPipelineState> pso
+) {
+    if (!m || !enc || !pso || !m->gather_capture_tex) return;
+    GatherUniforms gu = {0};
+    if (params != NULL) {
+        for (int i = 0; i < 4; i++) {
+            gu.rect[i] = params->rect[i];
+            gu.clip[i] = params->clip[i];
+            gu.radii[i] = (float)params->radii[i];
+            gu.wave[i] = (float)params->border[i];
+            gu.fill[i] = (float)params->fill[i];
+            gu.keep[i] = (float)params->second_ink[i];
+            gu.shadow[i] = (float)params->shadow[i];
+        }
+    }
+    gu.viewport[0] = (float)u->viewport_pt.x;
+    gu.viewport[1] = (float)u->viewport_pt.y;
+    gu.viewport[2] = u->scale;
+    gu.viewport[3] = 0.0f;
+    [enc setRenderPipelineState:pso];
+    [enc setFragmentBytes:&gu length:sizeof(gu) atIndex:0];
+    [enc setFragmentTexture:m->gather_capture_tex atIndex:0];
+    for (uint32_t i = 0; i < 5u; i++) [enc setFragmentTexture:m->gather_mip_tex[i] atIndex:(NSInteger)(i + 1u)];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+}
+
 // Draws one layer (0 base, 1 overlay) band by band in ascending band order. Before a band that
 // holds real-material glass quads the layer target is captured and blurred; the band's quads then
 // draw in original order (glass quads through fs_glass using their preceding companion record,
@@ -6610,6 +6769,7 @@ static bool encode_glass_layer(
         uint32_t q_end = (max_band == 0u) ? qe : ui_quad_band_end(qdst, qi, qe, b);
         if (q_end < qi) q_end = qi;
         bool band_has_glass = false;
+        bool band_has_gather = false;
         float band_blur = 0.0f;
         {
             float pending_blur = 0.0f;
@@ -6619,10 +6779,22 @@ static bool encode_glass_layer(
                     band_has_glass = true;
                     if (pending_blur > band_blur) band_blur = pending_blur;
                 }
+                if (qdst[k].kind == QUAD_PAGE_GATHER) band_has_gather = true;
             }
         }
+        // Both snapshots are taken from the layer target before this band draws anything:
+        // glass has its own capture_tex/blur targets and page gather has its own capture_tex/mip
+        // chain, so a band carrying both pipelines never clobbers the other's capture. The toast
+        // glass therefore sees the pre-gather page inside the same band; place toast glass in a
+        // later band when it should refract the gathered page.
         if (band_has_glass) {
             if (!glass_capture_and_blur(m, cb, target_tex, psos->state[PIPE_BLUR], band_blur, &enc)) {
+                *enc_io = enc;
+                return false;
+            }
+        }
+        if (band_has_gather) {
+            if (!gather_capture_and_mips(m, cb, target_tex, psos->state[PIPE_MIP], &enc)) {
                 *enc_io = enc;
                 return false;
             }
@@ -6632,11 +6804,37 @@ static bool encode_glass_layer(
             uint32_t k = qi;
             const QuadInst *pending_opt = NULL;
             const QuadInst *pending_ind = NULL;
+            const QuadInst *pending_gather = NULL;
             uint32_t pending_shape_first = UINT32_MAX;
             uint32_t pending_shape_count = 0u;
             uint32_t run_start = UINT32_MAX;
             while (k < q_end) {
                 const QuadInst *qk = &qdst[k];
+                if (qk->kind == QUAD_PAGE_PARAMS) {
+                    if (run_start != UINT32_MAX) {
+                        draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, run_start, k - run_start);
+                        run_start = UINT32_MAX;
+                    }
+                    pending_gather = qk;
+                    k++;
+                    continue;
+                }
+                if (qk->kind == QUAD_PAGE_GATHER) {
+                    if (run_start != UINT32_MAX) {
+                        draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, run_start, k - run_start);
+                        run_start = UINT32_MAX;
+                    }
+                    if (band_has_gather && psos->state[PIPE_GATHER]) {
+                        draw_gather_quad(m, enc, pending_gather, u, psos->state[PIPE_GATHER]);
+                    }
+                    pending_gather = NULL;
+                    pending_opt = NULL;
+                    pending_ind = NULL;
+                    pending_shape_first = UINT32_MAX;
+                    pending_shape_count = 0u;
+                    k++;
+                    continue;
+                }
                 if (qk->kind == QUAD_GLASS_SHAPE) {
                     if (run_start != UINT32_MAX) {
                         draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, run_start, k - run_start);
@@ -6682,6 +6880,7 @@ static bool encode_glass_layer(
                 }
                 pending_opt = NULL;
                 pending_ind = NULL;
+                pending_gather = NULL;
                 pending_shape_first = UINT32_MAX;
                 pending_shape_count = 0u;
                 if (run_start == UINT32_MAX) run_start = k;
@@ -6748,7 +6947,7 @@ static bool encode_frame_passes(
     bool split_overlay = overlay_tex != nil;
     // Skip cross-view blur when the overlay renders into its own transparent layer above sibling NSViews.
     bool frost = !split_overlay && !skip_overlay && f->frost_n && !target_tex.framebufferOnly;
-    bool glass_path = f->has_glass && !target_tex.framebufferOnly;
+    bool glass_path = (f->has_glass || f->has_gather) && !target_tex.framebufferOnly;
     if (!frame_pipelines(m, f, frost || glass_path, &psos)) return false;
     if (m->pso_mu_init) {
         pthread_mutex_lock(&m->pso_mu);
@@ -7343,9 +7542,12 @@ uint64_t ui_metal_render_frame(
         // Real-material glass bands (QUAD_GLASS_MATERIAL) make the target readable and pick the
         // band-ordered glass encoder; legacy frost quads keep the old path otherwise.
         bool has_glass = false;
+        bool has_gather = false;
         if (qdst) {
             for (uint32_t i = 0; i < qn; i++) {
-                if (is_glass_material_quad(&qdst[i])) { has_glass = true; break; }
+                if (is_glass_material_quad(&qdst[i])) has_glass = true;
+                if (qdst[i].kind == QUAD_PAGE_GATHER) has_gather = true;
+                if (has_glass && has_gather) break;
             }
         }
         if (has_glass) {
@@ -7382,7 +7584,7 @@ uint64_t ui_metal_render_frame(
         pthread_mutex_lock(&m->post_pass_mu);
         bool post_pass_on = m->post_pass_fn != NULL;
         pthread_mutex_unlock(&m->post_pass_mu);
-        if (((has_glass || (frost_n > 0 && !m->overlay_layer)) || post_pass_on) && !use_offscreen && m->layer.framebufferOnly) m->layer.framebufferOnly = NO;
+        if (((has_glass || has_gather || (frost_n > 0 && !m->overlay_layer)) || post_pass_on) && !use_offscreen && m->layer.framebufferOnly) m->layer.framebufferOnly = NO;
 
         // The frame's own clips take slots 0..fb_cn, the ones StrokeInst/TriInst meta[0] name; the
         // clips shaped below for IconRuns and TextRuns follow them, so neither overwrites the other.
@@ -7775,6 +7977,7 @@ uint64_t ui_metal_render_frame(
             .has_color_glyphs = has_color_glyphs,
             .frost_n = frost_n,
             .has_glass = has_glass,
+            .has_gather = has_gather,
             .uniforms = u,
         };
         if (base_max_band > 0u) memcpy(lf.base_band_mask, base_band_mask, sizeof(lf.base_band_mask));
@@ -7954,7 +8157,7 @@ uint64_t ui_metal_dropped_quads(UiMetal *m) { return m ? m->dropped_quads : 0; }
 // Let ImageIO choose its usual filters for images and shaded surfaces.
 static bool flat_ui_frame(const UiMetal *m) {
     const UiLastFrame *f = &m->last_frame;
-    if (!f->valid || f->base_i_count || f->ov_i_count || f->base_ic_count || f->ov_ic_count || f->has_color_glyphs || f->frost_n || f->has_glass) return false;
+    if (!f->valid || f->base_i_count || f->ov_i_count || f->base_ic_count || f->ov_ic_count || f->has_color_glyphs || f->frost_n || f->has_glass || f->has_gather) return false;
     const QuadInst *quads = m->slots[f->ri].quads.items;
     for (uint32_t i = 0; i < f->base_q_end + f->ov_q_count; i++) {
         if (quads[i].kind != 0 || quads[i].shadow[3] > 0) return false;
@@ -8243,6 +8446,8 @@ void ui_metal_destroy(UiMetal *m) {
     m->blur_tex_a = nil;
     m->blur_tex_b = nil;
     m->capture_tex = nil;
+    m->gather_capture_tex = nil;
+    for (uint32_t i = 0; i < 5u; i++) m->gather_mip_tex[i] = nil;
     for (uint32_t i = 0; i < UI_MAX_EXTERNAL; i++) m->externals[i] = nil;
     m->overlay_layer = nil;
     m->overlay_dirty = false;

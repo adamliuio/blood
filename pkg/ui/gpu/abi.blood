@@ -158,6 +158,19 @@ pub const QUAD_GLASS_OPTICS: u32 = 6u32
 /// smoothing, ambient rim) in `rect` and identity scale lanes in `clip`, and draws nothing itself.
 /// Hosts that predate the indicator skip it like `QUAD_GLASS_OPTICS`.
 pub const QUAD_GLASS_INDICATOR: u32 = 8u32
+/// Zero-area companion record emitted immediately before a `QUAD_PAGE_GATHER` quad by
+/// `ui.Style.page_gather` (see `page_gather_quad`): carries the 28 Foundation page-gather field
+/// lanes (`rect = [origin.x, origin.y, span, reach]`, `clip = [scale, gather, haze, front]`,
+/// `radii = [width, ring, pull, falloff]`, `border = [wave haze, crest, trough, wake]`,
+/// `fill = [split, keepR, keepSoft, keepFlag]`, `second_ink = [keep.cx, keep.cy, keep.w, keep.h]`,
+/// `shadow = [mode, slot, 0, 0]`). Draws nothing itself; legacy hosts skip it.
+pub const QUAD_PAGE_PARAMS: u32 = 9u32
+/// Full-viewport/quad page-effect record whose band is snapshotted before drawing: kind 9 carries
+/// the gather parameters (see `QUAD_PAGE_PARAMS`) and this record draws the gather/ripple through
+/// the hosts' page-fx pipeline over the live page (`rect` is the declaring node's absolute rect,
+/// `flags` carries the layer/draw band). Legacy hosts skip it; it needs no glass material flag or
+/// `glass_optics`. `shadow.x` (`mode`) 1 is reserved for a snapshot-only record.
+pub const QUAD_PAGE_GATHER: u32 = 10u32
 /// Base `QuadInst.kind` for user-registered per-material fragment pipelines (`1..=MAX_MATERIALS`).
 pub const QUAD_MATERIAL_BASE: u32 = 64u32
 /// Maximum custom per-material fragment pipeline slots (`1..=8`).
@@ -394,6 +407,47 @@ pub struct GlassShapes {
     shapes: [ui.GlassShape; 4] = [ui.GlassShape {}, ui.GlassShape {}, ui.GlassShape {}, ui.GlassShape {}]
     count: u8 = 0u8
     blend: f32 = 0.0
+}
+
+/// Foundation page-gather/ripple effect parameters (Toast arrival lean + ring). Set it on
+/// `ui.Style.page_gather`; the encoder emits a `QUAD_PAGE_PARAMS` companion followed by a
+/// `QUAD_PAGE_GATHER` quad in the node's own fresh draw band (snapshotting the page content drawn
+/// before it) and suppresses the node's normal fill. `origin_x`/`origin_y` and the keep rect
+/// (`keep_x`/`keep_y`/`keep_w`/`keep_h`) are relative to the node's top-left corner, translated to
+/// absolute points by the encoder. Defaults mirror Foundation's `glass_gather_field.dart`: span
+/// 420, reach 1.15*span (483), width = 0.5*reach/sqrt(28) (~45.64), pull 0.16, falloff 0.45,
+/// wave haze/crest/trough/wake 40/22/8/14, split 2, keep fade softness 14, and no motion
+/// (`gather`/`haze`/`front`/`ring` 0). `keep_w <= 0` or `keep_h <= 0` disables the kept rect;
+/// when enabled with `keep_r <= 0`, the corner radius is `min(min(keep_w, keep_h)/2, 28)`.
+@derive(Eq, Hash, Copy)
+pub struct PageGather {
+    origin_x: f32 = 0.0
+    origin_y: f32 = 0.0
+    span: f32 = 420.0
+    reach: f32 = 483.0
+    scale: f32 = 1.0
+    gather: f32 = 0.0
+    haze: f32 = 0.0
+    front: f32 = 0.0
+    width: f32 = 45.63921
+    ring: f32 = 0.0
+    pull: f32 = 0.16
+    falloff: f32 = 0.45
+    wave_haze: f32 = 40.0
+    wave_crest: f32 = 22.0
+    wave_trough: f32 = 8.0
+    wave_wake: f32 = 14.0
+    split: f32 = 2.0
+    keep_x: f32 = 0.0
+    keep_y: f32 = 0.0
+    keep_w: f32 = 0.0
+    keep_h: f32 = 0.0
+    keep_r: f32 = 0.0
+    keep_soft: f32 = 14.0
+    /// Companion `shadow.x`: `0` is the gather draw record; `1` is reserved for snapshot-only.
+    mode: u32 = 0u32
+    /// Companion `shadow.y`: snapshot slot reserved for future snapshot-only modes.
+    slot: u32 = 0u32
 }
 
 namespace ui.engine
@@ -1119,6 +1173,63 @@ pub fn glass_indicator_quad(o: ui.GlassOptics, flags: u32) -> ui.engine.QuadInst
 @budget(max_heap_allocs: 0)
 pub fn glass_material(q: ui.engine.QuadInst) -> ui.engine.QuadInst {
     ui.engine.QuadInst { flags: q.flags | ui.engine.QUAD_GLASS_MATERIAL, ..q }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn page_gather_finite(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0 }
+}
+
+/// Packs the Foundation page-gather parameters (`ui.PageGather`) into the `QUAD_PAGE_PARAMS`
+/// companion record emitted immediately before its `QUAD_PAGE_GATHER` quad, with the same
+/// layer/band `flags`. `node_x`/`node_y` are the declaring node's absolute top-left corner: they
+/// translate `origin_x`/`origin_y` and the keep rect (centre = node + keep.x + keep.w/2, half-size =
+/// keep.w/2 × keep.h/2) into absolute points. Lanes match `QUAD_PAGE_PARAMS`'s documentation; the
+/// keep corner radius falls back to `min(min(keep_w, keep_h)/2, 28)` when `keep_r <= 0`, and
+/// `fill.w` (`keep_flag`) is 1 when the keep rect is enabled.
+@budget(max_heap_allocs: 0)
+pub fn page_gather_quad(g: ui.PageGather, node_x: f32, node_y: f32, flags: u32) -> ui.engine.QuadInst {
+    let nx = if std.f32.is_finite(node_x) { node_x } else { 0.0 }
+    let ny = if std.f32.is_finite(node_y) { node_y } else { 0.0 }
+    let ox = nx + page_gather_finite(g.origin_x)
+    let oy = ny + page_gather_finite(g.origin_y)
+    let keep_w = page_gather_finite(g.keep_w)
+    let keep_h = page_gather_finite(g.keep_h)
+    let has_keep = keep_w > 0.0 && keep_h > 0.0
+    let keep_flag: f32 = if has_keep { 1.0 } else { 0.0 }
+    let half_w: f32 = if has_keep { keep_w * 0.5 } else { 0.0 }
+    let half_h: f32 = if has_keep { keep_h * 0.5 } else { 0.0 }
+    let keep_cx: f32 = if has_keep { nx + page_gather_finite(g.keep_x) + half_w } else { 0.0 }
+    let keep_cy: f32 = if has_keep { ny + page_gather_finite(g.keep_y) + half_h } else { 0.0 }
+    let short_half: f32 = std.num.min<f32>(half_w, half_h)
+    let kr = page_gather_finite(g.keep_r)
+    let keep_r: f32 = if has_keep {
+        if kr > 0.0 { std.num.min<f32>(kr, short_half) } else { std.num.min<f32>(short_half, 28.0) }
+    } else { 0.0 }
+    ui.engine.QuadInst {
+        rect: std.simd.f32x4.from_array([ox, oy, ui.nonneg_f32(g.span), ui.nonneg_f32(g.reach)])
+        clip: std.simd.f32x4.from_array([
+            page_gather_finite(g.scale), page_gather_finite(g.gather),
+            page_gather_finite(g.haze), page_gather_finite(g.front),
+        ])
+        kind: ui.engine.QUAD_PAGE_PARAMS
+        flags
+        radii: half4(
+            page_gather_finite(g.width), page_gather_finite(g.ring),
+            page_gather_finite(g.pull), page_gather_finite(g.falloff),
+        )
+        border: half4(
+            page_gather_finite(g.wave_haze), page_gather_finite(g.wave_crest),
+            page_gather_finite(g.wave_trough), page_gather_finite(g.wave_wake),
+        )
+        fill: half4(
+            page_gather_finite(g.split), keep_r,
+            page_gather_finite(g.keep_soft), keep_flag,
+        )
+        second_ink: half4(keep_cx, keep_cy, half_w, half_h)
+        shadow: half4(g.mode.to_f32(), g.slot.to_f32(), 0.0, 0.0)
+    }
 }
 
 /// Rounded 2-stop linear gradient quad (`QUAD_GRADIENT`): interpolates `from` -> `to` along X

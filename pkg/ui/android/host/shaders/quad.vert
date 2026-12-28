@@ -88,7 +88,7 @@ void main() {
             pt = mix(lo, hi, c);
         }
     } else {
-        if (!(in_rect.z > 0.0 && in_rect.w > 0.0) || kind == 1u || kind == 6u || kind == 7u || kind == 8u) {
+        if (!(in_rect.z > 0.0 && in_rect.w > 0.0) || kind == 1u || kind == 6u || kind == 7u || kind == 8u || kind == 9u || kind == 10u) {
             v_pt = vec2(0.0);
             gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
             return;

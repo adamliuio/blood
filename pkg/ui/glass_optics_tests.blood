@@ -602,3 +602,185 @@ test "glass optics encode a zero-area companion before each material glass quad 
     // Overlay glass opens its own band on the overlay layer.
     assert overlay_glass_band == 1u32
 }
+
+test "PageGather defaults, kind-9 lanes and node-relative origin/keep translation" {
+    let d = ui.PageGather {}
+    assert ui.engine.QUAD_PAGE_PARAMS == 9u32 && ui.engine.QUAD_PAGE_GATHER == 10u32
+    assert d.origin_x == 0.0f32 && d.origin_y == 0.0f32
+    assert d.span == 420.0f32 && d.reach == 483.0f32 && d.scale == 1.0f32
+    assert d.gather == 0.0f32 && d.haze == 0.0f32 && d.front == 0.0f32 && d.ring == 0.0f32
+    assert (d.width - 45.63921f32).abs() < 0.001f32
+    assert d.pull == 0.16f32 && d.falloff == 0.45f32
+    assert d.wave_haze == 40.0f32 && d.wave_crest == 22.0f32 && d.wave_trough == 8.0f32 && d.wave_wake == 14.0f32
+    assert d.split == 2.0f32 && d.keep_soft == 14.0f32 && d.keep_r == 0.0f32
+    assert d.mode == 0u32 && d.slot == 0u32
+    let g = ui.PageGather {
+        origin_x: 10.0, origin_y: 12.0, span: 300.0, reach: 345.0, scale: 0.7,
+        gather: 0.6, haze: 0.5, front: 120.0, width: 40.0, ring: 0.8,
+        pull: 0.16, falloff: 0.45, wave_haze: 40.0, wave_crest: 22.0,
+        wave_trough: 8.0, wave_wake: 14.0, split: 2.0,
+        keep_x: 4.0, keep_y: 5.0, keep_w: 60.0, keep_h: 20.0, keep_r: 7.0, keep_soft: 14.0,
+        mode: 0u32, slot: 0u32,
+    }
+    let q = ui.engine.page_gather_quad(g, 8.0, 38.0, 0x0503u32)
+    assert q.kind == ui.engine.QUAD_PAGE_PARAMS && q.flags == 0x0503u32
+    let r = std.simd.f32x4.to_array(q.rect)
+    assert (r[0] - 18.0f32).abs() < 0.001f32 && (r[1] - 50.0f32).abs() < 0.001f32
+    assert (r[2] - 300.0f32).abs() < 0.001f32 && (r[3] - 345.0f32).abs() < 0.001f32
+    let c = std.simd.f32x4.to_array(q.clip)
+    assert (c[0] - 0.7f32).abs() < 0.001f32 && (c[1] - 0.6f32).abs() < 0.001f32
+    assert (c[2] - 0.5f32).abs() < 0.001f32 && (c[3] - 120.0f32).abs() < 0.001f32
+    let rd = std.simd.f16x4.to_array(q.radii)
+    assert (rd[0].to_f32() - 40.0f32).abs() < 0.05f32 && (rd[1].to_f32() - 0.8f32).abs() < 0.002f32
+    assert (rd[2].to_f32() - 0.16f32).abs() < 0.002f32 && (rd[3].to_f32() - 0.45f32).abs() < 0.002f32
+    let bd = std.simd.f16x4.to_array(q.border)
+    assert (bd[0].to_f32() - 40.0f32).abs() < 0.05f32 && (bd[1].to_f32() - 22.0f32).abs() < 0.05f32
+    assert (bd[2].to_f32() - 8.0f32).abs() < 0.05f32 && (bd[3].to_f32() - 14.0f32).abs() < 0.05f32
+    let fl = std.simd.f16x4.to_array(q.fill)
+    assert (fl[0].to_f32() - 2.0f32).abs() < 0.01f32 && (fl[1].to_f32() - 7.0f32).abs() < 0.01f32
+    assert (fl[2].to_f32() - 14.0f32).abs() < 0.05f32 && fl[3].to_f32() == 1.0f32
+    let si = std.simd.f16x4.to_array(q.second_ink)
+    assert (si[0].to_f32() - 42.0f32).abs() < 0.05f32 && (si[1].to_f32() - 53.0f32).abs() < 0.05f32
+    assert (si[2].to_f32() - 30.0f32).abs() < 0.05f32 && (si[3].to_f32() - 10.0f32).abs() < 0.05f32
+    let sh = std.simd.f16x4.to_array(q.shadow)
+    assert sh[0].to_f32() == 0.0f32 && sh[1].to_f32() == 0.0f32 && sh[2].to_f32() == 0.0f32 && sh[3].to_f32() == 0.0f32
+    // Default keep corner radius clamps to min(min(keep_w,keep_h)/2, 28); no keep zeros the lanes.
+    let g2 = ui.PageGather { keep_x: 1.0, keep_y: 2.0, keep_w: 80.0, keep_h: 72.0 }
+    let q2 = ui.engine.page_gather_quad(g2, 0.0, 0.0, 0u32)
+    let fl2 = std.simd.f16x4.to_array(q2.fill)
+    assert (fl2[1].to_f32() - 28.0f32).abs() < 0.05f32 && fl2[3].to_f32() == 1.0f32
+    let si2 = std.simd.f16x4.to_array(q2.second_ink)
+    assert (si2[0].to_f32() - 41.0f32).abs() < 0.05f32 && (si2[1].to_f32() - 38.0f32).abs() < 0.05f32
+    let g3 = ui.PageGather {}
+    let q3 = ui.engine.page_gather_quad(g3, 8.0, 38.0, 0u32)
+    let fl3 = std.simd.f16x4.to_array(q3.fill)
+    let si3 = std.simd.f16x4.to_array(q3.second_ink)
+    assert fl3[3].to_f32() == 0.0f32 && si3[2].to_f32() == 0.0f32 && si3[3].to_f32() == 0.0f32
+}
+
+@derive(Copy)
+struct PageGatherApp {}
+
+priv fn page_gather_draw(s: PageGatherApp, mut v: ui.View<u64>) {
+    let _ = s
+    let pg = ui.PageGather {
+        origin_x: 10.0, origin_y: 12.0, span: 300.0, reach: 345.0, scale: 0.7,
+        gather: 0.6, haze: 0.5, front: 120.0, width: 40.0, ring: 0.8,
+        keep_x: 4.0, keep_y: 5.0, keep_w: 60.0, keep_h: 20.0, keep_r: 7.0,
+    }
+    let gather_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x112233u32, 1.0))
+        border_w: 2.0
+        page_gather: .Some(pg)
+    })
+    let ov_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        page_gather: .Some(ui.PageGather { origin_x: 3.0, origin_y: 4.0, gather: 0.3 })
+    })
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x222222u32, 1.0)), radius: 8.0 })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }, |mut v| {
+        v.col("rootcol", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+            v.col("bg", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, style: bg_st }, |mut v| {
+                v.spacer("s0", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("pg", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, style: gather_st }, |mut v| {
+                v.text("pgtext", "Toast", ui.StyleId.none())
+            })
+        })
+        v.col("ovpg", ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 30.0 }, style: ov_st }, |mut v| {
+            v.spacer("sov", .Fill, .Fixed { pt: 2.0 })
+        })
+    })
+}
+
+test "Style.page_gather emits kind 9 then kind 10 in a fresh band and suppresses normal fill" {
+    let app = PageGatherApp {}
+    let w = ui.Scene.open<u64>(64, 240.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, page_gather_draw)
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let n = fb.quads.len()
+    assert fb.glass_layers == 0u8
+    let rect_count = 0u64
+    let base_companions = 0u64
+    let base_quads = 0u64
+    let ov_companions = 0u64
+    let ov_quads = 0u64
+    let base_bg_band = 999u32
+    let base_pg_band = 0u32
+    let ov_pg_band = 0u32
+    for i in 0..n {
+        let q = fb.quads[i]
+        let band: u32 = (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
+        let is_ov = (q.flags & ui.engine.QUAD_OVERLAY) != 0u32
+        if q.kind == ui.engine.QUAD_RECT {
+            rect_count += 1u64
+            // Only the background box emits a normal rect; the page_gather box suppresses fill/border.
+            assert !is_ov
+            assert (q.flags & ui.engine.QUAD_GLASS_MATERIAL) == 0u32
+            base_bg_band = band
+        }
+        if q.kind == ui.engine.QUAD_PAGE_PARAMS {
+            assert i + 1u64 < n
+            let g = fb.quads[i + 1u64]
+            assert g.kind == ui.engine.QUAD_PAGE_GATHER
+            assert q.flags == g.flags
+            assert (q.flags & ui.engine.QUAD_GLASS_MATERIAL) == 0u32
+            assert (q.flags & ui.engine.QUAD_FROST) == 0u32
+            let cr = std.simd.f32x4.to_array(q.rect)
+            let cc = std.simd.f32x4.to_array(q.clip)
+            let rd = std.simd.f16x4.to_array(q.radii)
+            let bd = std.simd.f16x4.to_array(q.border)
+            let fl = std.simd.f16x4.to_array(q.fill)
+            let si = std.simd.f16x4.to_array(q.second_ink)
+            if !is_ov {
+                base_companions += 1u64
+                assert (cr[0] - 18.0f32).abs() < 0.01f32 && (cr[1] - 50.0f32).abs() < 0.01f32
+                assert (cr[2] - 300.0f32).abs() < 0.01f32 && (cr[3] - 345.0f32).abs() < 0.01f32
+                assert (cc[0] - 0.7f32).abs() < 0.001f32 && (cc[1] - 0.6f32).abs() < 0.001f32
+                assert (cc[2] - 0.5f32).abs() < 0.001f32 && (cc[3] - 120.0f32).abs() < 0.001f32
+                assert (rd[0].to_f32() - 40.0f32).abs() < 0.05f32 && (rd[1].to_f32() - 0.8f32).abs() < 0.002f32
+                assert (rd[2].to_f32() - 0.16f32).abs() < 0.002f32 && (rd[3].to_f32() - 0.45f32).abs() < 0.002f32
+                assert (bd[0].to_f32() - 40.0f32).abs() < 0.05f32 && (bd[1].to_f32() - 22.0f32).abs() < 0.05f32
+                assert (bd[2].to_f32() - 8.0f32).abs() < 0.05f32 && (bd[3].to_f32() - 14.0f32).abs() < 0.05f32
+                assert (fl[0].to_f32() - 2.0f32).abs() < 0.01f32 && (fl[1].to_f32() - 7.0f32).abs() < 0.01f32
+                assert (fl[2].to_f32() - 14.0f32).abs() < 0.05f32 && fl[3].to_f32() == 1.0f32
+                assert (si[0].to_f32() - 42.0f32).abs() < 0.05f32 && (si[1].to_f32() - 53.0f32).abs() < 0.05f32
+                assert (si[2].to_f32() - 30.0f32).abs() < 0.05f32 && (si[3].to_f32() - 10.0f32).abs() < 0.05f32
+                let gr = std.simd.f32x4.to_array(g.rect)
+                assert (gr[0] - 8.0f32).abs() < 0.01f32 && (gr[1] - 38.0f32).abs() < 0.01f32
+                assert (gr[2] - 224.0f32).abs() < 0.01f32 && (gr[3] - 40.0f32).abs() < 0.01f32
+                base_pg_band = band
+                assert base_bg_band != 999u32 && band == base_bg_band + 1u32
+            } else {
+                ov_companions += 1u64
+                assert band >= 1u32
+                ov_pg_band = band
+            }
+        }
+        if q.kind == ui.engine.QUAD_PAGE_GATHER {
+            let gr = std.simd.f32x4.to_array(q.rect)
+            assert gr[2] > 0.0f32 && gr[3] > 0.0f32
+            // Kernels/radii/border/fill/second_ink/shadow are zero on the kind-10 draw record.
+            let rd = std.simd.f16x4.to_array(q.radii)
+            let bd = std.simd.f16x4.to_array(q.border)
+            let fl = std.simd.f16x4.to_array(q.fill)
+            let si = std.simd.f16x4.to_array(q.second_ink)
+            let sh = std.simd.f16x4.to_array(q.shadow)
+            for k in 0..4u64 {
+                assert rd[k].to_f32() == 0.0f32 && bd[k].to_f32() == 0.0f32 && fl[k].to_f32() == 0.0f32
+                assert si[k].to_f32() == 0.0f32 && sh[k].to_f32() == 0.0f32
+            }
+            if !is_ov { base_quads += 1u64 } else { ov_quads += 1u64 }
+        }
+    }
+    assert rect_count == 1u64
+    assert base_companions == 1u64 && base_quads == 1u64
+    assert ov_companions == 1u64 && ov_quads == 1u64
+    assert base_pg_band == 1u32 && ov_pg_band == 1u32
+    assert base_bg_band == 0u32
+}

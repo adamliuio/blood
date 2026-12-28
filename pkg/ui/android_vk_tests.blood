@@ -61,9 +61,9 @@ test "Android JNI text, Vulkan text pass, and present retry cap pass C23 unit te
 test "Android Vulkan glass mirrors kind-7 shape skip, binding 3, shape-list flags and absent path" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let gvert: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/glass.vert")?
-        assert gvert.contains("kind == 6u || kind == 7u || kind == 8u")
+        assert gvert.contains("kind == 6u || kind == 7u || kind == 8u || kind == 9u || kind == 10u")
         let qvert: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/quad.vert")?
-        assert qvert.contains("kind == 1u || kind == 6u || kind == 7u || kind == 8u")
+        assert qvert.contains("kind == 1u || kind == 6u || kind == 7u || kind == 8u || kind == 9u || kind == 10u")
         let frag: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/glass.frag")?
         assert frag.contains("uniform GlassIndicator")
         assert frag.contains("binding = 3) uniform GlassShapeBuffer")
@@ -94,6 +94,58 @@ test "Android Vulkan glass mirrors kind-7 shape skip, binding 3, shape-list flag
         assert qspv.contains("shaders/quad.vert") && qspv.contains("k_blood_android_quad_vert_spv")
         let readme: str = std.sys.Fs.read_text("pkg/ui/android/README.md")?
         assert readme.contains("binding 3") && readme.contains("QUAD_GLASS_SHAPE")
+    }
+}
+
+test "Android Vulkan pagefx gather mirrors kind-9 params, full-screen capture, 6-sampler layout and legacy skip" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let gvert: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/glass.vert")?
+        assert gvert.contains("kind == 6u || kind == 7u || kind == 8u || kind == 9u || kind == 10u")
+        let qvert: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/quad.vert")?
+        assert qvert.contains("kind == 1u || kind == 6u || kind == 7u || kind == 8u || kind == 9u || kind == 10u")
+        let gvertp: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/pagefx_gather.vert")?
+        assert gvertp.contains("Fullscreen triangle")
+        let gfrag: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/pagefx_gather.frag")?
+        assert gfrag.contains("uniform Pc")
+        assert gfrag.contains("vec4 p[7]")
+        assert gfrag.contains("u_page0") && gfrag.contains("u_page5")
+        assert gfrag.contains("soft_page(") && gfrag.contains("capture_uv(") && gfrag.contains("logical_pt_from_uv(")
+        let mipfrag: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/pagefx_mip.frag")?
+        assert mipfrag.contains("vec2 texel") && mipfrag.contains("texture(u_src")
+        let host: str = std.sys.Fs.read_text("pkg/ui/android/host/vulkan_android.c")?
+        assert host.contains("#define UI_KIND_PAGE_PARAMS")
+        assert host.contains("#define UI_KIND_PAGE_GATHER")
+        assert host.contains("sizeof(VkGatherPushConstants) == 128u")
+        assert host.contains("vk_unpack_page_params(")
+        assert host.contains("vk_pagefx_ensure_pipeline(")
+        assert host.contains("vk_pagefx_ensure_textures(")
+        assert host.contains("vk_record_pagefx_capture(")
+        assert host.contains("vk_record_mip_pass(")
+        assert host.contains("vk_draws_have_gather(")
+        assert host.contains("gather_band[band]")
+        assert host.contains("shaders_pagefx_spv.h")
+        let ctest: str = std.sys.Fs.read_text("pkg/ui/android/host/vulkan_android_test.c")?
+        assert ctest.contains("static int test_pagefx_parsing(void)")
+        assert ctest.contains("items[0].p[0][2] == 333.0f && items[0].p[0][3] == 444.0f")
+        assert ctest.contains("items[0].p[0][2] == 420.0f && items[0].p[0][3] == 483.0f")
+        assert ctest.contains("g_gstub_dsl_bindings[0] == 6u")
+        assert ctest.contains("g_gstub_layout_pc_size[0] == sizeof(VkGatherPushConstants)")
+        assert ctest.contains("dr.gather_band[3] = 1u")
+        assert ctest.contains("reg.extent.width == 1200u && reg.extent.height == 2400u")
+        assert ctest.contains("g_copy_log_dst[0] == r.pagefx.capture_image")
+        assert ctest.contains("mip_pushes == 5")
+        assert ctest.contains("glass_binds == 1 && gather_binds2 == 1")
+        let pspv: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders_pagefx_spv.h")?
+        assert pspv.contains("shaders/pagefx_gather.frag") && pspv.contains("k_blood_android_pagefx_gather_frag_spv")
+        assert pspv.contains("k_blood_android_pagefx_gather_vert_spv")
+        assert pspv.contains("shaders/pagefx_mip.frag") && pspv.contains("k_blood_android_pagefx_mip_frag_spv")
+        let gspv: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders_glass_spv.h")?
+        assert gspv.contains("shaders/glass.vert") && gspv.contains("k_blood_android_glass_vert_spv")
+        let qspv: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders_spv.h")?
+        assert qspv.contains("shaders/quad.vert") && qspv.contains("k_blood_android_quad_vert_spv")
+        let readme: str = std.sys.Fs.read_text("pkg/ui/android/README.md")?
+        assert readme.contains("QUAD_PAGE_GATHER") && readme.contains("pagefx_gather")
+        assert readme.contains("bindings 0..5") && readme.contains("6-level")
     }
 }
 

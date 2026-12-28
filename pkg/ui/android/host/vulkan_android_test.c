@@ -3613,8 +3613,14 @@ static VkPipeline g_bound_log[128];
 static int g_bound_log_count = 0;
 static int g_glass_push_calls = 0;
 static VkGlassPushConstants g_last_glass_pc;
+static int g_gather_push_calls = 0;
+static VkGatherPushConstants g_last_gather_pc;
 static int g_blur_push_calls = 0;
 static VkBlurPushConstants g_last_blur_pc;
+static int g_push_log_count = 0;
+static VkPipelineLayout g_push_log_layout[256];
+static uint32_t g_push_log_size[256];
+static VkShaderStageFlags g_push_log_stages[256];
 static int g_draw_log_count = 0;
 static uint32_t g_draw_log_vertices[64];
 static uint32_t g_draw_log_first[64];
@@ -3631,10 +3637,21 @@ static VKAPI_ATTR void VKAPI_CALL stub_CmdBindPipeline(
 static VKAPI_ATTR void VKAPI_CALL stub_CmdPushConstants(
     VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
     uint32_t offset, uint32_t size, const void *values) {
-    (void)cmd; (void)layout; (void)stages; (void)offset;
-    if (size == sizeof(VkGlassPushConstants) && values != NULL) {
+    (void)cmd; (void)offset;
+    if (g_push_log_count < 256) {
+        int k = g_push_log_count++;
+        g_push_log_layout[k] = layout;
+        g_push_log_size[k] = size;
+        g_push_log_stages[k] = stages;
+    }
+    if (size == sizeof(VkGlassPushConstants) && stages == (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT) &&
+        values != NULL) {
         memcpy(&g_last_glass_pc, values, sizeof(g_last_glass_pc));
         g_glass_push_calls++;
+    } else if (size == sizeof(VkGatherPushConstants) && stages == VK_SHADER_STAGE_FRAGMENT_BIT &&
+               values != NULL) {
+        memcpy(&g_last_gather_pc, values, sizeof(g_last_gather_pc));
+        g_gather_push_calls++;
     } else if (stages == VK_SHADER_STAGE_FRAGMENT_BIT &&
                size == sizeof(VkBlurPushConstants) && values != NULL) {
         memcpy(&g_last_blur_pc, values, sizeof(g_last_blur_pc));
@@ -3649,6 +3666,7 @@ static VkImage g_last_copy_dst = VK_NULL_HANDLE;
 static VkExtent3D g_last_copy_extent = {0};
 static VkImage g_copy_log_src[16];
 static VkImage g_copy_log_dst[16];
+static VkExtent3D g_copy_log_extent[16];
 
 static VKAPI_ATTR void VKAPI_CALL stub_CmdPipelineBarrier(
     VkCommandBuffer cmd, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
@@ -3668,6 +3686,8 @@ static VKAPI_ATTR void VKAPI_CALL stub_CmdCopyImage(
     if (g_cmd_copy_image_calls < 16) {
         g_copy_log_src[g_cmd_copy_image_calls] = src;
         g_copy_log_dst[g_cmd_copy_image_calls] = dst;
+        g_copy_log_extent[g_cmd_copy_image_calls] = (regions != NULL && region_count > 0u)
+            ? regions[0].extent : (VkExtent3D){0};
     }
     g_cmd_copy_image_calls++;
     g_last_copy_src = src;
@@ -5226,18 +5246,18 @@ static VkBufferCreateInfo g_gstub_last_buf_ci;
 typedef struct { VkDeviceMemory mem; void *ptr; size_t size; bool live; } GStubMem;
 #define GSTUB_MEMS 64
 static GStubMem g_gstub_mems[GSTUB_MEMS];
-static VkImageCreateInfo g_gstub_image_log[8];
+static VkImageCreateInfo g_gstub_image_log[16];
 static uint32_t g_gstub_dsl_bindings[4];
-static uint32_t g_gstub_dsl_binding_num[4][4];
-static VkDescriptorType g_gstub_dsl_binding_type[4][4];
-static VkShaderStageFlags g_gstub_dsl_binding_stage[4][4];
+static uint32_t g_gstub_dsl_binding_num[4][8];
+static VkDescriptorType g_gstub_dsl_binding_type[4][8];
+static VkShaderStageFlags g_gstub_dsl_binding_stage[4][8];
 static uint32_t g_gstub_layout_pc_size[4];
 static uint32_t g_gstub_pool_max_sets = 0u;
 static uint32_t g_gstub_pool_desc_count = 0u;
 static uint32_t g_gstub_pool_desc_count2 = 0u;
-static VkWriteDescriptorSet g_gstub_last_writes[8];
-static VkDescriptorBufferInfo g_gstub_last_buf_infos[8];
-static VkDescriptorImageInfo g_gstub_last_img_infos[8];
+static VkWriteDescriptorSet g_gstub_last_writes[32];
+static VkDescriptorBufferInfo g_gstub_last_buf_infos[32];
+static VkDescriptorImageInfo g_gstub_last_img_infos[32];
 static int g_gstub_pipelines = 0;
 static VkRenderPass g_gstub_gp_pass[4];
 static VkPipelineLayout g_gstub_gp_layout[4];
@@ -5290,7 +5310,7 @@ static void VKAPI_CALL gstub_format_none(VkPhysicalDevice d, VkFormat fmt, VkFor
 static VKAPI_ATTR VkResult VKAPI_CALL gstub_CreateImage(
     VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
     (void)d; (void)a;
-    if (g_gstub_images < 8 && ci != NULL) g_gstub_image_log[g_gstub_images] = *ci;
+    if (g_gstub_images < 16 && ci != NULL) g_gstub_image_log[g_gstub_images] = *ci;
     g_gstub_images++;
     *out = FAKE_HANDLE(VkImage, ++g_gstub_seq);
     return VK_SUCCESS;
@@ -5421,7 +5441,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL gstub_CreateDescriptorSetLayout(
     (void)d; (void)a;
     if (g_gstub_dsls < 4 && ci != NULL) {
         g_gstub_dsl_bindings[g_gstub_dsls] = ci->bindingCount;
-        for (uint32_t i = 0u; i < ci->bindingCount && i < 4u && ci->pBindings != NULL; i++) {
+        for (uint32_t i = 0u; i < ci->bindingCount && i < 8u && ci->pBindings != NULL; i++) {
             g_gstub_dsl_binding_num[g_gstub_dsls][i] = ci->pBindings[i].binding;
             g_gstub_dsl_binding_type[g_gstub_dsls][i] = ci->pBindings[i].descriptorType;
             g_gstub_dsl_binding_stage[g_gstub_dsls][i] = ci->pBindings[i].stageFlags;
@@ -5468,7 +5488,7 @@ static VKAPI_ATTR void VKAPI_CALL gstub_UpdateDescriptorSets(
     (void)d; (void)copy_count; (void)copies;
     g_gstub_update_calls++;
     g_gstub_update_writes = (int)write_count;
-    uint32_t keep = write_count < 8u ? write_count : 8u;
+    uint32_t keep = write_count < 32u ? write_count : 32u;
     for (uint32_t i = 0u; i < keep && writes != NULL; i++) {
         g_gstub_last_writes[i] = writes[i];
         if (writes[i].pBufferInfo != NULL) {
@@ -5713,7 +5733,12 @@ static void glass_reset_frame_logs(void) {
     g_cmd_copy_image_calls = 0;
     g_cmd_barrier_calls = 0;
     g_glass_push_calls = 0;
+    g_gather_push_calls = 0;
     g_blur_push_calls = 0;
+    g_push_log_count = 0;
+    memset(g_push_log_layout, 0, sizeof(g_push_log_layout));
+    memset(g_push_log_size, 0, sizeof(g_push_log_size));
+    memset(g_push_log_stages, 0, sizeof(g_push_log_stages));
     g_bind_pipeline_calls = 0;
     g_bound_log_count = 0;
     g_desc_log_count = 0;
@@ -5725,6 +5750,7 @@ static void glass_reset_frame_logs(void) {
     memset(g_desc_log_dyn_off1, 0, sizeof(g_desc_log_dyn_off1));
     memset(g_copy_log_src, 0, sizeof(g_copy_log_src));
     memset(g_copy_log_dst, 0, sizeof(g_copy_log_dst));
+    memset(g_copy_log_extent, 0, sizeof(g_copy_log_extent));
     memset(g_draw_log_vertices, 0, sizeof(g_draw_log_vertices));
     memset(g_draw_log_first, 0, sizeof(g_draw_log_first));
     memset(g_draw_log_instances, 0, sizeof(g_draw_log_instances));
@@ -6068,6 +6094,348 @@ static int test_glass_frame(void) {
     free(r7.text_byte_scratch);
     free(r7.text_run_scratch);
     vk_glass_destroy(&r7);
+    return 0;
+}
+
+static QuadInst make_page_params(float ox, float oy, float span, float reach, bool overlay, uint32_t band) {
+    QuadInst c;
+    memset(&c, 0, sizeof(c));
+    c.kind = UI_KIND_PAGE_PARAMS;
+    c.flags = (overlay ? UI_FLAG_OVERLAY : 0u) | ((band & 0xFFu) << UI_FLAG_DRAW_BAND_SHIFT);
+    c.rect = (blood_f32x4){ ox, oy, span, reach };
+    c.clip = (blood_f32x4){ 0.7f, 0.6f, 0.5f, 120.0f };
+    set_f16x4(&c.radii, 0x4000u, 0x3C00u, 0x3800u, 0x3400u);        // 2, 1, 0.5, 0.25
+    set_f16x4(&c.border, 0x4200u, 0x4000u, 0x3C00u, 0x3800u);       // 3, 2, 1, 0.5
+    set_f16x4(&c.fill, 0x4000u, 0x3C00u, 0x3800u, 0x3C00u);         // 2, 1, 0.5, 1
+    set_f16x4(&c.second_ink, 0x5140u, 0x52A0u, 0x4F80u, 0x4900u);   // 42, 53, 30, 10
+    set_f16x4(&c.shadow, 0x3400u, 0x3800u, 0x3C00u, 0x0000u);       // 0.25, 0.5, 1, 0
+    return c;
+}
+
+static QuadInst make_page_quad(bool overlay, uint32_t band, float x, float y, float w, float h) {
+    QuadInst q;
+    memset(&q, 0, sizeof(q));
+    q.kind = UI_KIND_PAGE_GATHER;
+    q.flags = (overlay ? UI_FLAG_OVERLAY : 0u) | ((band & 0xFFu) << UI_FLAG_DRAW_BAND_SHIFT);
+    q.rect = (blood_f32x4){ x, y, w, h };
+    return q;
+}
+
+static int test_pagefx_parsing(void) {
+    VkQuadGpu dst[4];
+    uint32_t counts[BLOOD_VK_TEXT_BUCKETS] = {0};
+    CardMarkers markers = {0};
+    VkGatherItem items[4];
+    uint32_t gn = 0u;
+    uint8_t gbands[BLOOD_VK_TEXT_BUCKETS] = {0};
+    QuadInst q[3] = {
+        make_band_quad(0u, false),
+        make_page_params(11.0f, 22.0f, 333.0f, 444.0f, false, 1u),
+        make_page_quad(false, 1u, 0.0f, 0.0f, 64.0f, 64.0f),
+    };
+    uint32_t n = vk_unpack_quads_ex(dst, q, 3u, NULL, 0u, counts, &markers,
+        NULL, 0u, NULL, NULL, NULL, items, 4u, &gn, gbands);
+    CHECK(n == 2u);
+    CHECK(dst[0].meta[0] == 0u && dst[1].meta[0] == UI_KIND_PAGE_GATHER);
+    CHECK(dst[1].pad[0] == 1u && gn == 1u && items[0].quad == 1u);
+    CHECK(counts[0] == 1u && counts[1] == 1u);
+    CHECK(gbands[1] == 1u && gbands[0] == 0u);
+    CHECK(items[0].p[0][0] == 11.0f && items[0].p[0][1] == 22.0f &&
+          items[0].p[0][2] == 333.0f && items[0].p[0][3] == 444.0f);
+    CHECK(items[0].p[1][0] == 0.7f && items[0].p[1][1] == 0.6f &&
+          items[0].p[1][2] == 0.5f && items[0].p[1][3] == 120.0f);
+    CHECK(items[0].p[2][0] == 2.0f && items[0].p[2][1] == 1.0f &&
+          items[0].p[2][2] == 0.5f && items[0].p[2][3] == 0.25f);
+    CHECK(items[0].p[3][0] == 3.0f && items[0].p[3][1] == 2.0f &&
+          items[0].p[3][2] == 1.0f && items[0].p[3][3] == 0.5f);
+    CHECK(items[0].p[4][0] == 2.0f && items[0].p[4][1] == 1.0f &&
+          items[0].p[4][2] == 0.5f && items[0].p[4][3] == 1.0f);
+    CHECK(items[0].p[5][0] == 42.0f && items[0].p[5][1] == 53.0f &&
+          items[0].p[5][2] == 30.0f && items[0].p[5][3] == 10.0f);
+    CHECK(items[0].p[6][0] == 0.25f && items[0].p[6][1] == 0.5f && items[0].p[6][2] == 1.0f);
+
+    // A kind-10 quad without a kind-9 companion receives the Foundation defaults.
+    QuadInst lone = make_page_quad(true, 4u, 3.0f, 4.0f, 50.0f, 60.0f);
+    memset(items, 0, sizeof(items));
+    memset(counts, 0, sizeof(counts));
+    memset(gbands, 0, sizeof(gbands));
+    gn = 0u;
+    n = vk_unpack_quads_ex(dst, &lone, 1u, NULL, 0u, counts, &markers,
+        NULL, 0u, NULL, NULL, NULL, items, 4u, &gn, gbands);
+    CHECK(n == 1u && dst[0].meta[0] == UI_KIND_PAGE_GATHER && dst[0].pad[0] == 1u);
+    CHECK(gn == 1u && items[0].quad == 0u);
+    CHECK(items[0].p[0][0] == 0.0f && items[0].p[0][1] == 0.0f &&
+          items[0].p[0][2] == 420.0f && items[0].p[0][3] == 483.0f);
+    CHECK(items[0].p[1][0] == 1.0f && items[0].p[1][1] == 0.0f && items[0].p[1][3] == 0.0f);
+    CHECK(fabsf(items[0].p[2][0] - 45.63921f) < 0.05f && items[0].p[2][2] == 0.16f &&
+          items[0].p[2][3] == 0.45f);
+    CHECK(items[0].p[3][0] == 40.0f && items[0].p[3][1] == 22.0f &&
+          items[0].p[3][2] == 8.0f && items[0].p[3][3] == 14.0f);
+    CHECK(items[0].p[4][0] == 2.0f && items[0].p[4][2] == 14.0f && items[0].p[4][3] == 0.0f);
+    CHECK(counts[256u + 4u] == 1u && gbands[256u + 4u] == 1u && gbands[4] == 0u);
+    return 0;
+}
+
+static int test_pagefx_pipeline(void) {
+    gstub_reset();
+    BloodAndroidRenderer r;
+    glass_init_renderer(&r);
+    g_create_render_pass_calls = 0;
+    g_create_shader_module_calls = 0;
+    g_destroy_shader_module_calls = 0;
+    g_create_graphics_pipelines_calls = 0;
+    g_destroy_pipeline_calls = 0;
+    CHECK(vk_pagefx_ensure_pipeline(&r));
+    CHECK(r.pagefx.pipeline_ready);
+    CHECK(g_create_render_pass_calls == 2); // scene load pass + mip pass
+    CHECK(g_create_shader_module_calls == 4 && g_destroy_shader_module_calls == 4);
+    CHECK(g_create_graphics_pipelines_calls == 2 && g_gstub_pipelines == 2);
+    CHECK(r.scene_load_pass != VK_NULL_HANDLE && r.scene.fb_load != VK_NULL_HANDLE);
+    CHECK(r.pagefx.gather_pipeline != VK_NULL_HANDLE && r.pagefx.mip_pipeline != VK_NULL_HANDLE &&
+          r.pagefx.gather_pipeline != r.pagefx.mip_pipeline);
+    CHECK(r.pagefx.gather_layout != r.pagefx.mip_layout);
+    CHECK(g_gstub_gp_pass[0] == r.render_pass && g_gstub_gp_layout[0] == r.pagefx.gather_layout);
+    CHECK(g_gstub_gp_attr_count[0] == 0u && g_gstub_gp_blend[0] == VK_TRUE);
+    CHECK(g_gstub_gp_pass[1] == r.pagefx.mip_pass && g_gstub_gp_layout[1] == r.pagefx.mip_layout);
+    CHECK(g_gstub_gp_attr_count[1] == 0u && g_gstub_gp_blend[1] == VK_FALSE);
+    CHECK(g_gstub_layouts == 2);
+    CHECK(g_gstub_layout_pc_size[0] == sizeof(VkGatherPushConstants));
+    CHECK(g_gstub_layout_pc_size[1] == sizeof(VkMipPushConstants));
+    CHECK(g_gstub_dsls == 2 && g_gstub_dsl_bindings[0] == 6u && g_gstub_dsl_bindings[1] == 1u);
+    for (uint32_t i = 0u; i < 6u; i++) {
+        CHECK(g_gstub_dsl_binding_num[0][i] == i);
+        CHECK(g_gstub_dsl_binding_type[0][i] == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        CHECK(g_gstub_dsl_binding_stage[0][i] == VK_SHADER_STAGE_FRAGMENT_BIT);
+    }
+    CHECK(g_gstub_dsl_binding_num[1][0] == 0u &&
+          g_gstub_dsl_binding_type[1][0] == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+          g_gstub_dsl_binding_stage[1][0] == VK_SHADER_STAGE_FRAGMENT_BIT);
+    CHECK(g_gstub_pool_max_sets == 6u && g_gstub_pool_desc_count == 11u && g_gstub_pool_desc_count2 == 0u);
+    CHECK(g_gstub_alloc_sets == 6);
+    CHECK(r.pagefx.gather_set != VK_NULL_HANDLE);
+    for (uint32_t i = 0u; i < UI_PAGE_GATHER_MIPS; i++) {
+        CHECK(r.pagefx.mip_sets[i] != VK_NULL_HANDLE && r.pagefx.mip_sets[i] != r.pagefx.gather_set);
+    }
+    CHECK(g_gstub_samplers == 1 && g_gstub_fbs == 1); // scene load framebuffer
+    CHECK(vk_pagefx_ensure_pipeline(&r));
+    CHECK(g_create_graphics_pipelines_calls == 2 && g_create_render_pass_calls == 2);
+
+    CHECK(vk_pagefx_ensure_textures(&r));
+    CHECK(r.pagefx.textures_ready && r.pagefx.capture_size.width == 64u &&
+          r.pagefx.capture_size.height == 64u);
+    CHECK(g_gstub_images == 6 && g_gstub_views == 6 && g_gstub_fbs == 6);
+    CHECK(g_gstub_image_log[0].usage == (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+    CHECK(g_gstub_image_log[0].format == r.view_format &&
+          g_gstub_image_log[0].extent.width == 64u && g_gstub_image_log[0].extent.height == 64u);
+    const uint32_t mip_w[5] = { 32u, 16u, 8u, 4u, 2u };
+    for (int i = 0; i < 5; i++) {
+        CHECK(g_gstub_image_log[i + 1].usage == (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+        CHECK(g_gstub_image_log[i + 1].extent.width == mip_w[i] &&
+              g_gstub_image_log[i + 1].extent.height == mip_w[i]);
+        CHECK(g_gstub_image_log[i + 1].format == r.view_format);
+        CHECK(r.pagefx.mip_size[i].width == mip_w[i] && r.pagefx.mip_size[i].height == mip_w[i]);
+    }
+    CHECK(g_gstub_update_calls == 1 && g_gstub_update_writes == 11);
+    for (int i = 0; i < 11; i++) {
+        CHECK(g_gstub_last_writes[i].descriptorCount == 1u);
+        CHECK(g_gstub_last_writes[i].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        CHECK(g_gstub_last_writes[i].pImageInfo != NULL &&
+              g_gstub_last_writes[i].pImageInfo->sampler != VK_NULL_HANDLE &&
+              g_gstub_last_writes[i].pImageInfo->imageView != VK_NULL_HANDLE);
+    }
+    for (uint32_t i = 0u; i < 6u; i++) {
+        CHECK(g_gstub_last_writes[i].dstSet == r.pagefx.gather_set &&
+              g_gstub_last_writes[i].dstBinding == i);
+    }
+    for (uint32_t i = 0u; i < UI_PAGE_GATHER_MIPS; i++) {
+        CHECK(g_gstub_last_writes[6u + i].dstSet == r.pagefx.mip_sets[i] &&
+              g_gstub_last_writes[6u + i].dstBinding == 0u);
+        CHECK(g_gstub_last_writes[6u + i].pImageInfo->imageView ==
+              g_gstub_last_writes[i].pImageInfo->imageView);
+    }
+    CHECK(vk_pagefx_ensure_textures(&r));
+    CHECK(g_gstub_images == 6 && g_gstub_update_calls == 1);
+
+    r.extent = (VkExtent2D){ 96u, 48u };
+    r.scene.size = r.extent;
+    CHECK(vk_pagefx_ensure_textures(&r));
+    CHECK(r.pagefx.capture_size.width == 96u && r.pagefx.capture_size.height == 48u);
+    const uint32_t mw[5] = { 48u, 24u, 12u, 6u, 3u };
+    const uint32_t mh[5] = { 24u, 12u, 6u, 3u, 2u };
+    for (int i = 0; i < 5; i++) {
+        CHECK(g_gstub_image_log[7 + i].extent.width == mw[i] &&
+              g_gstub_image_log[7 + i].extent.height == mh[i]);
+    }
+    CHECK(g_gstub_destroy_images == 6 && g_gstub_destroy_views == 6 && g_gstub_destroy_fbs == 5);
+    CHECK(g_gstub_images == 12 && g_gstub_update_calls == 2 && g_gstub_update_writes == 11);
+    vk_pagefx_destroy(&r);
+    CHECK(!r.pagefx.pipeline_ready && !r.pagefx.textures_ready);
+    CHECK(r.pagefx.gather_pipeline == VK_NULL_HANDLE && r.pagefx.mip_pipeline == VK_NULL_HANDLE &&
+          r.pagefx.mip_pass == VK_NULL_HANDLE && r.pagefx.capture_image == VK_NULL_HANDLE &&
+          r.pagefx.gather_set == VK_NULL_HANDLE && r.pagefx.mip_sets[0] == VK_NULL_HANDLE);
+    CHECK(g_destroy_pipeline_calls >= 2);
+
+    // Unsupported format: clean fallback with no partial pass or pipeline.
+    gstub_reset();
+    BloodAndroidRenderer r2;
+    glass_init_renderer(&r2);
+    r2.vk.GetPhysicalDeviceFormatProperties = gstub_format_none;
+    g_create_render_pass_calls = 0;
+    g_create_graphics_pipelines_calls = 0;
+    CHECK(!vk_pagefx_ensure_pipeline(&r2));
+    CHECK(!r2.pagefx.pipeline_ready && r2.scene_load_pass == VK_NULL_HANDLE &&
+          r2.pagefx.mip_pass == VK_NULL_HANDLE);
+    CHECK(g_create_render_pass_calls == 0 && g_create_graphics_pipelines_calls == 0);
+    return 0;
+}
+
+static int test_pagefx_frame(void) {
+    // Gather-only band: full-target capture, five mip passes, gather draw, later normal quads.
+    gstub_reset();
+    BloodAndroidRenderer r;
+    glass_init_renderer(&r);
+    glass_reset_frame_logs();
+    memset(g_vb_storage, 0, sizeof(g_vb_storage));
+    QuadInst q[4] = {
+        make_band_quad(0u, false),
+        make_page_params(11.0f, 22.0f, 333.0f, 444.0f, false, 1u),
+        make_page_quad(false, 1u, 0.0f, 0.0f, 64.0f, 64.0f),
+        make_band_quad(1u, false),
+    };
+    CHECK(blood_vk_present(&r, q, 4u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(r.dropped_frames == 0u && !r.device_lost);
+    CHECK(r.pagefx.pipeline_ready && r.pagefx.textures_ready && !r.glass.pipeline_ready);
+    CHECK(g_cmd_copy_image_calls == 2);
+    CHECK(g_copy_log_dst[0] == r.pagefx.capture_image);
+    CHECK(g_copy_log_extent[0].width == 64u && g_copy_log_extent[0].height == 64u);
+    CHECK(g_copy_log_dst[1] == g_swap_images[0]);
+    CHECK(g_gather_push_calls == 1 && g_last_gather_pc.viewport_dp[0] == 64.0f &&
+          g_last_gather_pc.viewport_dp[1] == 64.0f && g_last_gather_pc.dpr == 1.0f &&
+          g_last_gather_pc.flags == 0u);
+    CHECK(g_last_gather_pc.p[0][0] == 11.0f && g_last_gather_pc.p[0][1] == 22.0f &&
+          g_last_gather_pc.p[0][2] == 333.0f && g_last_gather_pc.p[0][3] == 444.0f);
+    CHECK(g_last_gather_pc.p[1][1] == 0.6f && g_last_gather_pc.p[2][0] == 2.0f);
+    CHECK(g_glass_push_calls == 0);
+    int mip_pushes = 0;
+    for (int i = 0; i < g_push_log_count; i++) {
+        if (g_push_log_layout[i] == r.pagefx.mip_layout) {
+            CHECK(g_push_log_size[i] == sizeof(VkMipPushConstants) &&
+                  g_push_log_stages[i] == VK_SHADER_STAGE_FRAGMENT_BIT);
+            mip_pushes++;
+        }
+    }
+    CHECK(mip_pushes == 5);
+    int gather_binds = 0, mip_binds = 0, quad_binds = 0;
+    for (int i = 0; i < g_bound_log_count; i++) {
+        if (g_bound_log[i] == r.pagefx.gather_pipeline) gather_binds++;
+        else if (g_bound_log[i] == r.pagefx.mip_pipeline) mip_binds++;
+        else if (g_bound_log[i] == r.pipeline) quad_binds++;
+    }
+    CHECK(gather_binds == 1 && mip_binds == 5 && quad_binds == 2);
+    int gather_desc_binds = 0;
+    for (int i = 0; i < g_desc_log_count; i++) {
+        if (g_desc_log_layout[i] != r.pagefx.gather_layout) continue;
+        gather_desc_binds++;
+        CHECK(g_desc_log_sets[i] == r.pagefx.gather_set && g_desc_log_dyn_count[i] == 0u);
+    }
+    CHECK(gather_desc_binds == 1);
+    CHECK(g_rp_count == 7u);
+    const uint32_t want_area[7] = { 64u, 32u, 16u, 8u, 4u, 2u, 64u };
+    for (int i = 0; i < 7; i++) CHECK(g_rp_areas[i].width == want_area[i] && g_rp_areas[i].height == want_area[i]);
+    CHECK(g_draw_log_count == 8);
+    CHECK(g_draw_log_vertices[0] == 6u && g_draw_log_vertices[1] == 3u &&
+          g_draw_log_vertices[2] == 3u && g_draw_log_vertices[3] == 3u &&
+          g_draw_log_vertices[4] == 3u && g_draw_log_vertices[5] == 3u &&
+          g_draw_log_vertices[6] == 3u && g_draw_log_vertices[7] == 6u);
+    free(r.quad_scratch);
+    free(r.glass_scratch);
+    free(r.gather_scratch);
+    free(r.text_clip_scratch);
+    free(r.text_byte_scratch);
+    free(r.text_run_scratch);
+    vk_pagefx_destroy(&r);
+
+    // Same band holding real glass and page gather: both pipelines capture from their own
+    // snapshot before drawing and draw in band order without clobbering the other.
+    gstub_reset();
+    BloodAndroidRenderer r2;
+    glass_init_renderer(&r2);
+    glass_reset_frame_logs();
+    memset(g_vb_storage, 0, sizeof(g_vb_storage));
+    QuadInst q2[5] = {
+        make_band_quad(0u, false),
+        make_glass_companion(5.0f, 20.0f, false, 1u),
+        make_glass_quad(false, 1u, true),
+        make_page_params(11.0f, 22.0f, 333.0f, 444.0f, false, 1u),
+        make_page_quad(false, 1u, 0.0f, 0.0f, 64.0f, 64.0f),
+    };
+    CHECK(blood_vk_present(&r2, q2, 5u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(r2.dropped_frames == 0u && !r2.device_lost);
+    CHECK(r2.glass.pipeline_ready && r2.glass.textures_ready);
+    CHECK(r2.pagefx.pipeline_ready && r2.pagefx.textures_ready);
+    CHECK(g_cmd_copy_image_calls == 3);
+    CHECK(g_copy_log_dst[0] == r2.glass.capture_image);
+    CHECK(g_copy_log_dst[1] == r2.pagefx.capture_image);
+    CHECK(g_copy_log_dst[2] == g_swap_images[0]);
+    CHECK(g_glass_push_calls == 1 && g_gather_push_calls == 1);
+    int glass_draws = 0, gather_draws = 0, mip_draws = 0;
+    for (int i = 0; i < g_bound_log_count; i++) {
+        if (g_bound_log[i] == r2.glass.glass_pipeline) glass_draws++;
+        else if (g_bound_log[i] == r2.pagefx.gather_pipeline) gather_draws++;
+        else if (g_bound_log[i] == r2.pagefx.mip_pipeline) mip_draws++;
+    }
+    CHECK(glass_draws == 1 && gather_draws == 1 && mip_draws == 5);
+    int glass_binds = 0, gather_binds2 = 0;
+    for (int i = 0; i < g_desc_log_count; i++) {
+        if (g_desc_log_layout[i] == r2.glass.glass_layout) glass_binds++;
+        if (g_desc_log_layout[i] == r2.pagefx.gather_layout) gather_binds2++;
+    }
+    CHECK(glass_binds == 1 && gather_binds2 == 1);
+    free(r2.quad_scratch);
+    free(r2.glass_scratch);
+    free(r2.gather_scratch);
+    free(r2.text_clip_scratch);
+    free(r2.text_byte_scratch);
+    free(r2.text_run_scratch);
+    vk_glass_destroy(&r2);
+    vk_pagefx_destroy(&r2);
+    return 0;
+}
+
+static int test_pagefx_helpers(void) {
+    VkQuadGpu gv[1];
+    memset(gv, 0, sizeof(gv));
+    VkGlassItem gi[1];
+    memset(gi, 0, sizeof(gi));
+    VkDraws dr;
+    memset(&dr, 0, sizeof(dr));
+    gv[0].rect[0] = 100.0f; gv[0].rect[1] = 200.0f; gv[0].rect[2] = 120.0f; gv[0].rect[3] = 40.0f;
+    gv[0].meta[1] = 3u << UI_FLAG_DRAW_BAND_SHIFT;
+    gi[0].quad = 0u;
+    gi[0].opt[0][0] = 5.0f; gi[0].opt[0][1] = 20.0f;
+    dr.glass = gi;
+    dr.glass_count = 1u;
+    VkExtent2D ext = { 1200u, 2400u };
+    VkRect2D reg;
+    CHECK(vk_band_glass_region(gv, &dr, 3u, 3.0f, 400.0f, 800.0f, 0u, ext, &reg));
+    CHECK(reg.offset.x == 246 && reg.offset.y == 546 && reg.extent.width == 468u && reg.extent.height == 228u);
+    dr.gather_band[3] = 1u;
+    CHECK(vk_band_glass_region(gv, &dr, 3u, 3.0f, 400.0f, 800.0f, 0u, ext, &reg));
+    CHECK(reg.offset.x == 0 && reg.offset.y == 0 && reg.extent.width == 1200u && reg.extent.height == 2400u);
+    dr.gather_band[3] = 0u;
+    dr.gather_band[4] = 1u;
+    CHECK(vk_band_glass_region(gv, &dr, 3u, 3.0f, 400.0f, 800.0f, 0u, ext, &reg));
+    CHECK(reg.extent.width == 468u && reg.extent.height == 228u);
+    return 0;
+}
+
+static int test_pagefx(void) {
+    if (test_pagefx_parsing()) return 1;
+    if (test_pagefx_helpers()) return 1;
+    if (test_pagefx_pipeline()) return 1;
+    if (test_pagefx_frame()) return 1;
     return 0;
 }
 
@@ -6665,6 +7033,7 @@ int main(void) {
     if (test_card_pixel_snap()) return 1;
     if (run_renderer_tests()) return 1;
     if (test_glass()) return 1;
+    if (test_pagefx()) return 1;
     return run_scene_tests();
 }
 

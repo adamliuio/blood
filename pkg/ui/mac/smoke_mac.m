@@ -406,7 +406,7 @@ static bool verify_shader_startup(void) {
     // Replaying the last submission with the source-compiled shader must match
     // the embedded library. Then an actual edit must change the replay.
     ok = ok && ui_metal_reload_shaders_from_source(m, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, sizeof(diag)) &&
-        ui_metal_test_pipeline_count(m) == 10 &&
+        ui_metal_test_pipeline_count(m) == 12 &&
         ui_metal_read_pixels(m, &after[0][0][0], sizeof(after)) == sizeof(after) &&
         memcmp(before, after, sizeof(before)) == 0;
     NSString *green = [NSString stringWithFormat:@"#define quad_fs old_quad_fs\n%s\n#undef quad_fs\n"
@@ -750,6 +750,122 @@ static bool verify_glass_shapes(void) {
                 if (dout > dOutside) dOutside = dout;
             }
             ok = ok && dCenter >= 16 && dOutside <= 2;
+        }
+    }
+    ui_metal_destroy(m);
+    return ok;
+}
+
+// Foundation page gather (QUAD_PAGE_PARAMS kind 9 + QUAD_PAGE_GATHER kind 10): a band-1 gather
+// warps/leans the band-0 page inside its reach, leaves pixels outside the reach byte-identical,
+// and zeroed companion lanes match the no-quad render pixel-for-pixel. A fullscreen kind-10 band
+// snapshots the full target: with a bright stripe near the right edge inside the reach, the
+// outward crest at x=200 samples the stripe at x=222 and lights up where the raw page is dark.
+static bool verify_page_gather(void) {
+    enum { PW = 240, PH = 160 };
+    UiMetal *m = ui_metal_create(NULL, PW, PH, 1.0f, true);
+    if (!m) return false;
+    static uint8_t raw[PH][PW][4], gathered[PH][PW][4], zeroed[PH][PW][4];
+    memset(raw, 0, sizeof(raw));
+    QuadInst q[48];
+    memset(q, 0, sizeof(q));
+    uint32_t qn = 0u;
+    q[qn] = quad(0, 0, PW, PH, 0.02f, 0.02f, 0.02f);
+    q[qn].radii = (blood_f16x4){ 0, 0, 0, 0 };
+    qn++;
+    for (uint32_t k = 0u; k < 12u; k++) {
+        QuadInst bar = quad((float)(k * 20u), 0, 10, PH, 0.95f, 0.25f, 0.75f);
+        bar.radii = (blood_f16x4){ 0, 0, 0, 0 };
+        bar.fill = (blood_f16x4){ (k & 1u) ? 0.95f : 0.15f, (k & 1u) ? 0.85f : 0.25f, (k & 1u) ? 0.25f : 0.95f, 1.0f };
+        q[qn++] = bar;
+    }
+    bool ok = ui_metal_render(m, q, qn, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+        ui_metal_read_pixels(m, &raw[0][0][0], sizeof(raw)) == sizeof(raw);
+
+    const float ox = 120.0f, oy = 80.0f, span = 100.0f, reach = 90.0f;
+    uint32_t band1 = 1u << 8u;
+    QuadInst *params = &q[qn++];
+    *params = (QuadInst){0};
+    params->kind = 9u;
+    params->flags = band1;
+    params->rect = (blood_f32x4){ ox, oy, span, reach };
+    params->clip = (blood_f32x4){ 1.0f, 0.8f, 0.6f, 30.0f };
+    params->radii = (blood_f16x4){ 30.0f, 0.6f, 0.16f, 0.45f };
+    params->border = (blood_f16x4){ 40.0f, 22.0f, 8.0f, 14.0f };
+    params->fill = (blood_f16x4){ 2.0f, 0.0f, 14.0f, 0.0f };
+    QuadInst *drawq = &q[qn++];
+    *drawq = (QuadInst){0};
+    drawq->kind = 10u;
+    drawq->flags = band1;
+    drawq->rect = (blood_f32x4){ 0, 0, (float)PW, (float)PH };
+    if (ok) {
+        ok = ui_metal_render(m, q, qn, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+            ui_metal_read_pixels(m, &gathered[0][0][0], sizeof(gathered)) == sizeof(gathered);
+    }
+    uint32_t inside_diff = 0u, outside_px = 0u, max_diff = 0u;
+    if (ok) {
+        for (uint32_t y = 0u; y < PH; y++) {
+            for (uint32_t x = 0u; x < PW; x++) {
+                float dx = (float)x + 0.5f - ox, dy = (float)y + 0.5f - oy;
+                float dist = sqrtf(dx * dx + dy * dy);
+                const uint8_t *a = raw[y][x];
+                const uint8_t *b = gathered[y][x];
+                if (dist > reach) {
+                    outside_px++;
+                    if (memcmp(a, b, 4) != 0) ok = false;
+                } else {
+                    uint32_t d = 0u;
+                    for (int c = 0; c < 3; c++) {
+                        int dv = abs((int)a[c] - (int)b[c]);
+                        if ((uint32_t)dv > d) d = (uint32_t)dv;
+                    }
+                    if (d > 2u) inside_diff++;
+                    if (d > max_diff) max_diff = d;
+                }
+            }
+        }
+        if (!(inside_diff >= 200u && max_diff >= 16u && outside_px >= 100u)) ok = false;
+    }
+    // Zeroed companion lanes must render exactly like no page quad at all.
+    if (ok) {
+        memset(params, 0, sizeof(*params));
+        params->kind = 9u;
+        params->flags = band1;
+        ok = ui_metal_render(m, q, qn, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+            ui_metal_read_pixels(m, &zeroed[0][0][0], sizeof(zeroed)) == sizeof(zeroed) &&
+            memcmp(raw, zeroed, sizeof(raw)) == 0;
+    }
+    // Fullscreen kind-10 band captures the whole target: a bright stripe near the right edge
+    // inside the reach appears at x=200 where the outward crest samples x=222.
+    if (ok) {
+        static uint8_t raw2[PH][PW][4], gathered2[PH][PW][4];
+        memset(raw2, 0, sizeof(raw2));
+        QuadInst s[4];
+        memset(s, 0, sizeof(s));
+        s[0] = quad(0, 0, PW, PH, 0.02f, 0.02f, 0.02f);
+        s[0].radii = (blood_f16x4){ 0, 0, 0, 0 };
+        s[1] = quad(220, 0, 4, PH, 1.0f, 1.0f, 1.0f);
+        s[1].radii = (blood_f16x4){ 0, 0, 0, 0 };
+        ok = ui_metal_render(m, s, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+            ui_metal_read_pixels(m, &raw2[0][0][0], sizeof(raw2)) == sizeof(raw2);
+        s[2] = (QuadInst){0};
+        s[2].kind = 9u;
+        s[2].flags = band1;
+        s[2].rect = (blood_f32x4){ 140.0f, 80.0f, 100.0f, 160.0f };
+        s[2].clip = (blood_f32x4){ 1.0f, 0.0f, 0.0f, 60.0f };
+        s[2].radii = (blood_f16x4){ 20.0f, 1.0f, 0.16f, 0.45f };
+        s[2].border = (blood_f16x4){ 40.0f, -22.0f, 0.0f, 0.0f };
+        s[2].fill = (blood_f16x4){ 0.0f, 0.0f, 14.0f, 0.0f };
+        s[3] = (QuadInst){0};
+        s[3].kind = 10u;
+        s[3].flags = band1;
+        s[3].rect = (blood_f32x4){ 0, 0, (float)PW, (float)PH };
+        ok = ok && ui_metal_render(m, s, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+            ui_metal_read_pixels(m, &gathered2[0][0][0], sizeof(gathered2)) == sizeof(gathered2);
+        if (ok) {
+            int raw_r = raw2[80][200][2];
+            int gat_r = gathered2[80][200][2];
+            ok = raw_r < 40 && gat_r > 180;
         }
     }
     ui_metal_destroy(m);
@@ -5849,6 +5965,8 @@ int main(int argc, char **argv) {
             printf("glass_indicator=%s\n", glass_ind ? "ok" : "FAILED");
             bool glass_shapes = verify_glass_shapes();
             printf("glass_shapes=%s\n", glass_shapes ? "ok" : "FAILED");
+            bool page_gather = verify_page_gather();
+            printf("page_gather=%s\n", page_gather ? "ok" : "FAILED");
             bool growth = verify_instance_growth();
             bool system_mono = verify_system_mono();
             printf("metallib_reload=%s instance_growth=%s system_mono=%s\n", shaders ? "ok" : "FAILED", growth ? "ok" : "FAILED", system_mono ? "ok" : "FAILED");
@@ -5877,7 +5995,7 @@ int main(int argc, char **argv) {
                    glyph_budget ? "ok" : "FAILED", icon_wake ? "ok" : "FAILED",
                    ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
-            return shaders && glass && glass_ind && glass_shapes && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
+            return shaders && glass && glass_ind && glass_shapes && page_gather && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
         }
     }
 #endif

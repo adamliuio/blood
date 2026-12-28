@@ -1423,8 +1423,8 @@ test "Style.with_* chains preserve base immutability, Insets.unset, literal equa
     assert san_nan.hover_opacity == .Some(0.0) && san_nan.pressed_opacity == .Some(0.0)
     assert v.style(ui.Style {}).is_none()
     // 456 + 112 bytes of inline `glass_optics` + 4 bytes of `glass_group` + 124 bytes of
-    // inline `glass_shapes`.
-    assert std.mem.size_of<ui.Style>() == 696u64 && std.mem.size_of<ui.StyleId>() == 4u64
+    // inline `glass_shapes` + 104 bytes of inline `page_gather`.
+    assert std.mem.size_of<ui.Style>() == 800u64 && std.mem.size_of<ui.StyleId>() == 4u64
 }
 
 test "OpacityWindow maps presence opacity, guards degenerate bounds, and interns distinct StyleIds" {

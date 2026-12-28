@@ -150,8 +150,8 @@ priv fn find_rot_marker(fb: ui.engine.FrameBuffers) -> Option<(f32, f32)> {
     .None
 }
 
-test "Android routes group_opacity subtrees through ROT card marker and keeps Style at 696 bytes" {
-    assert std.mem.size_of<ui.Style>() == 696u64
+test "Android routes group_opacity subtrees through ROT card marker and keeps Style at 800 bytes" {
+    assert std.mem.size_of<ui.Style>() == 800u64
     let app = DummyApp { clicks: 0u64 }
     let s = ui.android.Surface.new<DummyMsg>(32u64, .Light)
     s.inner.window.input_with(mut app, .Resize { width: 240.0, height: 240.0 }, group_opacity_draw, dummy_app_on)
@@ -273,7 +273,7 @@ priv fn unpack_marker_key(q: ui.engine.QuadInst) -> u64 {
 }
 
 test "Android supports 4 disjoint card slots with 5th-slot, nested, and non-finite anchor fallbacks" {
-    assert std.mem.size_of<ui.Style>() == 696u64
+    assert std.mem.size_of<ui.Style>() == 800u64
     let app = DummyApp { clicks: 0u64 }
     let s = ui.android.Surface.new<DummyMsg>(64u64, .Light)
     s.inner.window.input_with(mut app, .Resize { width: 240.0, height: 320.0 }, multi_card_draw, dummy_app_on)
@@ -3234,7 +3234,7 @@ priv fn padded_reader_draw(_s: DummyApp, mut v: ui.View<DummyMsg>) {
 }
 
 test "Android reader subtracts Style.pad only for Text nodes" {
-    assert std.mem.size_of<ui.Style>() == 696u64
+    assert std.mem.size_of<ui.Style>() == 800u64
     let s = ui.android.Surface.new<DummyMsg>(32u64, .Dark)
     let app = DummyApp {}
     let shell = ui.FakeShell {}
@@ -3299,7 +3299,7 @@ test "Android reader subtracts Style.pad only for Text nodes" {
 }
 
 test "Android editor encodes hide_paint at bit 22 without shifting header or top_inset" {
-    assert std.mem.size_of<ui.Style>() == 696u64
+    assert std.mem.size_of<ui.Style>() == 800u64
     let hide_bit = 0x00400000u32
 
     // Single-line field: default leaves bit 22 clear; hide_paint sets bit 22 and keeps clip and 96-byte header.
@@ -3386,7 +3386,7 @@ impl ui.App<FieldPassMsg> for FieldPassApp {
 }
 
 test "editor tap constants, payload decode, and route ignore" {
-    assert std.mem.size_of<ui.Style>() == 696u64
+    assert std.mem.size_of<ui.Style>() == 800u64
     assert ui.android.EV_EDITOR_TAP == 271u32
     assert ui.android.EV_EDITOR_TAP == ui.android.EV_EDITOR_DISMISS + 1u32
     assert ui.android.EDITOR_TAP_LAST_VISIBLE_LINE == 1u32
@@ -3503,7 +3503,7 @@ test "editor tap constants, payload decode, and route ignore" {
 }
 
 test "Android editor encodes ime_follow at bit 21 after top_inset" {
-    assert std.mem.size_of<ui.Style>() == 696u64
+    assert std.mem.size_of<ui.Style>() == 800u64
     let follow_bit = 0x00200000u32
     assert ui.android.IME_FOLLOW_SCALE == 10000u32
 
@@ -3651,7 +3651,7 @@ test "Android editor encodes ime_follow at bit 21 after top_inset" {
 }
 
 test "Android editor encodes bg_rgb at bit 20 after top_inset and ime_follow" {
-    assert std.mem.size_of<ui.Style>() == 696u64
+    assert std.mem.size_of<ui.Style>() == 800u64
     let bg_bit = 0x00100000u32
 
     let s = ui.android.Surface.new<AndroidFieldMsg>(32u64, .Dark)

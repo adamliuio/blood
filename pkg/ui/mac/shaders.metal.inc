@@ -249,7 +249,7 @@ fragment QuadFOut quad_fs(
     constant float2 &target_px     [[buffer(4)]]
 ) {
     device const QuadInst &q = quads[in.iid];
-    if (q.kind == 6u || q.kind == 7u || q.kind == 8u) discard_fragment();
+    if (q.kind == 6u || q.kind == 7u || q.kind == 8u || q.kind == 9u || q.kind == 10u) discard_fragment();
     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
     float aa = 0.5f / max(u.scale, 1.0f);
     // Per-instance clip: bit 5 (UI_FLAG_CLIP_INDEX) selects clips[flags >> 16] (rounded);
@@ -1006,6 +1006,151 @@ fragment float4 fs_blur(
         acc += (src.sample(s, in.uv + o) + src.sample(s, in.uv - o)) * BLUR_WEIGHTS[i];
     }
     return acc;
+}
+
+// Page-gather mip downsample: one fullscreen triangle writes a half-resolution level as the
+// average of four bilinear taps at the source texel centers of the 2x2 block (odd dimensions
+// clamp at the edge). Mirrors Foundation's 2x box downsample of the page snapshot.
+fragment float4 fs_mip(
+    FullscreenVOut in            [[stage_in]],
+    texture2d<float> src         [[texture(0)]],
+    constant float2 &texel       [[buffer(0)]]
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 o = texel * 0.5f;
+    float4 c = src.sample(s, in.uv + float2(-o.x, -o.y))
+             + src.sample(s, in.uv + float2( o.x, -o.y))
+             + src.sample(s, in.uv + float2(-o.x,  o.y))
+             + src.sample(s, in.uv + float2( o.x,  o.y));
+    return c * 0.25f;
+}
+
+// ---- Foundation page gather / ripple (Toast arrival) ----------------
+// Port of Foundation's liquid_glass_widgets shaders/glass_gather.frag (MIT, Noman Ijaz) and
+// glass_gather_field.dart. The six page textures are the full-resolution capture (level 0) plus
+// five half-resolution mip levels, sampled trilinearly by gather_page(); gather_soft_page() reads
+// them in a 16-tap golden-angle spiral at the mip level that fits the tap radius. The output is
+// premultiplied over the live page and only shows where the picture differs from it.
+struct GatherUniforms {
+    float4 rect;     // origin.x, origin.y, span, reach (logical pt)
+    float4 clip;     // displacement scale, gather, haze, front
+    float4 radii;    // crest half width, ring, pull (lean.x), falloff (lean.y)
+    float4 wave;     // blur haze, crest, trough, wake (logical pt)
+    float4 fill;     // chromatic split, keep corner radius, keep softness, keep enabled
+    float4 keep;     // kept rect centre xy and half size zw (logical pt)
+    float4 shadow;   // mode, slot, 0, 0
+    float4 viewport; // logical viewport xy, device pixel ratio, 0
+};
+
+static inline float4 gather_page_level(
+    texture2d<float> t0, texture2d<float> t1, texture2d<float> t2,
+    texture2d<float> t3, texture2d<float> t4, texture2d<float> t5,
+    float2 p, float2 res, float level
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 uv = clamp(p / max(res, float2(1.0f)), float2(0.0f), float2(1.0f));
+    if (level < 0.5f) return t0.sample(s, uv);
+    if (level < 1.5f) return t1.sample(s, uv);
+    if (level < 2.5f) return t2.sample(s, uv);
+    if (level < 3.5f) return t3.sample(s, uv);
+    if (level < 4.5f) return t4.sample(s, uv);
+    return t5.sample(s, uv);
+}
+
+static inline float4 gather_page(
+    texture2d<float> t0, texture2d<float> t1, texture2d<float> t2,
+    texture2d<float> t3, texture2d<float> t4, texture2d<float> t5,
+    float2 p, float2 res, float lod
+) {
+    float l = clamp(lod, 0.0f, 5.0f);
+    float lo = floor(l);
+    float f = l - lo;
+    if (f < 0.02f) return gather_page_level(t0, t1, t2, t3, t4, t5, p, res, lo);
+    float4 a = gather_page_level(t0, t1, t2, t3, t4, t5, p, res, lo);
+    float4 b = gather_page_level(t0, t1, t2, t3, t4, t5, p, res, min(lo + 1.0f, 5.0f));
+    return mix(a, b, f);
+}
+
+static inline float4 gather_soft_page(
+    texture2d<float> t0, texture2d<float> t1, texture2d<float> t2,
+    texture2d<float> t3, texture2d<float> t4, texture2d<float> t5,
+    float2 p, float2 res, float r, float dpr
+) {
+    if (r < 0.4f) return gather_page(t0, t1, t2, t3, t4, t5, p, res, 0.0f);
+    float lod = max(0.0f, log2(r * dpr / 5.0f));
+    float4 acc = gather_page(t0, t1, t2, t3, t4, t5, p, res, lod);
+    for (int i = 1; i < 16; i++) {
+        float fi = float(i);
+        float a = fi * 2.39996f;
+        float2 off = float2(cos(a), sin(a)) * sqrt(fi / 16.0f) * r;
+        acc += gather_page(t0, t1, t2, t3, t4, t5, p + off, res, lod);
+    }
+    return acc / 16.0f;
+}
+
+fragment float4 fs_gather(
+    FullscreenVOut in            [[stage_in]],
+    constant GatherUniforms &g   [[buffer(0)]],
+    texture2d<float> page0       [[texture(0)]],
+    texture2d<float> page1       [[texture(1)]],
+    texture2d<float> page2       [[texture(2)]],
+    texture2d<float> page3       [[texture(3)]],
+    texture2d<float> page4       [[texture(4)]],
+    texture2d<float> page5       [[texture(5)]]
+) {
+    float2 res = max(g.viewport.xy, float2(1.0f));
+    float dpr = max(g.viewport.z, 1e-4f);
+    float span = max(g.rect.z, 0.001f);
+    float reach = g.rect.w;
+    // Disabled/zeroed companion (e.g. before the timeline starts or a zeroed record) draws nothing.
+    if (!(reach > 0.0f) || !(g.rect.z > 0.0f)) return float4(0.0f);
+
+    float2 px = in.uv * res;               // logical point (uv v=0 at top)
+    float2 d = px - g.rect.xy;
+    float dist = length(d);
+    float2 dir = dist > 0.001f ? d / dist : float2(0.0f);
+    // The field ends where nothing is moved any more: past it the page shows.
+    float within = 1.0f - smoothstep(0.6f * reach, reach, dist);
+
+    // Gather: read further out near the point, so the page there is drawn in towards it,
+    // softening in a ring around it.
+    float near = exp(-dist / max(g.radii.w * span, 0.001f));
+    float2 move = d * g.clip.y * g.radii.z * near;
+    float blur = g.clip.z * g.wave.x * g.clip.x * near * near
+               * smoothstep(48.0f, 48.0f + 0.22f * span, dist);
+
+    // The crest pushes the page on, the trough behind pulls back, a wake blurs just behind it.
+    float u = (dist - g.clip.w) / max(g.radii.x, 0.001f);
+    float crest = exp(-u * u);
+    float trough_arg = (u + 2.6f) / 1.4f;
+    float trough = exp(-trough_arg * trough_arg);
+    move -= dir * (crest * g.wave.y - trough * g.wave.z) * g.radii.y * g.clip.x;
+    float wake_arg = (u * 0.5f + 0.2f) / 0.9f;
+    blur += g.wave.w * g.clip.x * g.radii.y * exp(-wake_arg * wake_arg);
+
+    move *= within;
+    blur *= within;
+
+    // The picture shows only where it differs from the page under it.
+    float shown = smoothstep(0.2f, 1.2f, length(move) + blur);
+    if (g.fill.w > 0.5f && g.keep.z > 0.0f) {
+        float2 q = abs(px - g.keep.xy) - g.keep.zw + g.fill.y;
+        shown *= smoothstep(-0.5f - g.fill.z, 0.5f,
+            length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - g.fill.y);
+    }
+    if (shown <= 0.0f) return float4(0.0f);
+
+    float2 sp = px + move;
+    float4 col = gather_soft_page(page0, page1, page2, page3, page4, page5, sp, res, blur, dpr);
+
+    // A hairline of colour either side of the crest, as soft as the page there.
+    float split = crest * g.radii.y * g.fill.x * g.clip.x * within;
+    if (split > 0.3f) {
+        float lod = blur > 0.0f ? max(0.0f, log2(blur * dpr / 5.0f)) : 0.0f;
+        col.r = gather_page(page0, page1, page2, page3, page4, page5, sp + dir * split, res, lod).r;
+        col.b = gather_page(page0, page1, page2, page3, page4, page5, sp - dir * split, res, lod).b;
+    }
+    return float4(col.rgb * shown, shown);
 }
 
 struct FrostedVOut {

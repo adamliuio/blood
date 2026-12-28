@@ -486,6 +486,12 @@ pub struct Style {
     glass_shapes: Option<ui.GlassShapes> = Option.None
     /// Optional 2-stop linear gradient surface (`ui.QUAD_GRADIENT`).
     gradient: Option<ui.Gradient> = Option.None
+    /// Optional Foundation page-gather/ripple effect (`ui.PageGather`). On a box with a positive
+    /// rect the encoder opens a fresh draw band for the node, emits a `QUAD_PAGE_PARAMS` companion
+    /// followed by a `QUAD_PAGE_GATHER` quad (snapshotting the page content drawn before it), and
+    /// suppresses the node's normal fill. `origin` and the keep rect are node-relative. Needs no
+    /// `glass_optics` or glass material flag; `.None` keeps the node unchanged.
+    page_gather: Option<ui.PageGather> = Option.None
 }
 
 @budget(max_heap_allocs: 0)
