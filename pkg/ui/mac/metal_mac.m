@@ -6506,6 +6506,7 @@ static bool glass_capture_and_blur(
     id<MTLCommandBuffer> cb,
     id<MTLTexture> target_tex,
     id<MTLRenderPipelineState> blur_pso,
+    float blur_pt,
     id<MTLRenderCommandEncoder> *enc_io
 ) {
     if (!m || !cb || !target_tex || !blur_pso) return false;
@@ -6520,14 +6521,14 @@ static bool glass_capture_and_blur(
         sourceSize:MTLSizeMake(target_tex.width, target_tex.height, 1)
         toTexture:m->capture_tex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
-    float sx = 1.0f / (float)m->blur_w;
-    float sy = 1.0f / (float)m->blur_h;
-    bool blurred = encode_blur_pass(blur_pso, cb, m->capture_tex, m->blur_tex_a, 1.5f * sx, 0.0f)
-        && encode_blur_pass(blur_pso, cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 1.5f * sy)
-        && encode_blur_pass(blur_pso, cb, m->blur_tex_b, m->blur_tex_a, 3.2f * sx, 0.0f)
-        && encode_blur_pass(blur_pso, cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 3.2f * sy)
-        && encode_blur_pass(blur_pso, cb, m->blur_tex_b, m->blur_tex_a, 6.0f * sx, 0.0f)
-        && encode_blur_pass(blur_pso, cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 6.0f * sy);
+    // One separable 9-tap Gaussian pass per axis. The blur targets are half-point resolution (2 pt
+    // texels), so a pass step of blur_pt * 0.2964 blur texels gives sigma = blur_pt: the 9-tap
+    // kernel has per-axis variance 2.846 * step^2 (texels^2) = (blur_pt / 2)^2.
+    float step_scale = blur_pt * 0.2964f;
+    float sx = step_scale / (float)m->blur_w;
+    float sy = step_scale / (float)m->blur_h;
+    bool blurred = encode_blur_pass(blur_pso, cb, m->capture_tex, m->blur_tex_a, sx, 0.0f)
+        && encode_blur_pass(blur_pso, cb, m->blur_tex_a, m->blur_tex_b, 0.0f, sy);
     if (!blurred) return false;
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = target_tex;
@@ -6589,15 +6590,24 @@ static bool encode_glass_layer(
         uint32_t q_end = (max_band == 0u) ? qe : ui_quad_band_end(qdst, qi, qe, b);
         if (q_end < qi) q_end = qi;
         bool band_has_glass = false;
-        for (uint32_t k = qi; k < q_end; k++) {
-            if (is_glass_material_quad(&qdst[k])) { band_has_glass = true; break; }
+        float band_blur = 0.0f;
+        {
+            float pending_blur = 0.0f;
+            for (uint32_t k = qi; k < q_end; k++) {
+                if (qdst[k].kind == QUAD_GLASS_OPTICS) pending_blur = qdst[k].rect[0];
+                if (is_glass_material_quad(&qdst[k])) {
+                    band_has_glass = true;
+                    if (pending_blur > band_blur) band_blur = pending_blur;
+                }
+            }
         }
         if (band_has_glass) {
-            if (!glass_capture_and_blur(m, cb, target_tex, psos->state[PIPE_BLUR], &enc)) {
+            if (!glass_capture_and_blur(m, cb, target_tex, psos->state[PIPE_BLUR], band_blur, &enc)) {
                 *enc_io = enc;
                 return false;
             }
         }
+        id<MTLTexture> glass_blur_tex = band_blur > 0.05f ? m->blur_tex_b : m->capture_tex;
         if (q_end > qi && slot->quads.buffer && slot->clips.buffer) {
             uint32_t k = qi;
             const QuadInst *pending_opt = NULL;
@@ -6619,7 +6629,7 @@ static bool encode_glass_layer(
                         run_start = UINT32_MAX;
                     }
                     draw_glass_quad(enc, slot->quads.buffer, slot->clips.buffer, qk, pending_opt, k, u,
-                        psos->state[PIPE_GLASS], m->blur_tex_b, m->capture_tex);
+                        psos->state[PIPE_GLASS], glass_blur_tex, m->capture_tex);
                     pending_opt = NULL;
                     k++;
                     continue;

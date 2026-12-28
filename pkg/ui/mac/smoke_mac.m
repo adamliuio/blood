@@ -424,6 +424,67 @@ static bool verify_shader_startup(void) {
     return ok;
 }
 
+// Real-material Liquid Glass: a band-1 glass quad over a sharp red/blue backdrop seam must blur,
+// refract and tint the captured backdrop, while the pixels outside the glass stay untouched.
+static bool verify_glass_material(void) {
+    enum { GW = 120, GH = 48 };
+    UiMetal *m = ui_metal_create(NULL, GW, GH, 1, true);
+    if (!m) return false;
+    static uint8_t px[GH][GW][4];
+    memset(px, 0, sizeof(px));
+    QuadInst q[4];
+    memset(q, 0, sizeof(q));
+    // Band 0 backdrop: red left half, blue right half with a sharp seam at x = 60.
+    q[0] = quad(0, 0, 60, 48, 1, 0, 0);
+    q[0].radii = (blood_f16x4){ 0, 0, 0, 0 };
+    q[1] = quad(60, 0, 60, 48, 0, 0, 1);
+    q[1].radii = (blood_f16x4){ 0, 0, 0, 0 };
+    uint32_t band1 = 1u << 8u;
+    QuadInst *o = &q[2];
+    o->kind = 6u;
+    o->flags = band1;
+    o->rect = (blood_f32x4){ 8.0f, 24.0f, 1.24f, 0.0f };
+    o->clip = (blood_f32x4){ 1.5f, 0.0f, -1.0f, 0.5f };
+    o->radii = (blood_f16x4){ 0.0f, 0.5f, 0.0f, 1.0f };
+    o->border = (blood_f16x4){ 0.0f, 0.2f, 0.0f, 0.0f };
+    o->fill = (blood_f16x4){ 0.0f, 0.0f, 0.0f, 1.0f };
+    o->second_ink = (blood_f16x4){ 0.0f, 0.0f, 0.0f, 0.0f };
+    o->shadow = (blood_f16x4){ 0.0f, 0.85f, 0.0f, 1.0f };
+    q[3] = quad(30, 8, 60, 32, 0.12f, 0.12f, 0.12f);
+    q[3].radii = (blood_f16x4){ 16, 16, 16, 16 };
+    q[3].kind = 2u;
+    q[3].flags = band1 | 128u;
+    q[3].fill = (blood_f16x4){ 0.12f, 0.12f, 0.12f, 0.12f };
+    bool ok = ui_metal_render(m, q, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+        ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+    // Readback is BGRA: [0] blue, [1] green, [2] red.
+    if (ok) {
+        ok = ok && px[24][10][2] > 200 && px[24][10][0] < 40;
+        ok = ok && px[24][110][0] > 200 && px[24][110][2] < 40;
+        ok = ok && px[3][59][2] > 180 && px[3][59][0] < 60 && px[3][61][0] > 180 && px[3][61][2] < 60;
+    }
+    if (ok) {
+        int r = px[24][60][2], b = px[24][60][0];
+        ok = ok && r > 40 && r < 235 && b > 40 && b < 235;
+        // Blur spreads the seam over several columns inside the glass (red channel blended between
+        // the two backdrops); above the glass the same seam stays one pixel wide.
+        int soft_glass = 0, soft_raw = 0;
+        for (int x = 40; x <= 80; x++) {
+            int rr = px[24][x][2];
+            if (rr > 80 && rr < 240) soft_glass++;
+            int r0 = px[3][x][2];
+            if (r0 > 80 && r0 < 240) soft_raw++;
+        }
+        ok = ok && soft_glass >= 3 && soft_raw <= 1;
+        // White tint + specular lifts the green channel inside the glass over the pure red backdrop.
+        ok = ok && px[24][36][1] > px[3][36][1] + 20;
+        // Coverage: x = 27 outside the glass rect stays raw red.
+        ok = ok && px[24][27][2] > 200 && px[24][27][1] < 40;
+    }
+    ui_metal_destroy(m);
+    return ok;
+}
+
 // Verify pixel-level shader fixes (#3 AA width, #13 frosted clip/radii, #14 dither,
 // #20 single-mask bordered quad AA, #28 quadratic Bezier arc-length parameterization).
 static bool verify_shader_fixes(void) {
@@ -5511,6 +5572,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--metal-startup") == 0) {
         @autoreleasepool {
             bool shaders = verify_shader_startup() && verify_shader_fixes();
+            bool glass = verify_glass_material();
+            printf("glass_material=%s\n", glass ? "ok" : "FAILED");
             bool growth = verify_instance_growth();
             bool system_mono = verify_system_mono();
             printf("metallib_reload=%s instance_growth=%s system_mono=%s\n", shaders ? "ok" : "FAILED", growth ? "ok" : "FAILED", system_mono ? "ok" : "FAILED");
