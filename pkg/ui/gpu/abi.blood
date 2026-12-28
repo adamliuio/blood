@@ -142,6 +142,12 @@ pub const QUAD_GLASS_PILL: u32 = 3u32
 pub const QUAD_GLOW: u32 = 4u32
 /// Rounded 2-stop linear gradient quad (`fill` -> `second_ink`, `shadow.x > 0.5` vertical, `border.x` + `shadow.y` optional inner rim).
 pub const QUAD_GRADIENT: u32 = 5u32
+/// Companion record emitted immediately before a real-material glass quad's optics companion when
+/// `ui.Style.glass_shapes` names a non-empty shape list (see `glass_shape_quad`): carries one SDF
+/// body shape per record (`rect = [cx, cy, w, h]`, `clip = [kind, r_top, r_bottom, blend]`,
+/// `radii = [index, count, 0, 0]`) and draws nothing itself. Up to four records precede the
+/// `QUAD_GLASS_OPTICS` companion; legacy hosts skip it like `QUAD_GLASS_OPTICS`.
+pub const QUAD_GLASS_SHAPE: u32 = 7u32
 /// Zero-area companion record placed immediately before a real-material glass quad: carries the
 /// `ui.GlassOptics` parameters (see `glass_optics_quad`) and draws nothing itself. Legacy hosts
 /// treat it as a zero-area rect (invisible).
@@ -354,6 +360,39 @@ pub struct GlassOptics {
     /// `0.5` pt thickness fading over `1.5 * 1.5` pt, independent of `activity`. Values above `0.0`
     /// emit a `QUAD_GLASS_INDICATOR` companion.
     ambient_rim: f32 = 0.0
+}
+
+/// Shape primitive selector stored in a `QUAD_GLASS_SHAPE` record's `clip.x` lane (and in
+/// `ui.GlassShape.kind`): `1` a symmetric squircle, `3` a rounded rect with independent
+/// `r_top`/`r_bottom` radii. Ellipse (`2`) is reserved and skipped by the v1 shaders.
+pub const GLASS_SHAPE_SQUIRCLE: u32 = 1u32
+pub const GLASS_SHAPE_ROUNDRECT: u32 = 3u32
+
+/// One body shape of a blended multi-shape glass surface (`ui.Style.glass_shapes`). `cx`, `cy` is
+/// the shape's centre and `w`, `h` its size, in absolute points in the same space as the glass
+/// quad's rect; `r_top`/`r_bottom` are corner radii in points (squircle uses `r_top` symmetrically).
+/// Emitted as one `QUAD_GLASS_SHAPE` companion record per shape; up to four shapes per body.
+@derive(Eq, Hash, Copy)
+pub struct GlassShape {
+    cx: f32 = 0.0
+    cy: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    r_top: f32 = 0.0
+    r_bottom: f32 = 0.0
+    kind: u32 = 1u32
+}
+
+/// A list of up to four `ui.GlassShape` bodies smooth-unioned with `blend` points into one glass
+/// body. Set it on `ui.Style.glass_shapes`; `count == 0` disables the list and keeps the legacy
+/// single rounded-rect glass quad. The encoder expands the glass quad rect to the union bounding
+/// box of `shapes[0..count]` plus a `blend + thickness` margin and sets bit 2 in the optics
+/// companion's modes lane.
+@derive(Eq, Hash, Copy)
+pub struct GlassShapes {
+    shapes: [ui.GlassShape; 4] = [ui.GlassShape {}, ui.GlassShape {}, ui.GlassShape {}, ui.GlassShape {}]
+    count: u8 = 0u8
+    blend: f32 = 0.0
 }
 
 namespace ui.engine
@@ -1018,8 +1057,8 @@ pub fn glass_quad(rect: ui.Rect, clip: ui.Rect, kind: u32, flags: u32, radius: f
 /// `flags` is the glass quad's layer/band flag word so stable band partitioning keeps the record
 /// immediately before its glass quad.
 @budget(max_heap_allocs: 0)
-pub fn glass_optics_quad(o: ui.GlassOptics, lx: f32, ly: f32, body_luma: f32, alpha_mul: f32, flags: u32) -> ui.engine.QuadInst {
-    let modes: f32 = (if o.clear { 1.0 } else { 0.0 }) + (if o.paraxial { 2.0 } else { 0.0 })
+pub fn glass_optics_quad(o: ui.GlassOptics, lx: f32, ly: f32, body_luma: f32, alpha_mul: f32, flags: u32, merged: bool = false) -> ui.engine.QuadInst {
+    let modes: f32 = (if o.clear { 1.0 } else { 0.0 }) + (if o.paraxial { 2.0 } else { 0.0 }) + (if merged { 4.0 } else { 0.0 })
     ui.engine.QuadInst {
         rect: std.simd.f32x4.from_array([o.blur, o.thickness, o.refractive_index, o.chromatic_aberration])
         clip: std.simd.f32x4.from_array([o.saturation, lx, ly, o.light_intensity])
@@ -1030,6 +1069,26 @@ pub fn glass_optics_quad(o: ui.GlassOptics, lx: f32, ly: f32, body_luma: f32, al
         fill: half4(o.crystal, o.edge_absorption, o.frost, o.frost_weight)
         second_ink: half4(o.press_x, o.press_y, o.press, o.press_radius)
         shadow: half4(modes, body_luma, o.whiten, ui.clamp01(alpha_mul))
+    }
+}
+
+/// Packs one `QUAD_GLASS_SHAPE` companion record for shape `s` at slot `index` of a `count`-shape
+/// list smooth-unioned with `blend` points. Emitted in index order (up to four records)
+/// immediately before the glass quad's kind-8/kind-6 companions, with the same layer/band flags.
+/// Lanes: `rect = [cx, cy, w, h]`, `clip = [kind, r_top, r_bottom, blend]`,
+/// `radii = [index, count, 0, 0]`, and `border/fill/second_ink/shadow = 0`.
+@budget(max_heap_allocs: 0)
+pub fn glass_shape_quad(s: ui.GlassShape, index: u32, count: u32, blend: f32, flags: u32) -> ui.engine.QuadInst {
+    ui.engine.QuadInst {
+        rect: std.simd.f32x4.from_array([s.cx, s.cy, s.w, s.h])
+        clip: std.simd.f32x4.from_array([s.kind.to_f32(), ui.nonneg_f32(s.r_top), ui.nonneg_f32(s.r_bottom), ui.nonneg_f32(blend)])
+        kind: ui.engine.QUAD_GLASS_SHAPE
+        flags
+        radii: half4(index.to_f32(), count.to_f32(), 0.0, 0.0)
+        border: half4(0.0, 0.0, 0.0, 0.0)
+        fill: half4(0.0, 0.0, 0.0, 0.0)
+        second_ink: half4(0.0, 0.0, 0.0, 0.0)
+        shadow: half4(0.0, 0.0, 0.0, 0.0)
     }
 }
 

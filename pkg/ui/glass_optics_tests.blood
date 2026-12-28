@@ -227,6 +227,284 @@ test "kind 8 indicator companion emits once before kind 6 only when activity < 0
     assert has_a && has_b && has_c && has_d
 }
 
+test "GlassShape/GlassShapes defaults and kind-7 shape companion lanes pack" {
+    let d = ui.GlassShape {}
+    assert d.cx == 0.0f32 && d.cy == 0.0f32 && d.w == 0.0f32 && d.h == 0.0f32
+    assert d.r_top == 0.0f32 && d.r_bottom == 0.0f32 && d.kind == 1u32
+    let shapes_d = ui.GlassShapes {}
+    assert shapes_d.count == 0u8 && shapes_d.blend == 0.0f32
+    assert shapes_d.shapes[0u64].kind == 1u32
+    assert ui.engine.QUAD_GLASS_SHAPE == 7u32
+    assert ui.GLASS_SHAPE_SQUIRCLE == 1u32 && ui.GLASS_SHAPE_ROUNDRECT == 3u32
+    let shape = ui.GlassShape {
+        cx: 30.0
+        cy: 24.0
+        w: 28.0
+        h: 20.0
+        r_top: 9.0
+        r_bottom: 4.0
+        kind: 3u32
+    }
+    let q = ui.engine.glass_shape_quad(shape, 1u32, 2u32, 12.0f32, 0x0703u32)
+    assert q.kind == ui.engine.QUAD_GLASS_SHAPE && q.flags == 0x0703u32
+    let r = std.simd.f32x4.to_array(q.rect)
+    assert r[0] == 30.0f32 && r[1] == 24.0f32 && r[2] == 28.0f32 && r[3] == 20.0f32
+    // clip = [kind, rTop, rBottom, blend_k]
+    let c = std.simd.f32x4.to_array(q.clip)
+    assert c[0] == 3.0f32 && c[1] == 9.0f32 && c[2] == 4.0f32 && c[3] == 12.0f32
+    // radii = [index, count, 0, 0] as exact f16; other lanes zero.
+    let rd = std.simd.f16x4.to_array(q.radii)
+    assert rd[0].to_f32() == 1.0f32 && rd[1].to_f32() == 2.0f32
+    assert rd[2].to_f32() == 0.0f32 && rd[3].to_f32() == 0.0f32
+    let bd = std.simd.f16x4.to_array(q.border)
+    let fl = std.simd.f16x4.to_array(q.fill)
+    let si = std.simd.f16x4.to_array(q.second_ink)
+    let sh = std.simd.f16x4.to_array(q.shadow)
+    for k in 0..4u64 {
+        assert bd[k].to_f32() == 0.0f32 && fl[k].to_f32() == 0.0f32
+        assert si[k].to_f32() == 0.0f32 && sh[k].to_f32() == 0.0f32
+    }
+    let neg = ui.engine.glass_shape_quad(ui.GlassShape { r_top: -2.0, r_bottom: -3.0, kind: 1u32 }, 0u32, 1u32, -5.0f32, 0u32)
+    let nc = std.simd.f32x4.to_array(neg.clip)
+    assert nc[0] == 1.0f32 && nc[1] == 0.0f32 && nc[2] == 0.0f32 && nc[3] == 0.0f32
+    let nr = std.simd.f16x4.to_array(neg.radii)
+    assert nr[0].to_f32() == 0.0f32 && nr[1].to_f32() == 1.0f32
+}
+
+@derive(Copy)
+struct GlassShapesApp {}
+
+priv fn glass_shapes_draw(s: GlassShapesApp, mut v: ui.View<u64>) {
+    let _ = s
+    let a_shapes = ui.GlassShapes {
+        count: 2u8
+        blend: 6.0
+        shapes: [
+            ui.GlassShape { cx: 40.0, cy: 40.0, w: 30.0, h: 20.0, r_top: 6.0, r_bottom: 10.0, kind: 3u32 },
+            ui.GlassShape { cx: 80.0, cy: 50.0, w: 20.0, h: 30.0, r_top: 8.0, r_bottom: 8.0, kind: 1u32 },
+            ui.GlassShape {},
+            ui.GlassShape {},
+        ]
+    }
+    let b_shapes = ui.GlassShapes {
+        count: 2u8
+        blend: 14.0
+        shapes: [
+            ui.GlassShape { cx: 50.0, cy: 50.0, w: 20.0, h: 20.0, r_top: 6.0, r_bottom: 6.0, kind: 1u32 },
+            ui.GlassShape { cx: 90.0, cy: 50.0, w: 20.0, h: 20.0, r_top: 4.0, r_bottom: 8.0, kind: 3u32 },
+            ui.GlassShape {},
+            ui.GlassShape {},
+        ]
+    }
+    let c_shapes = ui.GlassShapes {
+        count: 1u8
+        blend: 8.0
+        shapes: [
+            ui.GlassShape { cx: 60.0, cy: 60.0, w: 40.0, h: 20.0, r_top: 5.0, r_bottom: 5.0, kind: 3u32 },
+            ui.GlassShape {},
+            ui.GlassShape {},
+            ui.GlassShape {},
+        ]
+    }
+    let empty_shapes = ui.GlassShapes {
+        count: 0u8
+        blend: 9.0
+        shapes: [
+            ui.GlassShape { cx: 10.0, cy: 10.0, w: 10.0, h: 10.0 },
+            ui.GlassShape {},
+            ui.GlassShape {},
+            ui.GlassShape {},
+        ]
+    }
+    let a_st = v.style(ui.Style {
+        radius: 12.0
+        glass: .Surface
+        glass_optics: .Some(ui.GlassOptics { blur: 3.0, thickness: 10.0 })
+        glass_shapes: .Some(a_shapes)
+    })
+    let b_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        radius: 12.0
+        glass: .Pill
+        glass_optics: .Some(ui.GlassOptics {
+            blur: 4.0
+            thickness: 12.0
+            clear: true
+            paraxial: true
+            activity: 0.5
+        })
+        glass_shapes: .Some(b_shapes)
+    })
+    let c_st = v.style(ui.Style {
+        radius: 12.0
+        glass: .Surface
+        glass_optics: .Some(ui.GlassOptics { blur: 5.0, thickness: 12.0 })
+        glass_shapes: .Some(c_shapes)
+    })
+    let d_st = v.style(ui.Style {
+        radius: 12.0
+        glass: .Surface
+        glass_optics: .Some(ui.GlassOptics { blur: 6.0, thickness: 14.0 })
+        glass_shapes: .Some(empty_shapes)
+    })
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x222222u32, 1.0)), radius: 8.0 })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }, |mut v| {
+        v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+            v.col("bg", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, style: bg_st }, |mut v| {
+                v.spacer("s0", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("a", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: a_st }, |mut v| {
+                v.spacer("sa", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("c", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: c_st }, |mut v| {
+                v.spacer("sc", .Fill, .Fixed { pt: 2.0 })
+            })
+            v.col("d", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: d_st }, |mut v| {
+                v.spacer("sd", .Fill, .Fixed { pt: 2.0 })
+            })
+        })
+        v.col("b", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: b_st }, |mut v| {
+            v.spacer("sb", .Fill, .Fixed { pt: 2.0 })
+        })
+    })
+}
+
+test "kind 7 shape companions emit before kind 8/kind 6 with union-bbox glass rect and merged mode bit" {
+    let app = GlassShapesApp {}
+    let w = ui.Scene.open<u64>(64, 240.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, glass_shapes_draw)
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let n = fb.quads.len()
+    let shape_records = 0u64
+    let companions = 0u64
+    let indicators = 0u64
+    let glasses = 0u64
+    let saw_a = false
+    let saw_b = false
+    let saw_c = false
+    let saw_d = false
+    let mask: u32 = ui.engine.QUAD_OVERLAY | ui.engine.QUAD_DRAW_BAND_MASK
+    for i in 0..n {
+        let q = fb.quads[i]
+        if q.kind == ui.engine.QUAD_GLASS_SHAPE {
+            shape_records += 1u64
+            // Position in this contiguous shape list and its flags must match every record.
+            let first = if i > 0u64 && fb.quads[i - 1u64].kind == ui.engine.QUAD_GLASS_SHAPE {
+                // Walk back to the first kind 7 record.
+                let b = i
+                while b > 0u64 && fb.quads[b - 1u64].kind == ui.engine.QUAD_GLASS_SHAPE { b -= 1u64 }
+                b
+            } else { i }
+            let srd = std.simd.f16x4.to_array(q.radii)
+            assert srd[0].to_f32() == (i - first).to_f32()
+            assert srd[2].to_f32() == 0.0f32 && srd[3].to_f32() == 0.0f32
+            // Validate the chain once from its first shape record: shapes -> optional indicator
+            // -> optics (kind 6) -> glass quad, all sharing the same layer/band flags.
+            if i == first {
+                let j = first
+                while j < n && fb.quads[j].kind == ui.engine.QUAD_GLASS_SHAPE {
+                    let sq = fb.quads[j]
+                    assert (sq.flags & mask) == (q.flags & mask)
+                    j += 1u64
+                }
+                let count = j - first
+                for idx in first..j {
+                    let srd2 = std.simd.f16x4.to_array(fb.quads[idx].radii)
+                    assert srd2[1].to_f32() == count.to_f32()
+                }
+                let k = j
+                if k < n && fb.quads[k].kind == ui.engine.QUAD_GLASS_INDICATOR {
+                    assert (fb.quads[k].flags & mask) == (q.flags & mask)
+                    let ir = std.simd.f32x4.to_array(fb.quads[k].rect)
+                    assert (ir[0] - 0.5f32).abs() < 0.001f32
+                }
+                let opt_ix = if fb.quads[k].kind == ui.engine.QUAD_GLASS_INDICATOR { k + 1u64 } else { k }
+                assert opt_ix < n && fb.quads[opt_ix].kind == ui.engine.QUAD_GLASS_OPTICS
+                let opt = fb.quads[opt_ix]
+                let glass = fb.quads[opt_ix + 1u64]
+                assert (opt.flags & mask) == (q.flags & mask)
+                assert (glass.flags & mask) == (q.flags & mask)
+                assert glass.kind == ui.engine.QUAD_GLASS || glass.kind == ui.engine.QUAD_GLASS_PILL
+                assert (glass.flags & ui.engine.QUAD_GLASS_MATERIAL) != 0u32
+                let opt_r = std.simd.f32x4.to_array(opt.rect)
+                let opt_sh = std.simd.f16x4.to_array(opt.shadow)
+                let gr = std.simd.f32x4.to_array(glass.rect)
+                if (opt_r[0] - 3.0f32).abs() < 0.001f32 {
+                    // Style A: two shapes, no indicator; union bbox [25..90, 30..65] + 6 + 10 margin.
+                    assert count == 2u64
+                    assert (gr[0] - 9.0f32).abs() < 0.01f32 && (gr[1] - 14.0f32).abs() < 0.01f32
+                    assert (gr[2] - 97.0f32).abs() < 0.01f32 && (gr[3] - 67.0f32).abs() < 0.01f32
+                    assert opt_sh[0].to_f32() == 4.0f32
+                    assert (q.flags & ui.engine.QUAD_OVERLAY) == 0u32
+                    for idx in first..j {
+                        let sr = std.simd.f32x4.to_array(fb.quads[idx].rect)
+                        let sc = std.simd.f32x4.to_array(fb.quads[idx].clip)
+                        assert (sc[3] - 6.0f32).abs() < 0.001f32
+                        if idx == first {
+                            assert (sr[0] - 40.0f32).abs() < 0.001f32 && (sr[1] - 40.0f32).abs() < 0.001f32
+                            assert (sr[2] - 30.0f32).abs() < 0.001f32 && (sr[3] - 20.0f32).abs() < 0.001f32
+                            assert (sc[0] - 3.0f32).abs() < 0.001f32 && (sc[1] - 6.0f32).abs() < 0.001f32
+                            assert (sc[2] - 10.0f32).abs() < 0.001f32
+                        } else {
+                            assert (sr[0] - 80.0f32).abs() < 0.001f32 && (sr[1] - 50.0f32).abs() < 0.001f32
+                            assert (sr[2] - 20.0f32).abs() < 0.001f32 && (sr[3] - 30.0f32).abs() < 0.001f32
+                            assert (sc[0] - 1.0f32).abs() < 0.001f32 && (sc[1] - 8.0f32).abs() < 0.001f32
+                            assert (sc[2] - 8.0f32).abs() < 0.001f32
+                        }
+                    }
+                    saw_a = true
+                } else if (opt_r[0] - 4.0f32).abs() < 0.001f32 {
+                    // Style B: overlay pill, clear+paraxial+merged modes = 7, indicator before optics.
+                    assert count == 2u64 && fb.quads[j].kind == ui.engine.QUAD_GLASS_INDICATOR
+                    assert (opt_sh[0].to_f32() - 7.0f32).abs() < 0.01f32
+                    assert (q.flags & ui.engine.QUAD_OVERLAY) != 0u32
+                    assert (glass.flags & ui.engine.QUAD_OVERLAY) != 0u32
+                    assert (gr[0] - 14.0f32).abs() < 0.01f32 && (gr[1] - 14.0f32).abs() < 0.01f32
+                    assert (gr[2] - 112.0f32).abs() < 0.01f32 && (gr[3] - 72.0f32).abs() < 0.01f32
+                    saw_b = true
+                } else if (opt_r[0] - 5.0f32).abs() < 0.001f32 {
+                    // Style C: one shape; union bbox [40..80, 50..70] + 8 + 12 margin.
+                    assert count == 1u64
+                    assert (opt_sh[0].to_f32() - 4.0f32).abs() < 0.01f32
+                    assert (gr[0] - 20.0f32).abs() < 0.01f32 && (gr[1] - 30.0f32).abs() < 0.01f32
+                    assert (gr[2] - 80.0f32).abs() < 0.01f32 && (gr[3] - 60.0f32).abs() < 0.01f32
+                    saw_c = true
+                } else {
+                    assert false
+                }
+            }
+        }
+        if q.kind == ui.engine.QUAD_GLASS_INDICATOR {
+            indicators += 1u64
+        }
+        if q.kind == ui.engine.QUAD_GLASS_OPTICS {
+            companions += 1u64
+            let opt_r = std.simd.f32x4.to_array(q.rect)
+            let opt_sh = std.simd.f16x4.to_array(q.shadow)
+            if (opt_r[0] - 6.0f32).abs() < 0.001f32 {
+                // Style D: glass_shapes present with count 0 emits no shapes and no merged bit.
+                assert i == 0u64 || fb.quads[i - 1u64].kind != ui.engine.QUAD_GLASS_SHAPE
+                assert opt_sh[0].to_f32() == 0.0f32
+                let g = fb.quads[i + 1u64]
+                let gr = std.simd.f32x4.to_array(g.rect)
+                // Glass rect stays the node's own full-width layout rect, not the shape bbox.
+                assert gr[2] > 100.0f32
+                saw_d = true
+            }
+        }
+        if (q.flags & ui.engine.QUAD_GLASS_MATERIAL) != 0u32 {
+            glasses += 1u64
+        }
+    }
+    assert shape_records == 5u64 && companions == 4u64 && indicators == 1u64 && glasses == 4u64
+    assert saw_a && saw_b && saw_c && saw_d
+}
+
 test "glass optics encode a zero-area companion before each material glass quad with band splits" {
     let app = GlassApp {}
     let w = ui.Scene.open<u64>(64, 240.0, 180.0)

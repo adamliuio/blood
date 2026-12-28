@@ -249,7 +249,7 @@ fragment QuadFOut quad_fs(
     constant float2 &target_px     [[buffer(4)]]
 ) {
     device const QuadInst &q = quads[in.iid];
-    if (q.kind == 6u || q.kind == 8u) discard_fragment();
+    if (q.kind == 6u || q.kind == 7u || q.kind == 8u) discard_fragment();
     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
     float aa = 0.5f / max(u.scale, 1.0f);
     // Per-instance clip: bit 5 (UI_FLAG_CLIP_INDEX) selects clips[flags >> 16] (rounded);
@@ -1097,9 +1097,10 @@ struct GlassUniforms {
     float4 p3;        // rim_shade, rim_shade_ends, rim_light, body_shade
     float4 p4;        // crystal, edge_absorption, frost, frost_weight
     float4 p5;        // press_x, press_y, press, press_radius
-    float4 p6;        // modes (bit0 clear, bit1 paraxial), body_luma, whiten, alpha_mul
+    float4 p6;        // modes (bit0 clear, bit1 paraxial, bit2 merged shapes), body_luma, whiten, alpha_mul
     float4 ind;       // kind-8 indicator lanes: activity, rim_thickness, rim_smoothing, ambient_rim
     float4 ind_present; // x = 1 when a QUAD_GLASS_INDICATOR companion is present, 0 when absent
+    float4 shape_info; // x = first kind-7 QUAD_GLASS_SHAPE companion index, y = shape count 0..4
     float4 tint;      // straight linear rgba tint (glassColor)
     float4 rim_ink;   // straight linear rim ink (reserved)
     float2 viewport_pt;
@@ -1158,6 +1159,83 @@ static inline float glass_sdf(float2 p, float2 half_sz, half4 radii, bool squirc
     return length(mq) + min(max(q.x, q.y), 0.0f) - rad;
 }
 
+// Blended multi-shape glass bodies (QUAD_GLASS_SHAPE, kind 7), matching Foundation's sdf.glsl:
+// a symmetric Lamé squircle, an asymmetric roundrect blended across the horizontal centreline, a
+// branchless smooth union, and a symmetric forward+backward left fold for sceneSDF.
+static inline float glass_fast_pow(float x, float n) {
+    return exp2(n * log2(max(x, 1e-4f)));
+}
+
+static inline float glass_squircle_sdf(float2 p, float2 half_size, float r) {
+    float box_short = min(half_size.x, half_size.y);
+    r = min(max(r, 0.0f), box_short);
+    float zone = min(r * 1.528f, box_short);
+    float base = 1.0f - 0.29289322f * (r / max(zone, 1e-4f));
+    float n = -1.0f / log2(clamp(base, 0.5f, 0.9999f));
+    float2 q = abs(p) - half_size + float2(zone);
+    float2 m = max(q, float2(0.0f));
+    float M = max(m.x, m.y);
+    float corner = 0.0f;
+    if (M > 1e-4f) {
+        float2 mn = m / M;
+        corner = M * glass_fast_pow(glass_fast_pow(mn.x, n) + glass_fast_pow(mn.y, n), 1.0f / n);
+    }
+    return min(max(q.x, q.y), 0.0f) + corner - zone;
+}
+
+static inline float glass_rrect_simple(float2 p, float2 b, float r) {
+    r = min(max(r, 0.0f), min(b.x, b.y));
+    float2 q = abs(p) - b + float2(r);
+    return min(max(q.x, q.y), 0.0f) + length(max(q, float2(0.0f))) - r;
+}
+
+static inline float glass_rrect_asym_sdf(float2 p, float2 b, float r_top, float r_bottom) {
+    r_top = max(r_top, 0.0f);
+    r_bottom = max(r_bottom, 0.0f);
+    if (r_top == r_bottom) return glass_rrect_simple(p, b, r_top);
+    float dT = glass_rrect_simple(p, b, r_top);
+    float dB = glass_rrect_simple(p, b, r_bottom);
+    float t = smoothstep(-2.0f, 2.0f, p.y);
+    return mix(dT, dB, t);
+}
+
+static inline float glass_smooth_union(float d1, float d2, float k) {
+    if (k <= 0.0f) return min(d1, d2);
+    float e = max(k - abs(d1 - d2), 0.0f);
+    return min(d1, d2) - e * e * 0.25f / k;
+}
+
+static inline float glass_shape_sdf(float2 pt, device const QuadInst &rec) {
+    float2 center = float2(rec.rect.x, rec.rect.y);
+    float2 hs = max(float2(rec.rect.z, rec.rect.w) * 0.5f, float2(1e-4f));
+    float type = rec.clip.x;
+    float rTop = max(rec.clip.y, 0.0f);
+    float rBottom = max(rec.clip.z, 0.0f);
+    float2 p = pt - center;
+    if (type > 0.5f && type < 1.5f) {
+        float r = min(rTop, min(hs.x, hs.y));
+        if (r > 0.01f) return glass_squircle_sdf(p, hs, r);
+        return glass_rrect_simple(p, hs, 0.0f);
+    }
+    return glass_rrect_asym_sdf(p, hs, rTop, rBottom);
+}
+
+static inline float glass_scene_sdf(float2 pt, device const QuadInst *quads, int first, int count, float k) {
+    if (count <= 0) return 1e9f;
+    int n = min(count, 4);
+    float kk = max(k, 0.0f);
+    float fwd = glass_shape_sdf(pt, quads[first]);
+    for (int i = 1; i < n; i++) {
+        fwd = glass_smooth_union(fwd, glass_shape_sdf(pt, quads[first + i]), kk);
+    }
+    if (n <= 1 || kk <= 0.0f) return fwd;
+    float bwd = glass_shape_sdf(pt, quads[first + n - 1]);
+    for (int i = n - 2; i >= 0; i--) {
+        bwd = glass_smooth_union(bwd, glass_shape_sdf(pt, quads[first + i]), kk);
+    }
+    return 0.5f * (fwd + bwd);
+}
+
 fragment GlassFOut fs_glass(
     GlassVOut in                  [[stage_in]],
     constant GlassUniforms &g     [[buffer(0)]],
@@ -1207,6 +1285,9 @@ fragment GlassFOut fs_glass(
     int modes = int(round(g.p6.x));
     bool clearMode = (modes & 1) != 0;
     bool paraxial = (modes & 2) != 0;
+    int shapeFirst = max(int(g.shape_info.x + 0.5f), 0);
+    int shapeCount = clamp(int(g.shape_info.y + 0.5f), 0, 4);
+    bool mergedField = (modes & 4) != 0 && shapeCount > 0;
     float backdropLuma = clamp(g.p6.y, 0.0f, 1.0f);
     float whiten = clamp(g.p6.z, 0.0f, 1.0f);
     float alphaMul = clamp(g.p6.w, 0.0f, 1.0f);
@@ -1234,43 +1315,102 @@ fragment GlassFOut fs_glass(
     float max_rad = max(max(g.radii.x, g.radii.y), max(g.radii.z, g.radii.w));
     float rad = quad_corner_radius(p, radii);
     float d;
-    if (max_rad <= 0.01f) {
-        d = -min(min(local.x, size.x - local.x), min(local.y, size.y - local.y));
-    } else if (squircle) {
-        d = sdf_rrect(p, half_sz, rad, true);
+    float mask;
+    float2 mergedGrad = float2(0.0f);
+    float mergedGradMag = 0.0f;
+    float2 mergedGradUnit = float2(0.0f);
+    float mergedSdN = 0.0f;
+    if (mergedField) {
+        // Merged shape field: ignore the quad SDF, build sceneSDF from up to four kind-7 shapes
+        // and derive the Euclidean signed distance from the 4-tap gradient at +-1/3 pt.
+        float blend = quads[shapeFirst].clip.w;
+        if (!(blend > 0.0f)) blend = 0.0f;
+        if (blend > 1e4f) blend = 1e4f;
+        float sd = glass_scene_sdf(pt, quads, shapeFirst, shapeCount, blend);
+        float eps = 1.0f / 3.0f;
+        float sdxp = glass_scene_sdf(pt + float2(eps, 0.0f), quads, shapeFirst, shapeCount, blend);
+        float sdxm = glass_scene_sdf(pt - float2(eps, 0.0f), quads, shapeFirst, shapeCount, blend);
+        float sdyp = glass_scene_sdf(pt + float2(0.0f, eps), quads, shapeFirst, shapeCount, blend);
+        float sdym = glass_scene_sdf(pt - float2(0.0f, eps), quads, shapeFirst, shapeCount, blend);
+        mergedGrad = float2(sdxp - sdxm, sdyp - sdym) / (2.0f * eps);
+        mergedGradMag = length(mergedGrad);
+        mergedSdN = mergedGradMag > 0.1f ? sd / mergedGradMag : sd;
+        mergedGradUnit = mergedGradMag > 1e-4f ? mergedGrad / mergedGradMag : float2(0.0f);
+        d = mergedSdN;
+        mask = clamp(0.5f - mergedSdN / (2.0f * aa), 0.0f, 1.0f);
     } else {
-        float2 qq = abs(p) - half_sz + rad;
-        float2 mq = max(qq, float2(0.0f));
-        d = length(mq) + min(max(qq.x, qq.y), 0.0f) - rad;
+        if (max_rad <= 0.01f) {
+            d = -min(min(local.x, size.x - local.x), min(local.y, size.y - local.y));
+        } else if (squircle) {
+            d = sdf_rrect(p, half_sz, rad, true);
+        } else {
+            float2 qq = abs(p) - half_sz + rad;
+            float2 mq = max(qq, float2(0.0f));
+            d = length(mq) + min(max(qq.x, qq.y), 0.0f) - rad;
+        }
+        mask = (max_rad <= 0.01f)
+            ? ((pt.x >= rect_xy.x && pt.x < rect_xy.x + size.x && pt.y >= rect_xy.y && pt.y < rect_xy.y + size.y) ? 1.0f : 0.0f)
+            : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
     }
-    float mask = (max_rad <= 0.01f)
-        ? ((pt.x >= rect_xy.x && pt.x < rect_xy.x + size.x && pt.y >= rect_xy.y && pt.y < rect_xy.y + size.y) ? 1.0f : 0.0f)
-        : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
     float k_out = mask * clip_cov * alphaMul;
     if (k_out <= 0.0005f) discard_fragment();
 
-    // Standard-tier corner-band normal (unit, only inside the corner-radius band) for specular/rim.
-    float2 qq = abs(p) - half_sz + rad;
-    float2 maxQ = max(qq, float2(0.0f));
-    float maxQLen = length(maxQ);
-    bool isEdge = maxQLen > 0.01f;
-    float2 specNormal = isEdge ? (sign(p) * maxQ / maxQLen) : float2(0.0f);
-    float normalZspec = sqrt(max(0.0f, 1.0f - dot(specNormal, specNormal)));
+    // Standard-tier corner-band normal (single shape) or shape-field gradient normal (merged)
+    // for specular/rim.
+    float2 specNormal;
+    bool isEdge;
+    float normalZspec;
+    if (mergedField) {
+        specNormal = mergedGradUnit;
+        isEdge = mergedGradMag > 1e-4f;
+        normalZspec = 0.0f; // recomputed from n_cos below
+    } else {
+        float2 qq = abs(p) - half_sz + rad;
+        float2 maxQ = max(qq, float2(0.0f));
+        float maxQLen = length(maxQ);
+        isEdge = maxQLen > 0.01f;
+        specNormal = isEdge ? (sign(p) * maxQ / maxQLen) : float2(0.0f);
+        normalZspec = sqrt(max(0.0f, 1.0f - dot(specNormal, specNormal)));
+    }
 
     // Hemisphere bevel normal from the SDF gradient, scaled by the rim height profile (premium).
-    float h = 0.75f;
-    float gx = glass_sdf(p + float2(h, 0.0f), half_sz, radii, squircle) - glass_sdf(p - float2(h, 0.0f), half_sz, radii, squircle);
-    float gy = glass_sdf(p + float2(0.0f, h), half_sz, radii, squircle) - glass_sdf(p - float2(0.0f, h), half_sz, radii, squircle);
-    float2 grad = float2(gx, gy);
-    float glen = length(grad);
-    float2 rimDir = glen > 1e-5f ? grad / glen : float2(0.0f);
-    float distFromEdge = abs(d);
-    float rimProgress = clamp(max(-d, 0.0f) / thickness, 0.0f, 1.0f);
-    float rimDist = rimProgress * thickness;
-    float normalizedHeight = sqrt(max(0.0f, rimProgress * (2.0f - rimProgress)));
-    float2 normalXY = rimDir * normalizedHeight;
-    float normalLenXY = normalizedHeight;
-    float normalZ = sqrt(max(0.0f, 1.0f - normalLenXY * normalLenXY));
+    float2 rimDir;
+    float distFromEdge;
+    float rimProgress;
+    float rimDist;
+    float normalizedHeight;
+    float2 normalXY;
+    float normalLenXY;
+    float normalZ;
+    if (mergedField) {
+        float n_cos = max(thickness + mergedSdN, 0.0f) / thickness;
+        n_cos = clamp(n_cos, 0.0f, 1.0f);
+        rimDir = mergedGradUnit;
+        distFromEdge = abs(d);
+        rimDist = clamp(-mergedSdN, 0.0f, thickness);
+        rimProgress = clamp(rimDist / thickness, 0.0f, 1.0f);
+        normalZ = sqrt(max(0.0f, 1.0f - n_cos * n_cos));
+        normalizedHeight = normalZ;
+        normalXY = mergedGradUnit * n_cos;
+        normalLenXY = n_cos;
+        specNormal = mergedGradUnit;
+        normalZspec = normalZ;
+        isEdge = n_cos > 1e-3f;
+    } else {
+        float h = 0.75f;
+        float gx = glass_sdf(p + float2(h, 0.0f), half_sz, radii, squircle) - glass_sdf(p - float2(h, 0.0f), half_sz, radii, squircle);
+        float gy = glass_sdf(p + float2(0.0f, h), half_sz, radii, squircle) - glass_sdf(p - float2(0.0f, h), half_sz, radii, squircle);
+        float2 grad = float2(gx, gy);
+        float glen = length(grad);
+        rimDir = glen > 1e-5f ? grad / glen : float2(0.0f);
+        distFromEdge = abs(d);
+        rimProgress = clamp(max(-d, 0.0f) / thickness, 0.0f, 1.0f);
+        rimDist = rimProgress * thickness;
+        normalizedHeight = sqrt(max(0.0f, rimProgress * (2.0f - rimProgress)));
+        normalXY = rimDir * normalizedHeight;
+        normalLenXY = normalizedHeight;
+        normalZ = sqrt(max(0.0f, 1.0f - normalLenXY * normalLenXY));
+    }
 
     // ---- Backdrop sampling: refraction + edge chromatic aberration over the blurred capture ----
     float2 vp = max(g.viewport_pt, float2(1.0f));

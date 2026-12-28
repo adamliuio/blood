@@ -600,6 +600,162 @@ static bool verify_glass_indicator(void) {
     return ok;
 }
 
+// Blended multi-shape glass body (QUAD_GLASS_SHAPE, kind 7): two roundrects smooth-unioned with
+// blend k render a glass neck between them while a pixel inside the expanded glass quad bbox but
+// outside both shapes stays raw backdrop (proving the quad SDF is ignored), a no-shape list render
+// differs, a symmetric squircle shape renders, and a kind-8 indicator before the optics keeps an
+// activity-1 render pixel-identical.
+static bool verify_glass_shapes(void) {
+    enum { SW = 120, SH = 48 };
+    UiMetal *m = ui_metal_create(NULL, SW, SH, 1, true);
+    if (!m) return false;
+    static uint8_t raw[SH][SW][4], shaped[SH][SW][4], shaped_ind[SH][SW][4], noshape[SH][SW][4], sq[SH][SW][4];
+    memset(raw, 0, sizeof(raw));
+    QuadInst bg[2];
+    memset(bg, 0, sizeof(bg));
+    bg[0] = quad(0, 0, 60, 48, 1, 0, 0);
+    bg[0].radii = (blood_f16x4){ 0, 0, 0, 0 };
+    bg[1] = quad(60, 0, 60, 48, 0, 0, 1);
+    bg[1].radii = (blood_f16x4){ 0, 0, 0, 0 };
+    bool ok = ui_metal_render(m, bg, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+        ui_metal_read_pixels(m, &raw[0][0][0], sizeof(raw)) == sizeof(raw);
+    uint32_t band1 = 1u << 8u;
+
+    QuadInst optic;
+    memset(&optic, 0, sizeof(optic));
+    optic.kind = 6u;
+    optic.flags = band1;
+    optic.rect = (blood_f32x4){ 2.0f, 14.0f, 1.24f, 0.01f };
+    optic.clip = (blood_f32x4){ 1.5f, 0.0f, -1.0f, 0.5f };
+    optic.radii = (blood_f16x4){ 0.0f, 1.0f, 0.0f, 1.0f };
+    optic.border = (blood_f16x4){ 0.0f, 0.2f, 0.0f, 0.0f };
+    optic.fill = (blood_f16x4){ 0.0f, 0.0f, 0.0f, 1.0f };
+    optic.second_ink = (blood_f16x4){ 0.0f, 0.0f, 0.0f, 0.0f };
+    optic.shadow = (blood_f16x4){ 4.0f, 0.85f, 0.0f, 1.0f }; // modes bit 2 = merged shape field
+
+    QuadInst s0;
+    memset(&s0, 0, sizeof(s0));
+    s0.kind = 7u;
+    s0.flags = band1;
+    s0.rect = (blood_f32x4){ 30.0f, 24.0f, 28.0f, 28.0f };
+    // Roundrect: rect=[cx,cy,w,h], clip=[kind,rTop,rBottom,blend], radii=[index,count,0,0].
+    s0.clip = (blood_f32x4){ 3.0f, 9.0f, 4.0f, 12.0f };
+    s0.radii = (blood_f16x4){ 0.0f, 2.0f, 0.0f, 0.0f };
+    QuadInst s1 = s0;
+    s1.rect = (blood_f32x4){ 62.0f, 24.0f, 28.0f, 28.0f };
+    s1.clip = (blood_f32x4){ 3.0f, 4.0f, 9.0f, 12.0f };
+    s1.radii = (blood_f16x4){ 1.0f, 2.0f, 0.0f, 0.0f };
+
+    // Union bbox x 16..76, y 10..38 expanded by blend 12 + thickness 14 = 26 on every side.
+    QuadInst gq = quad(-10.0f, -16.0f, 112.0f, 80.0f, 0.12f, 0.12f, 0.12f);
+    gq.radii = (blood_f16x4){ 0, 0, 0, 0 };
+    gq.kind = 2u;
+    gq.flags = band1 | 128u;
+    gq.fill = (blood_f16x4){ 0.12f, 0.12f, 0.12f, 0.12f };
+
+    QuadInst ind;
+    memset(&ind, 0, sizeof(ind));
+    ind.kind = 8u;
+    ind.flags = band1;
+    ind.rect = (blood_f32x4){ 1.0f, 0.5f, 1.5f, 0.0f };
+    ind.clip = (blood_f32x4){ 1.0f, 1.0f, 1.0f, 0.0f };
+
+    QuadInst q[8];
+    memset(q, 0, sizeof(q));
+    q[0] = bg[0];
+    q[1] = bg[1];
+    // 1. Shapes + optics (modes bit 2) + glass.
+    q[2] = s0;
+    q[3] = s1;
+    q[4] = optic;
+    q[5] = gq;
+    ok = ok && ui_metal_render(m, q, 6, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+        ui_metal_read_pixels(m, &shaped[0][0][0], sizeof(shaped)) == sizeof(shaped);
+    if (ok) {
+        // Shape interiors and the smooth-union neck differ from the raw backdrop.
+        int dA = 0, dB = 0, dNeck = 0, dOutsideL = 0, dOutsideR = 0;
+        for (int c = 0; c < 3; c++) {
+            if (abs((int)shaped[24][30][c] - (int)raw[24][30][c]) > dA) dA = abs((int)shaped[24][30][c] - (int)raw[24][30][c]);
+            if (abs((int)shaped[24][62][c] - (int)raw[24][62][c]) > dB) dB = abs((int)shaped[24][62][c] - (int)raw[24][62][c]);
+            if (abs((int)shaped[24][46][c] - (int)raw[24][46][c]) > dNeck) dNeck = abs((int)shaped[24][46][c] - (int)raw[24][46][c]);
+            if (abs((int)shaped[24][8][c] - (int)raw[24][8][c]) > dOutsideL) dOutsideL = abs((int)shaped[24][8][c] - (int)raw[24][8][c]);
+            if (abs((int)shaped[24][100][c] - (int)raw[24][100][c]) > dOutsideR) dOutsideR = abs((int)shaped[24][100][c] - (int)raw[24][100][c]);
+        }
+        ok = ok && dA >= 16 && dB >= 16 && dNeck >= 16 && dOutsideL <= 2 && dOutsideR <= 2;
+        // 2. kind 8 (activity 1) before kind 6 with the same shape list is pixel-identical.
+        if (ok) {
+            q[2] = s0;
+            q[3] = s1;
+            q[4] = ind;
+            q[5] = optic;
+            q[6] = gq;
+            ok = ui_metal_render(m, q, 7, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+                ui_metal_read_pixels(m, &shaped_ind[0][0][0], sizeof(shaped_ind)) == sizeof(shaped_ind) &&
+                memcmp(shaped, shaped_ind, sizeof(shaped)) == 0;
+        }
+        // 3. Same chain without the shape list (legacy quad SDF) differs visibly, including the
+        // region inside the expanded bbox but outside the shapes (x = 8).
+        if (ok) {
+            optic.shadow = (blood_f16x4){ 0.0f, 0.85f, 0.0f, 1.0f };
+            q[2] = optic;
+            q[3] = gq;
+            ok = ui_metal_render(m, q, 4, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+                ui_metal_read_pixels(m, &noshape[0][0][0], sizeof(noshape)) == sizeof(noshape);
+            int changed = 0, maxd = 0;
+            for (int y = 0; y < SH; y++) {
+                for (int x = 0; x < SW; x++) {
+                    bool diff = false;
+                    for (int c = 0; c < 3; c++) {
+                        int d = abs((int)shaped[y][x][c] - (int)noshape[y][x][c]);
+                        if (d > 2) diff = true;
+                        if (d > maxd) maxd = d;
+                    }
+                    if (diff) changed++;
+                }
+            }
+            int nOutside = 0;
+            for (int c = 0; c < 3; c++) {
+                int d = abs((int)noshape[24][8][c] - (int)raw[24][8][c]);
+                if (d > nOutside) nOutside = d;
+            }
+            ok = ok && changed >= 100 && maxd >= 16 && nOutside >= 16;
+        }
+        // 4. Symmetric squircle shape (kind 1) builds a merged field too: interior differs from
+        // raw backdrop while a point in the expanded bbox but outside the squircle stays raw.
+        if (ok) {
+            QuadInst sqs;
+            memset(&sqs, 0, sizeof(sqs));
+            sqs.kind = 7u;
+            sqs.flags = band1;
+            sqs.rect = (blood_f32x4){ 60.0f, 24.0f, 40.0f, 28.0f };
+            sqs.clip = (blood_f32x4){ 1.0f, 8.0f, 8.0f, 0.0f };
+            sqs.radii = (blood_f16x4){ 0.0f, 1.0f, 0.0f, 0.0f };
+            // Union bbox x 40..80, y 10..38 expanded by thickness 14 -> x 26..94, y -4..52.
+            QuadInst sqg = quad(26.0f, -4.0f, 68.0f, 56.0f, 0.12f, 0.12f, 0.12f);
+            sqg.radii = (blood_f16x4){ 0, 0, 0, 0 };
+            sqg.kind = 2u;
+            sqg.flags = band1 | 128u;
+            sqg.fill = (blood_f16x4){ 0.12f, 0.12f, 0.12f, 0.12f };
+            optic.shadow = (blood_f16x4){ 4.0f, 0.85f, 0.0f, 1.0f };
+            q[2] = sqs;
+            q[3] = optic;
+            q[4] = sqg;
+            ok = ui_metal_render(m, q, 5, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0 &&
+                ui_metal_read_pixels(m, &sq[0][0][0], sizeof(sq)) == sizeof(sq);
+            int dCenter = 0, dOutside = 0;
+            for (int c = 0; c < 3; c++) {
+                int dc = abs((int)sq[24][60][c] - (int)raw[24][60][c]);
+                int dout = abs((int)sq[24][32][c] - (int)raw[24][32][c]);
+                if (dc > dCenter) dCenter = dc;
+                if (dout > dOutside) dOutside = dout;
+            }
+            ok = ok && dCenter >= 16 && dOutside <= 2;
+        }
+    }
+    ui_metal_destroy(m);
+    return ok;
+}
+
 // Verify pixel-level shader fixes (#3 AA width, #13 frosted clip/radii, #14 dither,
 // #20 single-mask bordered quad AA, #28 quadratic Bezier arc-length parameterization).
 static bool verify_shader_fixes(void) {
@@ -5691,6 +5847,8 @@ int main(int argc, char **argv) {
             printf("glass_material=%s\n", glass ? "ok" : "FAILED");
             bool glass_ind = verify_glass_indicator();
             printf("glass_indicator=%s\n", glass_ind ? "ok" : "FAILED");
+            bool glass_shapes = verify_glass_shapes();
+            printf("glass_shapes=%s\n", glass_shapes ? "ok" : "FAILED");
             bool growth = verify_instance_growth();
             bool system_mono = verify_system_mono();
             printf("metallib_reload=%s instance_growth=%s system_mono=%s\n", shaders ? "ok" : "FAILED", growth ? "ok" : "FAILED", system_mono ? "ok" : "FAILED");
@@ -5719,7 +5877,7 @@ int main(int argc, char **argv) {
                    glyph_budget ? "ok" : "FAILED", icon_wake ? "ok" : "FAILED",
                    ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
-            return shaders && glass && glass_ind && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
+            return shaders && glass && glass_ind && glass_shapes && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
         }
     }
 #endif

@@ -83,6 +83,7 @@
 #define UI_KIND_GLASS                       2u
 #define UI_KIND_GLASS_PILL                  3u
 #define UI_KIND_GLASS_OPTICS                6u
+#define UI_KIND_GLASS_SHAPE                 7u
 #define UI_KIND_GLASS_INDICATOR             8u
 #define UI_FLAG_GLASS_MATERIAL              128u
 #define BLOOD_VK_MAX_BLUR_ITERS             4u
@@ -128,11 +129,38 @@ _Static_assert(sizeof(VkGlassIndicator) == 32u, "VkGlassIndicator must be 32 byt
 _Static_assert(offsetof(VkGlassIndicator, ind) == 0u, "VkGlassIndicator.ind offset");
 _Static_assert(offsetof(VkGlassIndicator, flags) == 16u, "VkGlassIndicator.flags offset");
 
+// Parsed QUAD_GLASS_SHAPE (kind 7) companion record: rect = [cx, cy, w, h] absolute points,
+// clip = [kind, r_top, r_bottom, blend], radii = [index, count, 0, 0] decoded f16 lanes.
+typedef struct VkGlassShape {
+    float rect[4];
+    float clip[4];
+    float radii[4];
+} VkGlassShape;
+
+// Dynamic UBO record for one glass draw's kind-7 shape list, bound at glass descriptor set
+// binding 3: up to four shape lanes (rect + clip) = 128 bytes, matching GLSL GlassShapeBuffer.
+typedef struct VkGlassShapeLane {
+    float rect[4];
+    float clip[4];
+} VkGlassShapeLane;
+_Static_assert(sizeof(VkGlassShapeLane) == 32u, "VkGlassShapeLane must be 32 bytes");
+_Static_assert(offsetof(VkGlassShapeLane, rect) == 0u, "VkGlassShapeLane.rect offset");
+_Static_assert(offsetof(VkGlassShapeLane, clip) == 16u, "VkGlassShapeLane.clip offset");
+
+typedef struct VkGlassShapesUbo {
+    VkGlassShapeLane shapes[4];
+} VkGlassShapesUbo;
+_Static_assert(sizeof(VkGlassShapesUbo) == 128u, "VkGlassShapesUbo must be 128 bytes");
+_Static_assert(offsetof(VkGlassShapesUbo, shapes) == 0u, "VkGlassShapesUbo.shapes offset");
+
 typedef struct VkGlassItem {
     uint32_t quad;
     float opt[7][4];
     float ind[4];
     bool has_ind;
+    VkGlassShape shapes[4];
+    uint32_t shape_count;
+    uint32_t shape_first;
 } VkGlassItem;
 
 typedef struct VkChosenFormat {
@@ -295,6 +323,12 @@ typedef struct Glass {
     VkGlassIndicator *ind_mapped[BLOOD_VK_FRAMES];
     uint32_t ind_cap[BLOOD_VK_FRAMES];
     uint32_t ind_stride;
+    // Per-frame host-visible, mapped shape-list UBO buffers (binding 3, same slot ring).
+    VkBuffer shape_buf[BLOOD_VK_FRAMES];
+    VkDeviceMemory shape_mem[BLOOD_VK_FRAMES];
+    VkGlassShapesUbo *shape_mapped[BLOOD_VK_FRAMES];
+    uint32_t shape_cap[BLOOD_VK_FRAMES];
+    uint32_t shape_stride;
     bool pipeline_ready;
     bool textures_ready;
 } Glass;
@@ -607,6 +641,23 @@ static void vk_unpack_glass_indicator(const QuadInst *companion, float ind[4], b
     *has_ind = true;
 }
 
+// Decodes a QUAD_GLASS_SHAPE (kind 7) companion record into rect ([cx, cy, w, h]), clip
+// ([kind, r_top, r_bottom, blend]) and radii ([index, count, 0, 0]) lanes. Non-finite lanes
+// become 0 and negative radii/blend clamp to 0 for shader safety.
+static void vk_unpack_glass_shape(const QuadInst *companion, VkGlassShape *out) {
+    memset(out, 0, sizeof(*out));
+    memcpy(out->rect, &companion->rect, sizeof(out->rect));
+    memcpy(out->clip, &companion->clip, sizeof(out->clip));
+    for (uint32_t k = 0u; k < 4u; k++) {
+        if (!isfinite(out->rect[k])) out->rect[k] = 0.0f;
+        if (!isfinite(out->clip[k])) out->clip[k] = 0.0f;
+    }
+    if (out->clip[1] < 0.0f) out->clip[1] = 0.0f;
+    if (out->clip[2] < 0.0f) out->clip[2] = 0.0f;
+    if (out->clip[3] < 0.0f) out->clip[3] = 0.0f;
+    vk_unpack_f16x4(out->radii, &companion->radii);
+}
+
 static uint32_t vk_unpack_quads(
     VkQuadGpu *dst, const QuadInst *q, uint32_t nq, const ClipRect *clips, uint32_t fb_cn,
     uint32_t quad_band_counts[BLOOD_VK_TEXT_BUCKETS], CardMarkers *markers,
@@ -619,6 +670,9 @@ static uint32_t vk_unpack_quads(
     QuadInst companion = {0};
     bool has_indicator = false;
     QuadInst indicator = {0};
+    VkGlassShape pending_shapes[4];
+    memset(pending_shapes, 0, sizeof(pending_shapes));
+    uint32_t pending_shape_n = 0u;
     for (uint32_t i = 0u; i < nq; i++) {
         uint32_t kind = q[i].kind;
         if (kind == VK_CARD_ROTATE || kind == VK_CARD_STRETCH) {
@@ -641,6 +695,13 @@ static uint32_t vk_unpack_quads(
             }
             continue;
         }
+        if (kind == UI_KIND_GLASS_SHAPE) {
+            if (pending_shape_n < 4u) {
+                vk_unpack_glass_shape(&q[i], &pending_shapes[pending_shape_n]);
+                pending_shape_n++;
+            }
+            continue;
+        }
         if (kind == UI_KIND_GLASS_INDICATOR) {
             indicator = q[i];
             has_indicator = true;
@@ -655,6 +716,8 @@ static uint32_t vk_unpack_quads(
         has_companion = false;
         bool pending_indicator = has_indicator;
         has_indicator = false;
+        uint32_t shape_n = pending_shape_n;
+        pending_shape_n = 0u;
         float rect[4], clip[4], clip_radii[4];
         memcpy(rect, &q[i].rect, sizeof(rect));
         if (!vk_finite4(rect)) continue;
@@ -705,6 +768,17 @@ static uint32_t vk_unpack_quads(
                 vk_unpack_glass_optics(&companion, glass[gi].opt);
                 vk_unpack_glass_indicator(pending_indicator ? &indicator : NULL,
                     glass[gi].ind, &glass[gi].has_ind);
+                memset(glass[gi].shapes, 0, sizeof(glass[gi].shapes));
+                for (uint32_t s = 0u; s < shape_n && s < 4u; s++) {
+                    glass[gi].shapes[s] = pending_shapes[s];
+                }
+                glass[gi].shape_count = shape_n < 4u ? shape_n : 4u;
+                glass[gi].shape_first = 0u;
+                if (shape_n > 0u) {
+                    float first_idx = pending_shapes[0].radii[0];
+                    glass[gi].shape_first = (isfinite(first_idx) && first_idx > 0.0f)
+                        ? (uint32_t)(first_idx + 0.5f) : 0u;
+                }
                 *glass_n = gi + 1u;
                 g->pad[0] = gi + 1u;
                 uint32_t bucket = ((flags & UI_FLAG_OVERLAY) ? 256u : 0u) | ui_draw_band(flags);
@@ -1324,15 +1398,22 @@ static void vk_glass_destroy_textures(BloodAndroidRenderer *r) {
     g->textures_ready = false;
 }
 
-// Dynamic UBO offset stride for one VkGlassIndicator slot: sizeof(VkGlassIndicator) rounded up to
-// the device's minUniformBufferOffsetAlignment (256 when unknown, per common desktop/mobile limit).
-static uint32_t vk_glass_ind_stride(const BloodAndroidRenderer *r) {
+// Dynamic UBO offset stride for one per-glass-item slot: `base` rounded up to the device's
+// minUniformBufferOffsetAlignment (256 when unknown, per common desktop/mobile limit).
+static uint32_t vk_glass_dyn_stride(const BloodAndroidRenderer *r, uint32_t base) {
     uint32_t align = r->min_ubo_align > 0u ? r->min_ubo_align : 256u;
     if (align < 16u) align = 16u;
     if (align > 4096u) align = 4096u;
-    uint32_t base = (uint32_t)sizeof(VkGlassIndicator);
     uint32_t stride = (base + align - 1u) / align * align;
     return stride < base ? base : stride;
+}
+
+static uint32_t vk_glass_ind_stride(const BloodAndroidRenderer *r) {
+    return vk_glass_dyn_stride(r, (uint32_t)sizeof(VkGlassIndicator));
+}
+
+static uint32_t vk_glass_shape_stride(const BloodAndroidRenderer *r) {
+    return vk_glass_dyn_stride(r, (uint32_t)sizeof(VkGlassShapesUbo));
 }
 
 static void vk_glass_destroy_ind(BloodAndroidRenderer *r, uint32_t slot) {
@@ -1351,10 +1432,30 @@ static void vk_glass_destroy_ind(BloodAndroidRenderer *r, uint32_t slot) {
     g->ind_cap[slot] = 0u;
 }
 
+static void vk_glass_destroy_shapes(BloodAndroidRenderer *r, uint32_t slot) {
+    Glass *g = &r->glass;
+    if (g->shape_mem[slot] != VK_NULL_HANDLE) {
+        if (g->shape_mapped[slot] != NULL && r->vk.UnmapMemory != NULL)
+            r->vk.UnmapMemory(r->device, g->shape_mem[slot]);
+        if (r->vk.FreeMemory != NULL) r->vk.FreeMemory(r->device, g->shape_mem[slot], NULL);
+        g->shape_mem[slot] = VK_NULL_HANDLE;
+    }
+    g->shape_mapped[slot] = NULL;
+    if (g->shape_buf[slot] != VK_NULL_HANDLE) {
+        if (r->vk.DestroyBuffer != NULL) r->vk.DestroyBuffer(r->device, g->shape_buf[slot], NULL);
+        g->shape_buf[slot] = VK_NULL_HANDLE;
+    }
+    g->shape_cap[slot] = 0u;
+}
+
 static void vk_glass_destroy_pipeline(BloodAndroidRenderer *r) {
     Glass *g = &r->glass;
-    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) vk_glass_destroy_ind(r, i);
+    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
+        vk_glass_destroy_ind(r, i);
+        vk_glass_destroy_shapes(r, i);
+    }
     g->ind_stride = 0u;
+    g->shape_stride = 0u;
     if (g->glass_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL)
         r->vk.DestroyPipeline(r->device, g->glass_pipeline, NULL);
     if (g->blur_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL)
@@ -1831,6 +1932,91 @@ static void vk_pack_glass_indicator(const VkGlassItem *item, VkGlassIndicator *o
     if (item != NULL && item->has_ind) {
         memcpy(out->ind, item->ind, sizeof(out->ind));
         out->flags[0] = 1.0f;
+    }
+}
+
+// Ensures the current frame slot's mapped shape-list UBO can hold `needed` dynamic-offset slots
+// and (re)writes binding 3 of that frame's glass descriptor set after any grow.
+static bool vk_glass_ensure_shape_buf(BloodAndroidRenderer *r, uint32_t slot, uint32_t needed) {
+    if (slot >= BLOOD_VK_FRAMES) return false;
+    Glass *g = &r->glass;
+    if (needed == 0u) needed = 1u;
+    if (needed > BLOOD_VK_MAX_QUADS) return false;
+    uint32_t stride = vk_glass_shape_stride(r);
+    if (g->shape_buf[slot] != VK_NULL_HANDLE && g->shape_mapped[slot] != NULL &&
+        needed <= g->shape_cap[slot] && g->shape_stride == stride) {
+        return true;
+    }
+    uint32_t cap = g->shape_cap[slot] == 0u ? 16u : g->shape_cap[slot];
+    while (cap < needed) cap = cap > BLOOD_VK_MAX_QUADS / 2u ? BLOOD_VK_MAX_QUADS : cap * 2u;
+    if (cap < needed || (size_t)cap > SIZE_MAX / (size_t)stride) return false;
+    VkDeviceSize size = (VkDeviceSize)cap * (VkDeviceSize)stride;
+
+    const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkBuffer buf_tmp = VK_NULL_HANDLE;
+    VkResult rc = r->vk.CreateBuffer(r->device, &bci, NULL, &buf_tmp);
+    if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+    VkBuffer buf = buf_tmp;
+
+    VkMemoryRequirements req;
+    r->vk.GetBufferMemoryRequirements(r->device, buf, &req);
+    uint32_t mt = vk_pick_vb_memory_type(&r->mem_props, req.memoryTypeBits);
+    if (mt == UINT32_MAX) { r->vk.DestroyBuffer(r->device, buf, NULL); return false; }
+
+    const VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = mt };
+    VkDeviceMemory mem_tmp = VK_NULL_HANDLE;
+    rc = r->vk.AllocateMemory(r->device, &mai, NULL, &mem_tmp);
+    if (rc != VK_SUCCESS) {
+        vk_note_err(r, rc);
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        return false;
+    }
+    VkDeviceMemory mem = mem_tmp;
+
+    rc = r->vk.BindBufferMemory(r->device, buf, mem, 0u);
+    if (rc != VK_SUCCESS) {
+        vk_note_err(r, rc);
+        r->vk.FreeMemory(r->device, mem, NULL);
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        return false;
+    }
+    void *mapped_tmp = NULL;
+    rc = r->vk.MapMemory(r->device, mem, 0u, req.size, 0u, &mapped_tmp);
+    if (rc != VK_SUCCESS || mapped_tmp == NULL) {
+        if (rc == VK_SUCCESS && r->vk.UnmapMemory != NULL) r->vk.UnmapMemory(r->device, mem);
+        else if (rc != VK_SUCCESS) vk_note_err(r, rc);
+        r->vk.FreeMemory(r->device, mem, NULL);
+        r->vk.DestroyBuffer(r->device, buf, NULL);
+        return false;
+    }
+    memset(mapped_tmp, 0, (size_t)req.size);
+
+    vk_glass_destroy_shapes(r, slot);
+    g->shape_buf[slot] = buf;
+    g->shape_mem[slot] = mem;
+    g->shape_mapped[slot] = (VkGlassShapesUbo *)mapped_tmp;
+    g->shape_cap[slot] = cap;
+    g->shape_stride = stride;
+
+    VkDescriptorBufferInfo info = { .buffer = buf, .offset = 0u, .range = (VkDeviceSize)sizeof(VkGlassShapesUbo) };
+    VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = g->glass_sets[slot], .dstBinding = 3u, .descriptorCount = 1u,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &info };
+    r->vk.UpdateDescriptorSets(r->device, 1u, &write, 0u, NULL);
+    return true;
+}
+
+// Copies one glass item's up to four shape records into its mapped dynamic UBO slot; absent
+// items write an all-zero slot (pc.flags bit 3 stays clear so the shader ignores it).
+static void vk_pack_glass_shapes(const VkGlassItem *item, VkGlassShapesUbo *out) {
+    memset(out, 0, sizeof(*out));
+    if (item == NULL || item->shape_count == 0u) return;
+    uint32_t n = item->shape_count < 4u ? item->shape_count : 4u;
+    for (uint32_t i = 0u; i < n; i++) {
+        memcpy(out->shapes[i].rect, item->shapes[i].rect, sizeof(out->shapes[i].rect));
+        memcpy(out->shapes[i].clip, item->shapes[i].clip, sizeof(out->shapes[i].clip));
     }
 }
 
@@ -2549,13 +2735,14 @@ static bool vk_glass_ensure_pipeline(BloodAndroidRenderer *r) {
         GLASS_CREATE(CreateSampler, sampler, sampler);
     }
     if (g->glass_dsl == VK_NULL_HANDLE) {
-        VkDescriptorSetLayoutBinding bindings[3] = {
+        VkDescriptorSetLayoutBinding bindings[4] = {
             { 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
             { 2u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 3u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
         };
         VkDescriptorSetLayoutCreateInfo dsl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 3u, .pBindings = bindings };
+            .bindingCount = 4u, .pBindings = bindings };
         GLASS_CREATE(CreateDescriptorSetLayout, dsl, glass_dsl);
     }
     if (g->blur_dsl == VK_NULL_HANDLE) {
@@ -2567,7 +2754,7 @@ static bool vk_glass_ensure_pipeline(BloodAndroidRenderer *r) {
     if (g->pool == VK_NULL_HANDLE) {
         VkDescriptorPoolSize sizes[2] = {
             { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u * BLOOD_VK_FRAMES + 3u },
-            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, BLOOD_VK_FRAMES },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2u * BLOOD_VK_FRAMES },
         };
         VkDescriptorPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             .maxSets = BLOOD_VK_FRAMES + 3u, .poolSizeCount = 2u, .pPoolSizes = sizes };
@@ -2586,6 +2773,7 @@ static bool vk_glass_ensure_pipeline(BloodAndroidRenderer *r) {
     }
     for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
         if (!vk_glass_ensure_ind_buf(r, i, 1u)) goto fail;
+        if (!vk_glass_ensure_shape_buf(r, i, 1u)) goto fail;
     }
     if (g->glass_layout == VK_NULL_HANDLE) {
         VkPushConstantRange range = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(VkGlassPushConstants) };
@@ -3002,6 +3190,7 @@ static bool vk_record_frame(
         }
         if (glass_ready && frame_idx < BLOOD_VK_FRAMES && draws->glass_count > 0u) {
             if (!vk_glass_ensure_ind_buf(r, frame_idx, draws->glass_count)) glass_ready = false;
+            if (glass_ready && !vk_glass_ensure_shape_buf(r, frame_idx, draws->glass_count)) glass_ready = false;
         }
     }
 
@@ -3089,14 +3278,20 @@ static bool vk_record_frame(
                 uint32_t gslot = glass_ix - 1u;
                 VkGlassIndicator *ind_dst = &r->glass.ind_mapped[frame_idx][gslot];
                 vk_pack_glass_indicator(gitem, ind_dst);
-                uint32_t ind_off = gslot * r->glass.ind_stride;
+                VkGlassShapesUbo *shape_dst = &r->glass.shape_mapped[frame_idx][gslot];
+                vk_pack_glass_shapes(gitem, shape_dst);
+                uint32_t dyn_offs[2] = { gslot * r->glass.ind_stride, gslot * r->glass.shape_stride };
                 r->vk.CmdBindDescriptorSets(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    r->glass.glass_layout, 0u, 1u, &r->glass.glass_sets[frame_idx], 1u, &ind_off);
+                    r->glass.glass_layout, 0u, 1u, &r->glass.glass_sets[frame_idx], 2u, dyn_offs);
                 VkGlassPushConstants gpc;
                 gpc.viewport_dp[0] = vp_w;
                 gpc.viewport_dp[1] = vp_h;
                 gpc.scale = s;
                 gpc.flags = rot | (vk_encoded(r->view_format) ? 4u : 0u);
+                if (gitem->shape_count > 0u) {
+                    uint32_t sc = gitem->shape_count < 4u ? gitem->shape_count : 4u;
+                    gpc.flags |= 8u | ((sc & 0xFu) << 8u);
+                }
                 memcpy(gpc.opt, draws->glass[glass_ix - 1u].opt, sizeof(gpc.opt));
                 r->vk.CmdPushConstants(f->cmd_buf, r->glass.glass_layout,
                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(gpc), &gpc);
@@ -3627,7 +3822,7 @@ static uint64_t blood_vk_present(
         bool has_glass_records = false;
         for (uint32_t i = 0u; i < nq && !has_glass_records; i++) {
             uint32_t kind = q[i].kind;
-            if (kind == UI_KIND_GLASS_OPTICS ||
+            if (kind == UI_KIND_GLASS_OPTICS || kind == UI_KIND_GLASS_SHAPE ||
                 ((q[i].flags & UI_FLAG_GLASS_MATERIAL) != 0u &&
                  (kind == UI_KIND_GLASS || kind == UI_KIND_GLASS_PILL))) {
                 has_glass_records = true;

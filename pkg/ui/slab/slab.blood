@@ -477,6 +477,12 @@ pub struct Style {
     /// nonzero group id share the snapshot opened by the first one (glass in a group does not see
     /// glass). Zero opens a fresh snapshot band for each box.
     glass_group: u32 = 0u32
+    /// Optional up to four SDF body shapes smooth-unioned into this glass body (`ui.GlassShapes`).
+    /// With `glass_optics`, the encoder emits one `QUAD_GLASS_SHAPE` companion per shape before the
+    /// optics companion, expands the glass quad to the union bounding box plus a `blend + thickness`
+    /// margin, and sets the merged-shape bit in the optics modes lane. `.None` (or `count == 0`)
+    /// keeps the single rounded-rect glass quad unchanged.
+    glass_shapes: Option<ui.GlassShapes> = Option.None
     /// Optional 2-stop linear gradient surface (`ui.QUAD_GRADIENT`).
     gradient: Option<ui.Gradient> = Option.None
 }

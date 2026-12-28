@@ -15,6 +15,16 @@ layout(set = 0, binding = 2) uniform GlassIndicator {
     vec4 ind;
     vec4 flags;
 } glass_ind;
+// Kind-7 blended multi-shape glass body companions (dynamic UBO at binding 3, 128 bytes):
+// up to four shape records; rect = [cx, cy, w, h], clip = [kind, r_top, r_bottom, blend].
+// pc.flags bit 3 marks a shape list and bits 8..11 carry the shape count (1..4).
+struct GlassShape {
+    vec4 rect;
+    vec4 clip;
+};
+layout(set = 0, binding = 3) uniform GlassShapeBuffer {
+    GlassShape shapes[4];
+} glass_shapes;
 
 layout(location = 0) in vec2 v_pt;
 layout(location = 1) flat in vec4 v_rect;
@@ -28,6 +38,9 @@ layout(location = 0) out vec4 out_color;
 
 const uint PC_ROT_MASK = 3u;
 const uint PC_ENCODED = 4u;
+const uint PC_SHAPE_LIST = 8u;
+const uint PC_SHAPE_COUNT_SHIFT = 8u;
+const uint PC_SHAPE_COUNT_MASK = 15u;
 const uint QUAD_SQUIRCLE = 1u;
 const vec3 LUMA_WEIGHTS = vec3(0.2126, 0.7152, 0.0722);
 
@@ -120,6 +133,70 @@ float glass_sdf(vec2 p, vec2 half_size, vec4 radii, bool squircle) {
         return squircle_sdf(p, half_size, r);
     }
     return rrect_sdf(p, half_size, r);
+}
+
+// Foundation sdfRRectAsym: independent top/bottom corner radii, mixed across the horizontal
+// centreline with a 2 pt half-width so the SDF and gradient stay continuous there.
+float rrect_asym_sdf(vec2 p, vec2 half_size, float r_top, float r_bottom) {
+    float shortest = min(half_size.x, half_size.y);
+    r_top = clamp(r_top, 0.0, shortest);
+    r_bottom = clamp(r_bottom, 0.0, shortest);
+    if (r_top == r_bottom) {
+        return rrect_sdf(p, half_size, r_top);
+    }
+    float dT = rrect_sdf(p, half_size, r_top);
+    float dB = rrect_sdf(p, half_size, r_bottom);
+    float t = smoothstep(-2.0, 2.0, p.y);
+    return mix(dT, dB, t);
+}
+
+// Blended multi-shape body field (QUAD_GLASS_SHAPE, kind 7): one SDF per shape record.
+// type 1 is a symmetric Foundation squircle, type 3 (and any other type in v1) a roundrect
+// with independent r_top/r_bottom radii.
+float shape_sdf(int i, vec2 pt) {
+    vec4 r = glass_shapes.shapes[i].rect;
+    vec4 c = glass_shapes.shapes[i].clip;
+    vec2 half_size = max(r.zw * 0.5, vec2(1e-4));
+    vec2 p = pt - r.xy;
+    float r_top = max(c.y, 0.0);
+    float r_bottom = max(c.z, 0.0);
+    if (c.x > 0.5 && c.x < 1.5) {
+        float r = min(r_top, min(half_size.x, half_size.y));
+        if (r > 0.01) {
+            return squircle_sdf(p, half_size, r);
+        }
+        return rrect_sdf(p, half_size, 0.0);
+    }
+    return rrect_asym_sdf(p, half_size, r_top, r_bottom);
+}
+
+float smooth_union_sdf(float d1, float d2, float k) {
+    if (k <= 0.0) {
+        return min(d1, d2);
+    }
+    float e = max(k - abs(d1 - d2), 0.0);
+    return min(d1, d2) - e * e * 0.25 / k;
+}
+
+// Symmetric forward + backward left fold, averaged 0.5 like Foundation sceneSDF.
+float scene_sdf(vec2 pt, int count, float k) {
+    if (count <= 0) {
+        return 1e9;
+    }
+    int n = count < 4 ? count : 4;
+    float kk = max(k, 0.0);
+    float fwd = shape_sdf(0, pt);
+    for (int i = 1; i < n; i++) {
+        fwd = smooth_union_sdf(fwd, shape_sdf(i, pt), kk);
+    }
+    if (n <= 1 || kk <= 0.0) {
+        return fwd;
+    }
+    float bwd = shape_sdf(n - 1, pt);
+    for (int i = n - 2; i >= 0; i--) {
+        bwd = smooth_union_sdf(bwd, shape_sdf(i, pt), kk);
+    }
+    return 0.5 * (fwd + bwd);
 }
 
 vec3 linear_to_encoded(vec3 l) {
@@ -236,8 +313,41 @@ void main() {
     vec2 local = v_pt - v_rect.xy;
     vec2 half_sz = max(v_rect.zw * 0.5, vec2(1e-4));
     vec2 p = local - half_sz;
-    float d = glass_sdf(p, half_sz, v_radii, squircle);
-    float fill_mask = clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
+    bool merged_field = (int(round(pc.opt[6].x)) & 4) != 0;
+    uint shape_count_raw = (pc.flags >> PC_SHAPE_COUNT_SHIFT) & PC_SHAPE_COUNT_MASK;
+    int shape_count = ((pc.flags & PC_SHAPE_LIST) != 0u)
+        ? int(shape_count_raw < 4u ? shape_count_raw : 4u) : 0;
+    bool use_merged = merged_field && shape_count > 0;
+    float d = 0.0;
+    float fill_mask = 0.0;
+    vec2 merged_grad = vec2(0.0);
+    float merged_grad_mag = 0.0;
+    float merged_sd_n = 0.0;
+    vec2 merged_grad_unit = vec2(0.0);
+    if (use_merged) {
+        float blend = glass_shapes.shapes[0].clip.w;
+        if (!(blend > 0.0)) {
+            blend = 0.0;
+        }
+        if (blend > 1e4) {
+            blend = 1e4;
+        }
+        float sd = scene_sdf(v_pt, shape_count, blend);
+        float geps = 1.0 / 3.0;
+        float sdxp = scene_sdf(v_pt + vec2(geps, 0.0), shape_count, blend);
+        float sdxm = scene_sdf(v_pt - vec2(geps, 0.0), shape_count, blend);
+        float sdyp = scene_sdf(v_pt + vec2(0.0, geps), shape_count, blend);
+        float sdym = scene_sdf(v_pt - vec2(0.0, geps), shape_count, blend);
+        merged_grad = vec2(sdxp - sdxm, sdyp - sdym) / (2.0 * geps);
+        merged_grad_mag = length(merged_grad);
+        merged_sd_n = merged_grad_mag > 0.1 ? sd / merged_grad_mag : sd;
+        merged_grad_unit = merged_grad_mag > 1e-4 ? merged_grad / merged_grad_mag : vec2(0.0);
+        d = merged_sd_n;
+        fill_mask = clamp(0.5 - merged_sd_n / (2.0 * aa), 0.0, 1.0);
+    } else {
+        d = glass_sdf(p, half_sz, v_radii, squircle);
+        fill_mask = clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
+    }
     float cov = fill_mask * clip_cov;
     if (cov <= 0.0005) {
         discard;
@@ -297,15 +407,26 @@ void main() {
     }
 
     // ---- SDF gradient / bevel surface normal (Foundation geometry pass) ----
-    float eps = 1.0 / 3.0;
-    float dx = glass_sdf(p + vec2(eps, 0.0), half_sz, v_radii, squircle)
-             - glass_sdf(p - vec2(eps, 0.0), half_sz, v_radii, squircle);
-    float dy = glass_sdf(p + vec2(0.0, eps), half_sz, v_radii, squircle)
-             - glass_sdf(p - vec2(0.0, eps), half_sz, v_radii, squircle);
-    vec2 grad = vec2(dx, dy) / (2.0 * eps);
-    float grad_mag = length(grad);
-    float sd_n = grad_mag > 0.1 ? d / grad_mag : d;
-    vec2 grad_unit = grad_mag > 1e-4 ? grad / grad_mag : vec2(0.0);
+    vec2 grad;
+    float grad_mag;
+    float sd_n;
+    vec2 grad_unit;
+    if (use_merged) {
+        grad = merged_grad;
+        grad_mag = merged_grad_mag;
+        sd_n = merged_sd_n;
+        grad_unit = merged_grad_unit;
+    } else {
+        float eps = 1.0 / 3.0;
+        float dx = glass_sdf(p + vec2(eps, 0.0), half_sz, v_radii, squircle)
+                 - glass_sdf(p - vec2(eps, 0.0), half_sz, v_radii, squircle);
+        float dy = glass_sdf(p + vec2(0.0, eps), half_sz, v_radii, squircle)
+                 - glass_sdf(p - vec2(0.0, eps), half_sz, v_radii, squircle);
+        grad = vec2(dx, dy) / (2.0 * eps);
+        grad_mag = length(grad);
+        sd_n = grad_mag > 0.1 ? d / grad_mag : d;
+        grad_unit = grad_mag > 1e-4 ? grad / grad_mag : vec2(0.0);
+    }
 
     bool has_bevel = thickness > 0.001;
     float n_cos = 0.0;

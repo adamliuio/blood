@@ -3736,6 +3736,7 @@ static VkDescriptorSet g_desc_log_sets[128];
 static VkPipelineLayout g_desc_log_layout[128];
 static uint32_t g_desc_log_dyn_count[128];
 static uint32_t g_desc_log_dyn_off[128];
+static uint32_t g_desc_log_dyn_off1[128];
 static int g_desc_log_count = 0;
 
 static VKAPI_ATTR void VKAPI_CALL stub_CmdBindDescriptorSets(
@@ -3749,6 +3750,7 @@ static VKAPI_ATTR void VKAPI_CALL stub_CmdBindDescriptorSets(
         g_desc_log_sets[i] = (sets != NULL && count > 0u) ? sets[0] : VK_NULL_HANDLE;
         g_desc_log_dyn_count[i] = dyn_count;
         g_desc_log_dyn_off[i] = (dyn_offsets != NULL && dyn_count > 0u) ? dyn_offsets[0] : 0u;
+        g_desc_log_dyn_off1[i] = (dyn_offsets != NULL && dyn_count > 1u) ? dyn_offsets[1] : 0u;
     }
 }
 
@@ -4714,6 +4716,25 @@ static QuadInst make_glass_indicator(float activity, float rim_thickness, float 
     return c;
 }
 
+// f16 bit patterns for the exact small integers 0..4 used in shape index/count lanes.
+static uint16_t half_small(uint32_t v) {
+    static const uint16_t bits[5] = { 0x0000u, 0x3C00u, 0x4000u, 0x4200u, 0x4400u };
+    return v < 5u ? bits[v] : 0x0000u;
+}
+
+static QuadInst make_glass_shape(float cx, float cy, float w, float h, float kind,
+                                 float r_top, float r_bottom, float blend,
+                                 uint32_t index, uint32_t count, bool overlay, uint32_t band) {
+    QuadInst c;
+    memset(&c, 0, sizeof(c));
+    c.kind = UI_KIND_GLASS_SHAPE;
+    c.flags = (overlay ? UI_FLAG_OVERLAY : 0u) | ((band & 0xFFu) << UI_FLAG_DRAW_BAND_SHIFT);
+    c.rect = (blood_f32x4){ cx, cy, w, h };
+    c.clip = (blood_f32x4){ kind, r_top, r_bottom, blend };
+    set_f16x4(&c.radii, half_small(index), half_small(count), 0x0000u, 0x0000u);
+    return c;
+}
+
 static QuadInst make_glass_quad(bool overlay, uint32_t band, bool material) {
     QuadInst q = make_valid_quad();
     q.kind = UI_KIND_GLASS;
@@ -4775,6 +4796,9 @@ static int test_glass_parsing(void) {
     // No kind-8 companion: indicator defaults are stored with has_ind false.
     CHECK(!items[0].has_ind && items[0].ind[0] == 1.0f && items[0].ind[1] == 0.5f &&
           items[0].ind[2] == 1.5f && items[0].ind[3] == 0.0f);
+    // No kind-7 shape list: zero shapes, first index 0, zeroed lanes.
+    CHECK(items[0].shape_count == 0u && items[0].shape_first == 0u &&
+          items[0].shapes[0].rect[0] == 0.0f && items[0].shapes[0].clip[3] == 0.0f);
     CHECK(markers.count == 0u);
 
     // Three-record chain: kind 8 indicator, kind 6 optics, glass quad. Both companions are
@@ -4967,6 +4991,142 @@ static int test_glass_parsing(void) {
     CHECK(has_ind && ind[0] == 0.0f && ind[1] == 0.0f && ind[2] == 1.5f && ind[3] == 0.0f);
     vk_unpack_glass_indicator(NULL, ind, &has_ind);
     CHECK(!has_ind && ind[0] == 1.0f && ind[1] == 0.5f && ind[2] == 1.5f && ind[3] == 0.0f);
+
+    // Kind-7 shape list chain: shape0, shape1, indicator, optics, glass. All companions are
+    // zero-draw, shape lanes land on the glass item with parsed count, first index and blend k,
+    // and the indicator still decodes alongside them.
+    memset(dst, 0, sizeof(dst));
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    memset(blur, 0, sizeof(blur));
+    memset(items, 0, sizeof(items));
+    gn = 0u;
+    QuadInst shape_chain[6] = {
+        make_glass_shape(30.0f, 24.0f, 28.0f, 28.0f, 3.0f, 9.0f, 4.0f, 12.0f, 0u, 2u, false, 3u),
+        make_glass_shape(62.0f, 24.0f, 28.0f, 28.0f, 3.0f, 4.0f, 9.0f, 12.0f, 1u, 2u, false, 3u),
+        make_glass_indicator(0.25f, 0.5f, 1.5f, 0.6f, false, 3u),
+        make_glass_companion(5.0f, 14.0f, false, 3u),
+        make_glass_quad(false, 3u, true),
+        make_band_quad(3u, false),
+    };
+    n = vk_unpack_quads(dst, shape_chain, 6u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur);
+    CHECK(n == 2u && gn == 1u && counts[3] == 2u && bands[3] == 1u);
+    CHECK(items[0].quad == 0u && dst[0].pad[0] == 1u && dst[0].meta[0] == UI_KIND_GLASS);
+    CHECK(items[0].shape_count == 2u && items[0].shape_first == 0u && items[0].has_ind);
+    CHECK(items[0].ind[0] == 0.25f && items[0].ind[3] == 0.6f);
+    CHECK(items[0].shapes[0].rect[0] == 30.0f && items[0].shapes[0].rect[1] == 24.0f &&
+          items[0].shapes[0].rect[2] == 28.0f && items[0].shapes[0].rect[3] == 28.0f);
+    CHECK(items[0].shapes[0].clip[0] == 3.0f && items[0].shapes[0].clip[1] == 9.0f &&
+          items[0].shapes[0].clip[2] == 4.0f && items[0].shapes[0].clip[3] == 12.0f);
+    CHECK(items[0].shapes[0].radii[0] == 0.0f && items[0].shapes[0].radii[1] == 2.0f);
+    CHECK(items[0].shapes[1].rect[0] == 62.0f && items[0].shapes[1].clip[1] == 4.0f &&
+          items[0].shapes[1].clip[2] == 9.0f && items[0].shapes[1].clip[3] == 12.0f);
+    CHECK(items[0].shapes[1].radii[0] == 1.0f && items[0].shapes[1].radii[1] == 2.0f);
+
+    // More than four shape records clamp to four parsed shapes; shape_first reads the first
+    // record's index lane.
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    memset(items, 0, sizeof(items));
+    gn = 0u;
+    QuadInst many[7] = {
+        make_glass_shape(10.0f, 10.0f, 8.0f, 8.0f, 1.0f, 4.0f, 4.0f, 3.0f, 2u, 5u, false, 2u),
+        make_glass_shape(20.0f, 10.0f, 8.0f, 8.0f, 3.0f, 2.0f, 4.0f, 3.0f, 3u, 5u, false, 2u),
+        make_glass_shape(30.0f, 10.0f, 8.0f, 8.0f, 3.0f, 2.0f, 4.0f, 3.0f, 4u, 5u, false, 2u),
+        make_glass_shape(40.0f, 10.0f, 8.0f, 8.0f, 3.0f, 2.0f, 4.0f, 3.0f, 0u, 5u, false, 2u),
+        make_glass_shape(50.0f, 10.0f, 8.0f, 8.0f, 3.0f, 2.0f, 4.0f, 3.0f, 1u, 5u, false, 2u),
+        make_glass_companion(2.0f, 10.0f, false, 2u),
+        make_glass_quad(false, 2u, true),
+    };
+    CHECK(vk_unpack_quads(dst, many, 7u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur) == 1u);
+    CHECK(gn == 1u && items[0].shape_count == 4u && items[0].shape_first == 2u);
+    CHECK(items[0].shapes[0].clip[0] == 1.0f && items[0].shapes[0].rect[0] == 10.0f);
+    CHECK(items[0].shapes[3].rect[0] == 40.0f && items[0].shapes[3].clip[3] == 3.0f);
+
+    // Shape records alone draw nothing and never mark a glass band.
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    memset(blur, 0, sizeof(blur));
+    gn = 0u;
+    QuadInst lone_shapes[2] = {
+        make_glass_shape(30.0f, 24.0f, 28.0f, 28.0f, 3.0f, 9.0f, 4.0f, 12.0f, 0u, 2u, false, 3u),
+        make_glass_shape(62.0f, 24.0f, 28.0f, 28.0f, 3.0f, 4.0f, 9.0f, 12.0f, 1u, 2u, false, 3u),
+    };
+    CHECK(vk_unpack_quads(dst, lone_shapes, 2u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur) == 0u);
+    CHECK(gn == 0u && bands[3] == 0u && counts[3] == 0u);
+
+    // Shapes + optics + non-glass quad consume the companions without creating glass.
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    gn = 0u;
+    QuadInst shape_then_normal[3] = {
+        make_glass_shape(30.0f, 24.0f, 28.0f, 28.0f, 3.0f, 9.0f, 4.0f, 12.0f, 0u, 1u, false, 3u),
+        make_glass_companion(5.0f, 20.0f, false, 3u),
+        make_band_quad(3u, false),
+    };
+    CHECK(vk_unpack_quads(dst, shape_then_normal, 3u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur) == 1u);
+    CHECK(gn == 0u && dst[0].pad[0] == 0u && bands[3] == 0u && counts[3] == 1u);
+
+    // Shapes + glass without kind 6 stays legacy (shapes consumed, no glass item).
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    gn = 0u;
+    QuadInst shape_no_optic[2] = {
+        make_glass_shape(30.0f, 24.0f, 28.0f, 28.0f, 3.0f, 9.0f, 4.0f, 12.0f, 0u, 1u, false, 3u),
+        make_glass_quad(false, 3u, true),
+    };
+    CHECK(vk_unpack_quads(dst, shape_no_optic, 2u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur) == 1u);
+    CHECK(gn == 0u && dst[0].pad[0] == 0u && bands[3] == 0u && counts[3] == 1u);
+
+    // A shape chain followed by a legacy chain does not leak shapes into the second glass item.
+    memset(counts, 0, sizeof(counts));
+    memset(bands, 0, sizeof(bands));
+    memset(items, 0, sizeof(items));
+    gn = 0u;
+    QuadInst shape_then_legacy[5] = {
+        make_glass_shape(30.0f, 24.0f, 28.0f, 28.0f, 3.0f, 9.0f, 4.0f, 12.0f, 0u, 1u, false, 2u),
+        make_glass_companion(2.0f, 10.0f, false, 2u),
+        make_glass_quad(false, 2u, true),
+        make_glass_companion(9.0f, 12.0f, false, 2u),
+        make_glass_quad(false, 2u, true),
+    };
+    CHECK(vk_unpack_quads(dst, shape_then_legacy, 5u, NULL, 0u, counts, &markers,
+        items, 4u, &gn, bands, blur) == 2u);
+    CHECK(gn == 2u && items[0].shape_count == 1u && items[1].shape_count == 0u);
+
+    // Invalid shape lanes sanitize: non-finite values become 0, negative radii/blend clamp 0.
+    QuadInst bad_shape = make_glass_shape(30.0f, 24.0f, 28.0f, 28.0f, 3.0f, 9.0f, 4.0f, 12.0f, 0u, 1u, false, 1u);
+    bad_shape.rect = (blood_f32x4){ NAN, INFINITY, 10.0f, -INFINITY };
+    bad_shape.clip = (blood_f32x4){ 3.0f, -5.0f, NAN, -3.0f };
+    VkGlassShape parsed_shape;
+    vk_unpack_glass_shape(&bad_shape, &parsed_shape);
+    CHECK(parsed_shape.rect[0] == 0.0f && parsed_shape.rect[1] == 0.0f &&
+          parsed_shape.rect[2] == 10.0f && parsed_shape.rect[3] == 0.0f);
+    CHECK(parsed_shape.clip[0] == 3.0f && parsed_shape.clip[1] == 0.0f &&
+          parsed_shape.clip[2] == 0.0f && parsed_shape.clip[3] == 0.0f);
+
+    // Shape UBO packing: present copies rect/clip lanes and zeroes unused slots, absent zeroes all.
+    VkGlassItem pack_item;
+    memset(&pack_item, 0, sizeof(pack_item));
+    pack_item.shape_count = 2u;
+    memcpy(pack_item.shapes[0].rect, (float[4]){ 30.0f, 24.0f, 28.0f, 28.0f }, 16);
+    memcpy(pack_item.shapes[0].clip, (float[4]){ 3.0f, 9.0f, 4.0f, 12.0f }, 16);
+    memcpy(pack_item.shapes[1].rect, (float[4]){ 62.0f, 24.0f, 28.0f, 28.0f }, 16);
+    memcpy(pack_item.shapes[1].clip, (float[4]){ 1.0f, 8.0f, 8.0f, 12.0f }, 16);
+    VkGlassShapesUbo shape_ubo;
+    memset(&shape_ubo, 0xAA, sizeof(shape_ubo));
+    vk_pack_glass_shapes(&pack_item, &shape_ubo);
+    CHECK(shape_ubo.shapes[0].rect[0] == 30.0f && shape_ubo.shapes[0].clip[3] == 12.0f);
+    CHECK(shape_ubo.shapes[1].rect[0] == 62.0f && shape_ubo.shapes[1].clip[0] == 1.0f);
+    CHECK(shape_ubo.shapes[2].rect[0] == 0.0f && shape_ubo.shapes[3].clip[3] == 0.0f);
+    pack_item.shape_count = 0u;
+    vk_pack_glass_shapes(&pack_item, &shape_ubo);
+    CHECK(shape_ubo.shapes[0].rect[0] == 0.0f && shape_ubo.shapes[0].clip[0] == 0.0f);
     return 0;
 }
 
@@ -5068,6 +5228,9 @@ typedef struct { VkDeviceMemory mem; void *ptr; size_t size; bool live; } GStubM
 static GStubMem g_gstub_mems[GSTUB_MEMS];
 static VkImageCreateInfo g_gstub_image_log[8];
 static uint32_t g_gstub_dsl_bindings[4];
+static uint32_t g_gstub_dsl_binding_num[4][4];
+static VkDescriptorType g_gstub_dsl_binding_type[4][4];
+static VkShaderStageFlags g_gstub_dsl_binding_stage[4][4];
 static uint32_t g_gstub_layout_pc_size[4];
 static uint32_t g_gstub_pool_max_sets = 0u;
 static uint32_t g_gstub_pool_desc_count = 0u;
@@ -5101,6 +5264,9 @@ static void gstub_reset(void) {
     g_gstub_pipelines = 0;
     memset(g_gstub_last_writes, 0, sizeof(g_gstub_last_writes));
     memset(g_gstub_dsl_bindings, 0, sizeof(g_gstub_dsl_bindings));
+    memset(g_gstub_dsl_binding_num, 0, sizeof(g_gstub_dsl_binding_num));
+    memset(g_gstub_dsl_binding_type, 0, sizeof(g_gstub_dsl_binding_type));
+    memset(g_gstub_dsl_binding_stage, 0, sizeof(g_gstub_dsl_binding_stage));
     memset(g_gstub_layout_pc_size, 0, sizeof(g_gstub_layout_pc_size));
     memset(g_gstub_image_log, 0, sizeof(g_gstub_image_log));
     memset(g_gstub_gp_pass, 0, sizeof(g_gstub_gp_pass));
@@ -5253,7 +5419,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL gstub_CreateDescriptorSetLayout(
     VkDevice d, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *a,
     VkDescriptorSetLayout *out) {
     (void)d; (void)a;
-    if (g_gstub_dsls < 4 && ci != NULL) g_gstub_dsl_bindings[g_gstub_dsls] = ci->bindingCount;
+    if (g_gstub_dsls < 4 && ci != NULL) {
+        g_gstub_dsl_bindings[g_gstub_dsls] = ci->bindingCount;
+        for (uint32_t i = 0u; i < ci->bindingCount && i < 4u && ci->pBindings != NULL; i++) {
+            g_gstub_dsl_binding_num[g_gstub_dsls][i] = ci->pBindings[i].binding;
+            g_gstub_dsl_binding_type[g_gstub_dsls][i] = ci->pBindings[i].descriptorType;
+            g_gstub_dsl_binding_stage[g_gstub_dsls][i] = ci->pBindings[i].stageFlags;
+        }
+    }
     g_gstub_dsls++;
     *out = FAKE_HANDLE(VkDescriptorSetLayout, ++g_gstub_seq);
     return VK_SUCCESS;
@@ -5415,33 +5588,42 @@ static int test_glass_pipeline(void) {
     CHECK(g_gstub_layouts == 2);
     CHECK(g_gstub_layout_pc_size[0] == sizeof(VkGlassPushConstants));
     CHECK(g_gstub_layout_pc_size[1] == sizeof(VkBlurPushConstants));
-    CHECK(g_gstub_dsls == 2 && g_gstub_dsl_bindings[0] == 3u && g_gstub_dsl_bindings[1] == 1u);
-    CHECK(g_gstub_pool_max_sets == 5u && g_gstub_pool_desc_count == 7u && g_gstub_pool_desc_count2 == 2u);
+    CHECK(g_gstub_dsls == 2 && g_gstub_dsl_bindings[0] == 4u && g_gstub_dsl_bindings[1] == 1u);
+    CHECK(g_gstub_dsl_binding_num[0][0] == 0u && g_gstub_dsl_binding_num[0][1] == 1u &&
+          g_gstub_dsl_binding_num[0][2] == 2u && g_gstub_dsl_binding_num[0][3] == 3u);
+    CHECK(g_gstub_dsl_binding_type[0][2] == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
+          g_gstub_dsl_binding_type[0][3] == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
+    CHECK(g_gstub_dsl_binding_stage[0][3] == VK_SHADER_STAGE_FRAGMENT_BIT);
+    CHECK(g_gstub_pool_max_sets == 5u && g_gstub_pool_desc_count == 7u && g_gstub_pool_desc_count2 == 4u);
     CHECK(g_gstub_alloc_sets == 5);
     CHECK(r.glass.glass_sets[0] != VK_NULL_HANDLE && r.glass.glass_sets[1] != VK_NULL_HANDLE &&
           r.glass.glass_sets[0] != r.glass.glass_sets[1] &&
           r.glass.blur_sets[0] != VK_NULL_HANDLE &&
           r.glass.blur_sets[0] != r.glass.blur_sets[1] &&
           r.glass.blur_sets[1] != r.glass.blur_sets[2]);
-    // Per-frame host-visible mapped indicator UBOs: 16 slots of 256-byte dynamic-aligned stride.
-    CHECK(g_gstub_buffers == 2 && g_gstub_maps == 2 && g_gstub_maps == 2);
+    // Per-frame host-visible mapped indicator and shape UBOs: 16 slots of 256-byte stride.
+    CHECK(g_gstub_buffers == 4 && g_gstub_maps == 4);
     CHECK(r.glass.ind_buf[0] != VK_NULL_HANDLE && r.glass.ind_buf[1] != VK_NULL_HANDLE &&
           r.glass.ind_mapped[0] != NULL && r.glass.ind_mapped[1] != NULL);
+    CHECK(r.glass.shape_buf[0] != VK_NULL_HANDLE && r.glass.shape_buf[1] != VK_NULL_HANDLE &&
+          r.glass.shape_mapped[0] != NULL && r.glass.shape_mapped[1] != NULL);
     CHECK(r.glass.ind_cap[0] == 16u && r.glass.ind_cap[1] == 16u && r.glass.ind_stride == 256u);
+    CHECK(r.glass.shape_cap[0] == 16u && r.glass.shape_cap[1] == 16u && r.glass.shape_stride == 256u);
     CHECK(g_gstub_last_buf_ci.usage == VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT &&
           g_gstub_last_buf_ci.size == 16u * 256u);
-    CHECK(g_gstub_update_calls == 2u && g_gstub_update_writes == 1);
-    // Each per-frame buffer creation wrote binding 2 of its own frame's glass descriptor set.
+    CHECK(g_gstub_update_calls == 4u && g_gstub_update_writes == 1);
+    // The last per-frame buffer creation wrote binding 3 of frame slot 1's glass descriptor set.
     CHECK(g_gstub_last_writes[0].dstSet == r.glass.glass_sets[1]);
-    CHECK(g_gstub_last_writes[0].dstBinding == 2u);
+    CHECK(g_gstub_last_writes[0].dstBinding == 3u);
     CHECK(g_gstub_last_writes[0].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
     CHECK(g_gstub_last_writes[0].pBufferInfo != NULL &&
-          g_gstub_last_writes[0].pBufferInfo->buffer == r.glass.ind_buf[1]);
+          g_gstub_last_writes[0].pBufferInfo->buffer == r.glass.shape_buf[1] &&
+          g_gstub_last_writes[0].pBufferInfo->range == sizeof(VkGlassShapesUbo));
     CHECK(g_gstub_samplers == 1 && g_gstub_fbs == 1); // scene load fb
     // Idempotent on a second call.
     CHECK(vk_glass_ensure_pipeline(&r));
     CHECK(g_create_graphics_pipelines_calls == 2 && g_create_render_pass_calls == 2);
-    CHECK(g_gstub_buffers == 2 && g_gstub_update_calls == 2);
+    CHECK(g_gstub_buffers == 4 && g_gstub_update_calls == 4);
 
     // Capture (full-res) and two half-res blur targets created lazily on first use.
     CHECK(vk_glass_ensure_textures(&r));
@@ -5457,7 +5639,7 @@ static int test_glass_pipeline(void) {
         CHECK(g_gstub_image_log[i].extent.width == 32u && g_gstub_image_log[i].extent.height == 32u);
         CHECK(g_gstub_image_log[i].format == r.view_format);
     }
-    CHECK(g_gstub_update_calls == 3 && g_gstub_update_writes == 7);
+    CHECK(g_gstub_update_calls == 5 && g_gstub_update_writes == 7);
     for (int i = 0; i < 7; i++) {
         CHECK(g_gstub_last_writes[i].descriptorCount == 1u);
         CHECK(g_gstub_last_writes[i].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -5472,7 +5654,7 @@ static int test_glass_pipeline(void) {
     CHECK(g_gstub_last_writes[4].dstBinding == 0u && g_gstub_last_writes[5].dstBinding == 0u &&
           g_gstub_last_writes[6].dstBinding == 0u);
     CHECK(vk_glass_ensure_textures(&r));
-    CHECK(g_gstub_images == 3 && g_gstub_update_calls == 3);
+    CHECK(g_gstub_images == 3 && g_gstub_update_calls == 5);
 
     // Resize destroys and recreates capture/blur at the new extent and blur half size.
     r.extent = (VkExtent2D){ 96u, 48u };
@@ -5484,7 +5666,7 @@ static int test_glass_pipeline(void) {
     CHECK(g_gstub_images == 6 && g_gstub_image_log[3].extent.width == 96u &&
           g_gstub_image_log[3].extent.height == 48u && g_gstub_image_log[4].extent.width == 48u &&
           g_gstub_image_log[4].extent.height == 24u);
-    CHECK(g_gstub_update_calls == 4 && g_gstub_update_writes == 7);
+    CHECK(g_gstub_update_calls == 6 && g_gstub_update_writes == 7);
 
     vk_glass_destroy(&r);
     CHECK(!r.glass.pipeline_ready && !r.glass.textures_ready);
@@ -5493,7 +5675,10 @@ static int test_glass_pipeline(void) {
     CHECK(r.glass.glass_sets[0] == VK_NULL_HANDLE && r.glass.glass_sets[1] == VK_NULL_HANDLE &&
           r.glass.ind_buf[0] == VK_NULL_HANDLE && r.glass.ind_buf[1] == VK_NULL_HANDLE &&
           r.glass.ind_mapped[0] == NULL && r.glass.ind_mapped[1] == NULL && r.glass.ind_stride == 0u);
-    CHECK(g_gstub_destroy_buffers == 2 && g_gstub_unmaps == 2);
+    CHECK(r.glass.shape_buf[0] == VK_NULL_HANDLE && r.glass.shape_buf[1] == VK_NULL_HANDLE &&
+          r.glass.shape_mapped[0] == NULL && r.glass.shape_mapped[1] == NULL &&
+          r.glass.shape_stride == 0u);
+    CHECK(g_gstub_destroy_buffers == 4 && g_gstub_unmaps == 4);
     CHECK(g_destroy_pipeline_calls >= 2);
 
     // Unsupported linear-sampled color attachment format: clean fallback, no partial pass.
@@ -5537,6 +5722,7 @@ static void glass_reset_frame_logs(void) {
     memset(g_desc_log_layout, 0, sizeof(g_desc_log_layout));
     memset(g_desc_log_dyn_count, 0, sizeof(g_desc_log_dyn_count));
     memset(g_desc_log_dyn_off, 0, sizeof(g_desc_log_dyn_off));
+    memset(g_desc_log_dyn_off1, 0, sizeof(g_desc_log_dyn_off1));
     memset(g_copy_log_src, 0, sizeof(g_copy_log_src));
     memset(g_copy_log_dst, 0, sizeof(g_copy_log_dst));
     memset(g_draw_log_vertices, 0, sizeof(g_draw_log_vertices));
@@ -5575,18 +5761,22 @@ static int test_glass_frame(void) {
     CHECK(g_last_glass_pc.opt[2][0] == 0.25f && g_last_glass_pc.opt[2][3] == 2.0f);
     CHECK(g_last_glass_pc.opt[4][1] == 0.125f && g_last_glass_pc.opt[5][0] == 8.0f);
     CHECK(g_last_glass_pc.opt[6][0] == 3.0f && g_last_glass_pc.opt[6][3] == 0.75f);
-    // No kind 8 companion: the frame's indicator UBO slot carries absent defaults (presence 0).
-    CHECK(g_gstub_update_calls == 3); // binding-2 writes (2) + texture write (1), no grow
+    // No kind 8/7 companions: indicator UBO carries absent defaults (presence 0), shape UBO is
+    // zeroed, and the push-constant flags gain neither the shape-list bit nor a count.
+    CHECK(g_gstub_update_calls == 5); // binding-2/3 writes (4) + texture write (1), no grow
     CHECK(r.glass.ind_mapped[0][0].flags[0] == 0.0f && r.glass.ind_mapped[0][0].ind[0] == 1.0f &&
           r.glass.ind_mapped[0][0].ind[1] == 0.5f && r.glass.ind_mapped[0][0].ind[2] == 1.5f &&
           r.glass.ind_mapped[0][0].ind[3] == 0.0f);
+    CHECK(r.glass.shape_mapped[0][0].shapes[0].rect[0] == 0.0f &&
+          r.glass.shape_mapped[0][0].shapes[3].clip[3] == 0.0f);
     {
         int glass_binds = 0;
         for (int i = 0; i < g_desc_log_count; i++) {
             if (g_desc_log_layout[i] != r.glass.glass_layout) continue;
             glass_binds++;
             CHECK(g_desc_log_sets[i] == r.glass.glass_sets[0]);
-            CHECK(g_desc_log_dyn_count[i] == 1u && g_desc_log_dyn_off[i] == 0u);
+            CHECK(g_desc_log_dyn_count[i] == 2u && g_desc_log_dyn_off[i] == 0u &&
+                  g_desc_log_dyn_off1[i] == 0u);
         }
         CHECK(glass_binds == 1);
     }
@@ -5719,8 +5909,9 @@ static int test_glass_frame(void) {
         for (int i = 0; i < g_desc_log_count; i++) {
             if (g_desc_log_layout[i] != r4.glass.glass_layout) continue;
             CHECK(g_desc_log_sets[i] == r4.glass.glass_sets[0]);
-            CHECK(g_desc_log_dyn_count[i] == 1u);
+            CHECK(g_desc_log_dyn_count[i] == 2u);
             CHECK(g_desc_log_dyn_off[i] == (uint32_t)n_glass_binds * r4.glass.ind_stride);
+            CHECK(g_desc_log_dyn_off1[i] == (uint32_t)n_glass_binds * r4.glass.shape_stride);
             n_glass_binds++;
         }
         CHECK(n_glass_binds == 2);
@@ -5737,8 +5928,9 @@ static int test_glass_frame(void) {
         for (int i = 0; i < g_desc_log_count; i++) {
             if (g_desc_log_layout[i] != r4.glass.glass_layout) continue;
             CHECK(g_desc_log_sets[i] == r4.glass.glass_sets[1]);
-            CHECK(g_desc_log_dyn_count[i] == 1u);
+            CHECK(g_desc_log_dyn_count[i] == 2u);
             CHECK(g_desc_log_dyn_off[i] == (uint32_t)n_glass_binds * r4.glass.ind_stride);
+            CHECK(g_desc_log_dyn_off1[i] == (uint32_t)n_glass_binds * r4.glass.shape_stride);
             n_glass_binds++;
         }
         CHECK(n_glass_binds == 2);
@@ -5749,6 +5941,133 @@ static int test_glass_frame(void) {
     free(r4.text_byte_scratch);
     free(r4.text_run_scratch);
     vk_glass_destroy(&r4);
+
+    // kind 7 shape lists: two shapes + indicator + optics + glass, then a one-shape legacy-free
+    // chain. Shapes stay zero-draw, push pc.flags bit 3 and count bits 8..11, upload each item's
+    // shape lanes into its own dynamic-aligned binding-3 slot, and keep frame slot 0 separate.
+    gstub_reset();
+    BloodAndroidRenderer r5;
+    glass_init_renderer(&r5);
+    glass_reset_frame_logs();
+    memset(g_vb_storage, 0, sizeof(g_vb_storage));
+    QuadInst shape_comp = make_glass_companion(0.0f, 14.0f, false, 2u);
+    set_f16x4(&shape_comp.shadow, 0x4400u, 0x3ACCu, 0x3800u, 0x3A00u); // opt[6].x = 4.0 (merged)
+    QuadInst q5[8] = {
+        make_glass_shape(30.0f, 24.0f, 28.0f, 28.0f, 3.0f, 9.0f, 4.0f, 12.0f, 0u, 2u, false, 2u),
+        make_glass_shape(62.0f, 24.0f, 28.0f, 28.0f, 3.0f, 4.0f, 9.0f, 12.0f, 1u, 2u, false, 2u),
+        make_glass_indicator(0.5f, 0.5f, 1.5f, 0.0f, false, 2u),
+        shape_comp,
+        make_glass_quad(false, 2u, true),
+        make_glass_shape(48.0f, 24.0f, 20.0f, 20.0f, 1.0f, 8.0f, 8.0f, 0.0f, 0u, 1u, false, 2u),
+        make_glass_companion(0.0f, 12.0f, false, 2u),
+        make_glass_quad(false, 2u, true),
+    };
+    CHECK(blood_vk_present(&r5, q5, 8u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(r5.dropped_frames == 0u && !r5.device_lost);
+    CHECK(g_glass_push_calls == 2);
+    CHECK(g_draw_log_count == 2);
+    CHECK(g_draw_log_vertices[0] == 6u && g_draw_log_first[0] == 0u && g_draw_log_instances[0] == 1u);
+    CHECK(g_draw_log_vertices[1] == 6u && g_draw_log_first[1] == 1u && g_draw_log_instances[1] == 1u);
+    CHECK(r5.glass.shape_stride == 256u);
+    CHECK(r5.glass.shape_mapped[0][0].shapes[0].rect[0] == 30.0f &&
+          r5.glass.shape_mapped[0][0].shapes[0].rect[1] == 24.0f &&
+          r5.glass.shape_mapped[0][0].shapes[0].clip[0] == 3.0f &&
+          r5.glass.shape_mapped[0][0].shapes[0].clip[1] == 9.0f &&
+          r5.glass.shape_mapped[0][0].shapes[0].clip[2] == 4.0f &&
+          r5.glass.shape_mapped[0][0].shapes[0].clip[3] == 12.0f);
+    CHECK(r5.glass.shape_mapped[0][0].shapes[1].rect[0] == 62.0f &&
+          r5.glass.shape_mapped[0][0].shapes[1].clip[3] == 12.0f);
+    CHECK(r5.glass.shape_mapped[0][0].shapes[2].rect[0] == 0.0f &&
+          r5.glass.shape_mapped[0][0].shapes[2].clip[3] == 0.0f);
+    CHECK(r5.glass.shape_mapped[0][1].shapes[0].rect[0] == 48.0f &&
+          r5.glass.shape_mapped[0][1].shapes[0].clip[0] == 1.0f &&
+          r5.glass.shape_mapped[0][1].shapes[0].clip[3] == 0.0f &&
+          r5.glass.shape_mapped[0][1].shapes[1].rect[0] == 0.0f);
+    CHECK(r5.glass.ind_mapped[0][0].flags[0] == 1.0f &&
+          r5.glass.ind_mapped[0][0].ind[0] == 0.5f);
+    {
+        int n_glass_binds = 0;
+        for (int i = 0; i < g_desc_log_count; i++) {
+            if (g_desc_log_layout[i] != r5.glass.glass_layout) continue;
+            CHECK(g_desc_log_sets[i] == r5.glass.glass_sets[0]);
+            CHECK(g_desc_log_dyn_count[i] == 2u);
+            CHECK(g_desc_log_dyn_off[i] == (uint32_t)n_glass_binds * r5.glass.ind_stride);
+            CHECK(g_desc_log_dyn_off1[i] == (uint32_t)n_glass_binds * r5.glass.shape_stride);
+            n_glass_binds++;
+        }
+        CHECK(n_glass_binds == 2);
+    }
+    // The last glass push carried kind 7 count 1 in flags bits 8..11 plus bit 3.
+    CHECK((g_last_glass_pc.flags & 8u) != 0u);
+    CHECK(((g_last_glass_pc.flags >> 8u) & 15u) == 1u);
+    // Re-present with a two-shape first item: check its flags count is 2.
+    glass_reset_frame_logs();
+    CHECK(blood_vk_present(&r5, q5, 8u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(r5.dropped_frames == 0u && !r5.device_lost);
+    CHECK(r5.glass.shape_mapped[1][0].shapes[1].rect[0] == 62.0f);
+    CHECK(r5.glass.shape_mapped[1][1].shapes[0].clip[0] == 1.0f);
+    // Check the first push's flags by replaying a single two-shape chain alone.
+    gstub_reset();
+    glass_reset_frame_logs();
+    memset(g_vb_storage, 0, sizeof(g_vb_storage));
+    QuadInst q6[5] = {
+        make_glass_shape(30.0f, 24.0f, 28.0f, 28.0f, 3.0f, 9.0f, 4.0f, 12.0f, 0u, 2u, false, 2u),
+        make_glass_shape(62.0f, 24.0f, 28.0f, 28.0f, 3.0f, 4.0f, 9.0f, 12.0f, 1u, 2u, false, 2u),
+        shape_comp,
+        make_glass_quad(false, 2u, true),
+        make_band_quad(2u, false),
+    };
+    CHECK(blood_vk_present(&r5, q6, 5u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(r5.dropped_frames == 0u && !r5.device_lost);
+    CHECK(g_glass_push_calls == 1);
+    CHECK((g_last_glass_pc.flags & 8u) != 0u && ((g_last_glass_pc.flags >> 8u) & 15u) == 2u);
+    CHECK(r5.glass.shape_mapped[0][0].shapes[0].rect[0] == 30.0f &&
+          r5.glass.shape_mapped[0][0].shapes[1].clip[2] == 9.0f);
+    free(r5.quad_scratch);
+    free(r5.glass_scratch);
+    free(r5.text_clip_scratch);
+    free(r5.text_byte_scratch);
+    free(r5.text_run_scratch);
+    vk_glass_destroy(&r5);
+
+    // Full pc.flags handling: rotation bits 0..1 + encoded bit 2 + shape-list bit 3 + count
+    // bits 8..11 combine without clobbering; the same renderer's absent-shape chain keeps only
+    // rotation+encoded flags and zeroes the shape slot.
+    gstub_reset();
+    BloodAndroidRenderer r7;
+    glass_init_renderer(&r7);
+    r7.view_format = VK_FORMAT_R8G8B8A8_UNORM;
+    r7.scene.format = r7.view_format;
+    r7.pre_transform = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
+    glass_reset_frame_logs();
+    memset(g_vb_storage, 0, sizeof(g_vb_storage));
+    QuadInst q7[4] = {
+        make_glass_shape(30.0f, 24.0f, 28.0f, 28.0f, 3.0f, 9.0f, 4.0f, 12.0f, 0u, 2u, false, 2u),
+        make_glass_shape(62.0f, 24.0f, 28.0f, 28.0f, 3.0f, 4.0f, 9.0f, 12.0f, 1u, 2u, false, 2u),
+        shape_comp,
+        make_glass_quad(false, 2u, true),
+    };
+    CHECK(blood_vk_present(&r7, q7, 4u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(r7.dropped_frames == 0u && !r7.device_lost && g_glass_push_calls == 1);
+    CHECK(g_last_glass_pc.flags == (1u | 4u | 8u | (2u << 8u)));
+    glass_reset_frame_logs();
+    QuadInst q7_absent[2] = { shape_comp, make_glass_quad(false, 2u, true) };
+    CHECK(blood_vk_present(&r7, q7_absent, 2u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                           NULL, 0u, NULL, 0u, NULL, 0u, false) != 0uLL);
+    CHECK(r7.dropped_frames == 0u && !r7.device_lost && g_glass_push_calls == 1);
+    CHECK(g_last_glass_pc.flags == (1u | 4u));
+    CHECK(r7.glass.shape_mapped[1][0].shapes[0].rect[0] == 0.0f &&
+          r7.glass.shape_mapped[1][0].shapes[0].clip[3] == 0.0f);
+    free(r7.quad_scratch);
+    free(r7.glass_scratch);
+    free(r7.text_clip_scratch);
+    free(r7.text_byte_scratch);
+    free(r7.text_run_scratch);
+    vk_glass_destroy(&r7);
     return 0;
 }
 

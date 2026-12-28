@@ -81,6 +81,7 @@ test "the headless Mac host renders fonts, an uploaded image and moving strokes,
         assert startup.stdout.contains("metallib_reload=ok instance_growth=ok")
         assert startup.stdout.contains("glass_material=ok")
         assert startup.stdout.contains("glass_indicator=ok")
+        assert startup.stdout.contains("glass_shapes=ok")
         assert startup.stdout.contains("label_changes=ok font_concurrency=ok")
         assert startup.stdout.contains("overlay_lifecycle=ok")
         assert startup.stdout.contains("color_emoji=ok")

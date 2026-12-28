@@ -58,6 +58,45 @@ test "Android JNI text, Vulkan text pass, and present retry cap pass C23 unit te
     }
 }
 
+test "Android Vulkan glass mirrors kind-7 shape skip, binding 3, shape-list flags and absent path" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let gvert: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/glass.vert")?
+        assert gvert.contains("kind == 6u || kind == 7u || kind == 8u")
+        let qvert: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/quad.vert")?
+        assert qvert.contains("kind == 1u || kind == 6u || kind == 7u || kind == 8u")
+        let frag: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders/glass.frag")?
+        assert frag.contains("uniform GlassIndicator")
+        assert frag.contains("binding = 3) uniform GlassShapeBuffer")
+        assert frag.contains("PC_SHAPE_LIST = 8u")
+        assert frag.contains("PC_SHAPE_COUNT_SHIFT = 8u")
+        assert frag.contains("rrect_asym_sdf(") && frag.contains("scene_sdf(")
+        assert frag.contains("smooth_union_sdf(")
+        let host: str = std.sys.Fs.read_text("pkg/ui/android/host/vulkan_android.c")?
+        assert host.contains("#define UI_KIND_GLASS_SHAPE")
+        assert host.contains("sizeof(VkGlassShapesUbo) == 128u")
+        assert host.contains(".dstBinding = 3u")
+        assert host.contains("VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2u * BLOOD_VK_FRAMES")
+        assert host.contains("gpc.flags |= 8u | ((sc & 0xFu) << 8u)")
+        assert host.contains("vk_pack_glass_shapes(")
+        assert host.contains("vk_unpack_glass_shape(")
+        let ctest: str = std.sys.Fs.read_text("pkg/ui/android/host/vulkan_android_test.c")?
+        assert ctest.contains("items[0].shape_count == 2u && items[0].shape_first == 0u")
+        assert ctest.contains("items[0].shapes[0].clip[3] == 12.0f")
+        assert ctest.contains("g_gstub_dsl_binding_num[0][3] == 3u")
+        assert ctest.contains("((g_last_glass_pc.flags >> 8u) & 15u) == 2u")
+        assert ctest.contains("r5.glass.shape_mapped[0][0].shapes[0].rect[0] == 30.0f")
+        assert ctest.contains("g_gstub_update_calls == 5")
+        assert ctest.contains("g_last_glass_pc.flags == (1u | 4u | 8u | (2u << 8u))")
+        assert ctest.contains("g_last_glass_pc.flags == (1u | 4u)")
+        let gspv: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders_glass_spv.h")?
+        assert gspv.contains("shaders/glass.frag") && gspv.contains("k_blood_android_glass_frag_spv")
+        let qspv: str = std.sys.Fs.read_text("pkg/ui/android/host/shaders_spv.h")?
+        assert qspv.contains("shaders/quad.vert") && qspv.contains("k_blood_android_quad_vert_spv")
+        let readme: str = std.sys.Fs.read_text("pkg/ui/android/README.md")?
+        assert readme.contains("binding 3") && readme.contains("QUAD_GLASS_SHAPE")
+    }
+}
+
 test "native_activity.c host keyboard, focus, blur, and input C23 tests" {
     let osy: u8 = std.os.target_os()
     if osy != 0u8 && osy != 1u8 { return }

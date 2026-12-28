@@ -243,7 +243,7 @@ fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 @fragment
 fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
-    if (q.kind == 6u || q.kind == 8u) { discard; }
+    if (q.kind == 6u || q.kind == 7u || q.kind == 8u) { discard; }
     let fill = f16x4(q.fill);
     let aa = 0.5 / max(u.scale, 1.0);
     var clip_cov = 1.0;

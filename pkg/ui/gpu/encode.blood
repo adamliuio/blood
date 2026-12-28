@@ -985,6 +985,41 @@ pub fn surface_reach(st: ui.Style, at: ui.Rect, alpha: f32, focus: FocusRing, bo
     reach
 }
 
+/// Union bounding box of `gs.shapes[0..count]` in absolute points expanded by
+/// `blend + thickness` margin, or `.None` when the list is empty or non-finite. Shape `(cx, cy)`
+/// is the centre and `(w, h)` the extent, matching `ui.GlassShape` and `QUAD_GLASS_SHAPE`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn glass_shapes_bbox(gs: ui.GlassShapes, thickness: f32) -> Option<ui.Rect> {
+    let count: u32 = if gs.count > 4u8 { 4u32 } else { gs.count.to_u32() }
+    if count == 0u32 { return Option.None }
+    let s0 = gs.shapes[0u64]
+    let min_x = s0.cx - s0.w * 0.5
+    let max_x = s0.cx + s0.w * 0.5
+    let min_y = s0.cy - s0.h * 0.5
+    let max_y = s0.cy + s0.h * 0.5
+    for idx in 1u64..count.to_u64() {
+        let s = gs.shapes[idx]
+        let x0 = s.cx - s.w * 0.5
+        let x1 = s.cx + s.w * 0.5
+        let y0 = s.cy - s.h * 0.5
+        let y1 = s.cy + s.h * 0.5
+        if x0 < min_x { min_x = x0 }
+        if x1 > max_x { max_x = x1 }
+        if y0 < min_y { min_y = y0 }
+        if y1 > max_y { max_y = y1 }
+    }
+    if !(std.f32.is_finite(min_x) && std.f32.is_finite(max_x)
+        && std.f32.is_finite(min_y) && std.f32.is_finite(max_y)) {
+        return Option.None
+    }
+    let margin = ui.nonneg_f32(gs.blend) + ui.nonneg_f32(thickness)
+    let w = max_x - min_x + margin * 2.0
+    let h = max_y - min_y + margin * 2.0
+    if !(w > 0.0 && h > 0.0 && std.f32.is_finite(w) && std.f32.is_finite(h)) { return Option.None }
+    Option.Some(ui.Rect.new(min_x - margin, min_y - margin, w, h))
+}
+
 /// A live binding needs a body even when its initial fill is clear.
 /// The body always follows the optional keyboard focus ring.
 @inline
@@ -1097,11 +1132,29 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
                 let ly: f32 = -std.f32.sin(opt.light_angle)
                 let body_luma: f32 = if theme is .Dark { 0.15 } else { 0.85 }
                 let companion_flags = quad_flags_for_band((flags >> ui.engine.QUAD_DRAW_BAND_SHIFT) & 0xFFu32, overlay)
+                let has_shapes = false
+                let shapes_rect = at
+                if shown.style[i].glass_shapes is .Some(gs) {
+                    let sc: u32 = if gs.count > 4u8 { 4u32 } else { gs.count.to_u32() }
+                    if sc > 0u32 && glass_shapes_bbox(gs, opt.thickness) is .Some(r) {
+                        has_shapes = true
+                        shapes_rect = r
+                        for idx in 0u64..sc.to_u64() {
+                            fb.quads.push(ui.engine.glass_shape_quad(gs.shapes[idx], idx.to_u32(), sc, gs.blend, companion_flags))
+                        }
+                    }
+                }
                 if opt.activity < 0.999 || opt.ambient_rim > 0.0 {
                     fb.quads.push(ui.engine.glass_indicator_quad(opt, companion_flags))
                 }
-                fb.quads.push(ui.engine.glass_optics_quad(opt, lx, ly, body_luma, alpha, companion_flags))
-                fb.quads.push(apply_quad_clip(ui.engine.glass_material(q2), clip, clip_r, mut fb))
+                fb.quads.push(ui.engine.glass_optics_quad(opt, lx, ly, body_luma, alpha, companion_flags, has_shapes))
+                let gq = if has_shapes {
+                    ui.engine.QuadInst {
+                        rect: std.simd.f32x4.from_array([shapes_rect.x, shapes_rect.y, shapes_rect.w, shapes_rect.h])
+                        ..q2
+                    }
+                } else { q2 }
+                fb.quads.push(apply_quad_clip(ui.engine.glass_material(gq), clip, clip_r, mut fb))
             }
         } else if frost > 0.0 {
             fb.quads.push(apply_quad_clip(ui.engine.frosted(q2, frost), clip, clip_r, mut fb))
