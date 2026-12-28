@@ -2504,8 +2504,11 @@ fail:
     return false;
 }
 
+// One separable blur pass restricted to `region` (half-resolution texel coordinates). The
+// viewport still spans the whole blur texture so the fullscreen triangle's UVs stay exact; the
+// render area + scissor only touch the tiles around the band's glass.
 static void vk_record_blur_pass(BloodAndroidRenderer *r, VkCommandBuffer cmd, uint32_t target_idx,
-    uint32_t source_set_idx, float dir_x, float dir_y, float sigma, float step) {
+    uint32_t source_set_idx, float dir_x, float dir_y, float sigma, float step, VkRect2D region) {
     Glass *g = &r->glass;
     VkImage target = g->blur_image[target_idx];
     vk_barrier_image(r, cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -2514,9 +2517,9 @@ static void vk_record_blur_pass(BloodAndroidRenderer *r, VkCommandBuffer cmd, ui
     const VkClearValue clear = { .color = { .float32 = { 0, 0, 0, 0 } } };
     const VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = g->blur_pass, .framebuffer = g->blur_fb[target_idx],
-        .renderArea = { .extent = g->blur_size }, .clearValueCount = 1u, .pClearValues = &clear };
+        .renderArea = region, .clearValueCount = 1u, .pClearValues = &clear };
     const VkViewport vp = { 0.0f, 0.0f, (float)g->blur_size.width, (float)g->blur_size.height, 0.0f, 1.0f };
-    const VkRect2D sc = { .extent = g->blur_size };
+    const VkRect2D sc = region;
     // Offsets are measured in half-resolution output texels; the sampler's
     // bilinear filter reads the full-res capture or the half-res ping-pong source.
     const VkBlurPushConstants pc = {
@@ -2536,13 +2539,20 @@ static void vk_record_blur_pass(BloodAndroidRenderer *r, VkCommandBuffer cmd, ui
 }
 
 // Copies the current offscreen scene into the capture texture and refreshes the
-// half-resolution blur ping-pong result (blur_image[1]) for one glass band.
-static void vk_record_glass_capture(BloodAndroidRenderer *r, VkCommandBuffer cmd, float blur_pt) {
+// half-resolution blur ping-pong result (blur_image[1]) for one glass band. `region` is the
+// target-pixel rectangle the band's glass can sample (glass rects expanded by refraction and
+// blur reach); NULL captures and blurs the whole target.
+static void vk_record_glass_capture(BloodAndroidRenderer *r, VkCommandBuffer cmd, float blur_pt,
+    const VkRect2D *region_in) {
     Glass *g = &r->glass;
+    VkRect2D full = { .offset = { 0, 0 }, .extent = r->extent };
+    const VkRect2D R = region_in != NULL ? *region_in : full;
     const VkImageCopy region = {
         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
-        .extent = { r->extent.width, r->extent.height, 1u },
+        .srcOffset = { R.offset.x, R.offset.y, 0u },
+        .dstOffset = { R.offset.x, R.offset.y, 0u },
+        .extent = { R.extent.width, R.extent.height, 1u },
     };
     vk_barrier_image(r, cmd, r->scene.image,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2574,11 +2584,113 @@ static void vk_record_glass_capture(BloodAndroidRenderer *r, VkCommandBuffer cmd
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
         return;
     }
+    uint32_t bx0 = (uint32_t)R.offset.x / 2u;
+    uint32_t by0 = (uint32_t)R.offset.y / 2u;
+    uint32_t bx1 = ((uint32_t)R.offset.x + R.extent.width + 1u) / 2u;
+    uint32_t by1 = ((uint32_t)R.offset.y + R.extent.height + 1u) / 2u;
+    if (bx1 > g->blur_size.width) bx1 = g->blur_size.width;
+    if (by1 > g->blur_size.height) by1 = g->blur_size.height;
+    VkRect2D b_region;
+    if (bx0 < bx1 && by0 < by1) {
+        b_region = (VkRect2D){ .offset = { (int32_t)bx0, (int32_t)by0 },
+                              .extent = { bx1 - bx0, by1 - by0 } };
+    } else {
+        b_region = (VkRect2D){ .offset = { 0, 0 }, .extent = g->blur_size };
+    }
     for (uint32_t it = 0u; it < iters; it++) {
         uint32_t h_source_set = it == 0u ? 0u : 2u;
-        vk_record_blur_pass(r, cmd, 0u, h_source_set, 1.0f, 0.0f, sigma, step);
-        vk_record_blur_pass(r, cmd, 1u, 1u, 0.0f, 1.0f, sigma, step);
+        vk_record_blur_pass(r, cmd, 0u, h_source_set, 1.0f, 0.0f, sigma, step, b_region);
+        vk_record_blur_pass(r, cmd, 1u, 1u, 0.0f, 1.0f, sigma, step, b_region);
     }
+}
+
+// Maps logical points through the glass/quad vertex shader's rotation + viewport onto
+// offscreen-target pixels (Vulkan top-left origin).
+static void vk_pt_to_target(float x, float y, float vp_w, float vp_h, uint32_t rot,
+    VkExtent2D ext, float *px, float *py) {
+    float nx = (x / vp_w) * 2.0f - 1.0f;
+    float ny = (y / vp_h) * 2.0f - 1.0f;
+    float rx = nx, ry = ny;
+    if (rot == 1u) { rx = -ny; ry = nx; }
+    else if (rot == 2u) { rx = -nx; ry = -ny; }
+    else if (rot == 3u) { rx = ny; ry = -nx; }
+    *px = (rx * 0.5f + 0.5f) * (float)ext.width;
+    *py = (ry * 0.5f + 0.5f) * (float)ext.height;
+}
+
+// Capture margin (points) one glass quad can reach: its largest refraction displacement
+// (paraxial/crystal bend or the lens clamp) plus blur tap reach and resampling slack.
+static float vk_glass_margin_pt(const VkQuadGpu *g, const float opt[7][4]) {
+    float half_min = 0.5f * fminf(g->rect[2], g->rect[3]);
+    if (!(half_min > 0.0f)) half_min = 0.0f;
+    float blur = opt[0][0] > 0.0f ? opt[0][0] : 0.0f;
+    float thickness = opt[0][1] > 0.0f ? opt[0][1] : 0.5f;
+    float ior = opt[0][2] > 1.0f ? opt[0][2] : 1.0f;
+    float crystal = opt[4][0];
+    int modes = (int)(opt[6][0] + (opt[6][0] >= 0.0f ? 0.5f : -0.5f));
+    bool paraxial = (modes & 2) != 0;
+    float disp = half_min;
+    if (crystal > 0.001f || paraxial) {
+        float bound = (ior - 1.0f) * 8.0f * thickness;
+        if (bound < disp) disp = bound;
+    }
+    return disp + blur * 2.0f + 8.0f;
+}
+
+// Union of the glass quads in one draw band, expanded by the capture margin, mapped to
+// offscreen-target pixels and aligned to even texels (the half-resolution blur grid). This is
+// the only backdrop region the band's glass can sample. Returns false when the band has no
+// measurable glass so the caller falls back to a full capture.
+static bool vk_band_glass_region(const VkQuadGpu *verts, const VkDraws *draws, uint32_t band,
+    float scale, float vp_w, float vp_h, uint32_t rot, VkExtent2D ext, VkRect2D *out) {
+    (void)scale;
+    if (verts == NULL || draws == NULL || draws->glass == NULL) return false;
+    if (!(vp_w > 0.0f) || !(vp_h > 0.0f) || ext.width == 0u || ext.height == 0u) return false;
+    bool any = false;
+    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+    for (uint32_t i = 0u; i < draws->glass_count; i++) {
+        uint32_t qi = draws->glass[i].quad;
+        const VkQuadGpu *g = &verts[qi];
+        uint32_t flags = g->meta[1];
+        if ((((flags & UI_FLAG_OVERLAY) ? 256u : 0u) | ui_draw_band(flags)) != band) continue;
+        float rw = g->rect[2], rh = g->rect[3];
+        if (!(rw > 0.0f) || !(rh > 0.0f) || !isfinite(rw) || !isfinite(rh) ||
+            !isfinite(g->rect[0]) || !isfinite(g->rect[1])) continue;
+        float m = vk_glass_margin_pt(g, draws->glass[i].opt);
+        float gx0 = g->rect[0] - m, gy0 = g->rect[1] - m;
+        float gx1 = g->rect[0] + rw + m, gy1 = g->rect[1] + rh + m;
+        const float cx[4] = { gx0, gx1, gx0, gx1 };
+        const float cy[4] = { gy0, gy0, gy1, gy1 };
+        for (uint32_t k = 0u; k < 4u; k++) {
+            float px, py;
+            vk_pt_to_target(cx[k], cy[k], vp_w, vp_h, rot, ext, &px, &py);
+            if (!any) { x0 = x1 = px; y0 = y1 = py; any = true; }
+            else {
+                if (px < x0) x0 = px;
+                if (px > x1) x1 = px;
+                if (py < y0) y0 = py;
+                if (py > y1) y1 = py;
+            }
+        }
+    }
+    if (!any) return false;
+    // 0.01 px slack keeps exact even boundaries from slipping a texel to float rounding.
+    int ix0 = ((int)floorf(x0 + 0.01f)) & ~1;
+    int iy0 = ((int)floorf(y0 + 0.01f)) & ~1;
+    int ix1 = (((int)ceilf(x1 - 0.01f)) + 1) & ~1;
+    int iy1 = (((int)ceilf(y1 - 0.01f)) + 1) & ~1;
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix0 > (int)ext.width) ix0 = (int)ext.width;
+    if (iy0 > (int)ext.height) iy0 = (int)ext.height;
+    if (ix1 > (int)ext.width) ix1 = (int)ext.width;
+    if (iy1 > (int)ext.height) iy1 = (int)ext.height;
+    if (ix1 - ix0 < 2 || iy1 - iy0 < 2) return false;
+    out->offset.x = ix0;
+    out->offset.y = iy0;
+    out->extent.width = (uint32_t)(ix1 - ix0);
+    out->extent.height = (uint32_t)(iy1 - iy0);
+    return true;
 }
 
 static bool vk_draws_have_glass(const VkDraws *draws, const CardRange ranges[], uint32_t card_n) {
@@ -2764,9 +2876,13 @@ static bool vk_record_frame(
             }
         }
         if (draws->glass_band[b] && glass_ready) {
-            // Finish lower bands, snapshot the scene, blur it, then continue on a LOAD pass.
+            // Finish lower bands, snapshot the scene region under this band's glass, blur it,
+            // then continue on a LOAD pass.
             r->vk.CmdEndRenderPass(f->cmd_buf);
-            vk_record_glass_capture(r, f->cmd_buf, draws->glass_blur[b]);
+            VkRect2D g_region;
+            const VkRect2D *region = vk_band_glass_region(verts, draws, b, s, vp_w, vp_h, rot, size, &g_region)
+                ? &g_region : NULL;
+            vk_record_glass_capture(r, f->cmd_buf, draws->glass_blur[b], region);
             vk_scene_begin(r, f->cmd_buf, true, &clear_main, size);
             bound = 0u;
         }

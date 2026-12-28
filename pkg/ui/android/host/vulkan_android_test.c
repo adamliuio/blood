@@ -4875,6 +4875,59 @@ static int test_glass_helpers(void) {
     vk_glass_blur_params(14.0f, 2.625f, &iters, &sigma, &step);
     CHECK(iters == 4u && fabsf(sigma - 18.375f * 0.5f) < 1e-5f &&
           fabsf(step - (18.375f * 0.5f * 0.375f)) < 1e-5f);
+
+    // Logical-to-target mapping matches the glass vertex shader's rotation + viewport.
+    float px = 0.0f, py = 0.0f;
+    vk_pt_to_target(100.0f, 200.0f, 400.0f, 800.0f, 0u, (VkExtent2D){ 1200u, 2400u }, &px, &py);
+    CHECK(fabsf(px - 300.0f) < 1e-3f && fabsf(py - 600.0f) < 1e-3f);
+    vk_pt_to_target(0.0f, 0.0f, 400.0f, 600.0f, 1u, (VkExtent2D){ 1200u, 800u }, &px, &py);
+    CHECK(fabsf(px - 1200.0f) < 1e-3f && fabsf(py - 0.0f) < 1e-3f);
+    vk_pt_to_target(0.0f, 0.0f, 400.0f, 600.0f, 2u, (VkExtent2D){ 1200u, 800u }, &px, &py);
+    CHECK(fabsf(px - 1200.0f) < 1e-3f && fabsf(py - 800.0f) < 1e-3f);
+    vk_pt_to_target(0.0f, 0.0f, 400.0f, 600.0f, 3u, (VkExtent2D){ 1200u, 800u }, &px, &py);
+    CHECK(fabsf(px - 0.0f) < 1e-3f && fabsf(py - 800.0f) < 1e-3f);
+
+    // Per-band glass capture region: union of the band's glass rects expanded by refraction +
+    // blur reach, mapped to target pixels and aligned to the even blur grid.
+    VkQuadGpu gv[2];
+    memset(gv, 0, sizeof(gv));
+    VkGlassItem gi[2];
+    memset(gi, 0, sizeof(gi));
+    VkDraws dr;
+    memset(&dr, 0, sizeof(dr));
+    // Glass A (base band 3): rect (100,200) 120x40, blur 5, thickness 20, ior 1.2, crystal 1,
+    // paraxial modes 3 -> disp = min(20, 0.2*8*20 = 32) = 20, margin = 20 + 10 + 8 = 38 pt.
+    gv[0].rect[0] = 100.0f; gv[0].rect[1] = 200.0f; gv[0].rect[2] = 120.0f; gv[0].rect[3] = 40.0f;
+    gv[0].meta[1] = (3u << UI_FLAG_DRAW_BAND_SHIFT);
+    gi[0].quad = 0u;
+    gi[0].opt[0][0] = 5.0f; gi[0].opt[0][1] = 20.0f; gi[0].opt[0][2] = 1.2f;
+    gi[0].opt[4][0] = 1.0f; gi[0].opt[6][0] = 3.0f;
+    // Glass B (overlay band 4): rect (300,600) 60x30, spherical lens (crystal 0, paraxial 0),
+    // blur 0 -> disp = min(60, 30) / 2 = 15, margin = 15 + 0 + 8 = 23 pt.
+    gv[1].rect[0] = 300.0f; gv[1].rect[1] = 600.0f; gv[1].rect[2] = 60.0f; gv[1].rect[3] = 30.0f;
+    gv[1].meta[1] = UI_FLAG_OVERLAY | (4u << UI_FLAG_DRAW_BAND_SHIFT);
+    gi[1].quad = 1u;
+    gi[1].opt[0][1] = 10.0f; gi[1].opt[0][2] = 1.2f;
+    dr.glass = gi; dr.glass_count = 2u;
+    VkRect2D reg;
+    CHECK(vk_band_glass_region(gv, &dr, 3u, 3.0f, 400.0f, 800.0f, 0u, (VkExtent2D){ 1200u, 2400u }, &reg));
+    // A px rect: (100-38)*3 = 186 .. (220+38)*3 = 774 ; (200-38)*3 = 486 .. (240+38)*3 = 834
+    CHECK(reg.offset.x == 186 && reg.offset.y == 486 && reg.extent.width == 588u && reg.extent.height == 348u);
+    CHECK(vk_band_glass_region(gv, &dr, 260u, 3.0f, 400.0f, 800.0f, 0u, (VkExtent2D){ 1200u, 2400u }, &reg));
+    // B px rect: (300-23)*3 = 831 .. (360+23)*3 = 1149 -> even 830..1150;
+    // (600-23)*3 = 1731 .. (630+23)*3 = 1959 -> even 1730..1960.
+    CHECK(reg.offset.x == 830 && reg.offset.y == 1730 && reg.extent.width == 320u && reg.extent.height == 230u);
+    CHECK(!vk_band_glass_region(gv, &dr, 5u, 3.0f, 400.0f, 800.0f, 0u, (VkExtent2D){ 1200u, 2400u }, &reg));
+    // Clamped to the target when the margin reaches past the right/bottom edges: glass C at
+    // (300,760) 80x30, margin 23 -> logical (277..403, 737..813) -> target (831..1200, 2211..2400)
+    // -> even (830..1200, 2210..2400).
+    gv[1].rect[0] = 300.0f; gv[1].rect[1] = 760.0f; gv[1].rect[2] = 80.0f; gv[1].rect[3] = 30.0f;
+    CHECK(vk_band_glass_region(gv, &dr, 260u, 3.0f, 400.0f, 800.0f, 0u, (VkExtent2D){ 1200u, 2400u }, &reg));
+    CHECK(reg.offset.x == 830 && reg.offset.y == 2210 && reg.extent.width == 370u && reg.extent.height == 190u);
+    // Rotated 90: logical (10..46, 20..60) maps to a rotated target box in the top-right.
+    CHECK(vk_band_glass_region(gv, &dr, 3u, 2.0f, 400.0f, 600.0f, 1u, (VkExtent2D){ 1200u, 800u }, &reg));
+    // glass A expanded = (-28..148, -18..78); rot1 maps x' = 1200 - y*2, y' = x*2 + ... check bounds:
+    CHECK(reg.offset.x > 0 && reg.extent.width < 1200u && reg.extent.height > 0u && reg.extent.height <= 800u);
     return 0;
 }
 
