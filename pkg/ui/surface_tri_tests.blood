@@ -149,6 +149,34 @@ test "View.surface resolves placement, clip, visibility, overlay, a11y Role.Embe
     assert !w.surfaces_changed()
 }
 
+test "Window.surfaces exposes the most recently encoded surface placements" {
+    let app = SurfaceApp { w: 180.0, h: 120.0 }
+    let w = ui.Scene.open<SurfaceMsg>(64, 400.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, surface_app_draw)
+    let all = sh.surfaces()
+    assert all.len() == 1u64
+    assert all[0u64].slot_id == 7u32
+    assert all[0u64].rect.w == 180.0 && all[0u64].rect.h == 120.0
+    assert all[0u64].visible && !all[0u64].overlay
+    match w.surface(7u32) {
+        .Some(p) => assert p.rect == all[0u64].rect && p.visible
+        .None => assert false
+    }
+    match sh.surface(7u32) {
+        .Some(p) => assert p.slot_id == 7u32 && p.radii.tl == 10.0
+        .None => assert false
+    }
+    assert sh.surface(9u32) is .None
+
+    app.show = false
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, surface_app_draw)
+    assert sh.surfaces().is_empty()
+    assert sh.surface(7u32) is .None
+}
+
 test "Window.present automatically sets PRESENT_SYNC_TX only when surfaces change, and run_app handles EV_QUIT" {
     provide { ui.WindowHost } {
         let closed = ui.Window.headless(.Dark)

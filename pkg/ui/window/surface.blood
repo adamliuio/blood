@@ -13,12 +13,12 @@ pub struct SurfaceAt { node: u32, slot_id: u32 }
 /// `true` only when the node has positive finite opacity, positive size, and a non-empty clip.
 @derive(Eq, Copy)
 pub struct SurfacePlacement {
-    slot_id: u32
-    rect: ui.Rect
-    radii: ui.CornerRadii
-    clip: ui.Rect
-    visible: bool
-    overlay: bool
+    pub slot_id: u32
+    pub rect: ui.Rect
+    pub radii: ui.CornerRadii
+    pub clip: ui.Rect
+    pub visible: bool
+    pub overlay: bool
 }
 
 /// One local-space `TriInst` attached to `node` in `Decl.tris`, with an optional local `clip`
@@ -355,4 +355,19 @@ pub fn View.describe_dialog<Msg>(mut v: ui.View<Msg>) {
         value_len: 0u32
     })
     v.memo_edit(node.to_u64())
+}
+
+/// Surface placements from the most recently encoded frame, in window points with a top-left
+/// origin relative to the window content area. Empty when no `View.surface` slot was declared.
+@budget(max_heap_allocs: 0)
+pub fn Window.surfaces(sh: ui.Window) -> [ui.engine.SurfacePlacement] {
+    sh.core.surface_placements()
+}
+
+/// Placement of `slot_id` from the most recently encoded frame, if any.
+pub fn Window.surface(sh: ui.Window, slot_id: u32) -> Option<ui.engine.SurfacePlacement> {
+    for p in sh.core.surface_placements() {
+        if p.slot_id == slot_id { return .Some(p) }
+    }
+    .None
 }
